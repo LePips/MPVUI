@@ -27,10 +27,23 @@ enum LoopbackTransport {
         return UInt16(bigEndian: address.sin_port)
     }
 
-    static func isUDPPortBound(_ port: UInt16) throws -> Bool {
+    static func availableRTPPort() throws -> UInt16 {
+        // FFmpeg binds RTP and the following RTCP port on all local interfaces.
+        // Keep both outside the dynamic range used by the fixture's UDP sender.
+        for _ in 0 ..< 100 {
+            let port = UInt16.random(in: 1024 ..< 49152) & ~1
+            if try !isUDPPortBound(port, address: INADDR_ANY) && !isUDPPortBound(port + 1, address: INADDR_ANY) {
+                return port
+            }
+        }
+        throw POSIXError(.EADDRINUSE)
+    }
+
+    static func isUDPPortBound(_ port: UInt16, address host: UInt32 = INADDR_LOOPBACK) throws -> Bool {
         let socket = try openSocket(ipProtocol: 0)
         defer { Darwin.close(socket) }
         var address = endpoint(port)
+        address.sin_addr = in_addr(s_addr: host.bigEndian)
         let size = socklen_t(MemoryLayout<sockaddr_in>.size)
         let result = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(socket, $0, size) }

@@ -1458,6 +1458,14 @@
           "sha256": "9f596ecbc0aa644b698bea1b6e1810702c7b59a6e18d634a3af299f5244a16ca"
         },
         {
+          "id": "0017-apple-tls-server-trust",
+          "path": "Build/Patches/ffmpeg/0017-apple-tls-server-trust.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b19db6dbb8bab60b55bd7b8d9f2045afdde958f589c3e5f57694c301d506626b"
+        },
+        {
           "id": "0001-mediacodec-dolby-vision",
           "path": "Build/Android/Patches/0001-mediacodec-dolby-vision.patch",
           "platforms": [

@@ -7,6 +7,125 @@ import subprocess
 import tempfile
 
 
+def export_identity(key, certificate, destination):
+    # SecPKCS12Import supports the legacy PKCS#12 protection on every test OS.
+    subprocess.run(
+        [
+            "openssl",
+            "pkcs12",
+            "-export",
+            "-inkey",
+            key,
+            "-in",
+            certificate,
+            "-keypbe",
+            "PBE-SHA1-3DES",
+            "-certpbe",
+            "PBE-SHA1-3DES",
+            "-macalg",
+            "sha1",
+            "-passout",
+            "pass:loopback-only",
+            "-out",
+            destination,
+        ],
+        check=True,
+    )
+
+
+def generate_simulator_identity(output):
+    """Issue a loopback server identity from a fresh CA for one disposable simulator."""
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="simulator-tls-") as directory:
+        working = Path(directory)
+        root = working / "root.pem"
+        root_key = working / "root.key"
+        key = working / "server.key"
+        request = working / "server.csr"
+        certificate = working / "server.pem"
+        extensions = working / "server.ext"
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:127.0.0.1\n"
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-new",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=MPVUI Simulator Test Root",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+                root_key,
+                "-out",
+                root,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-new",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-keyout",
+                key,
+                "-out",
+                request,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                request,
+                "-CA",
+                root,
+                "-CAkey",
+                root_key,
+                "-set_serial",
+                "2",
+                "-sha256",
+                "-days",
+                "1",
+                "-extfile",
+                extensions,
+                "-out",
+                certificate,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "x509", "-in", root, "-outform", "DER", "-out", output / "tls-simulator-root.cer"],
+            check=True,
+        )
+        export_identity(key, certificate, output / "tls-simulator-server.p12")
+
+
 def generate(output):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="loopback-tls-") as temporary:
@@ -36,28 +155,7 @@ def generate(output):
             check=True,
             capture_output=True,
         )
-        subprocess.run(
-            [
-                "openssl",
-                "pkcs12",
-                "-export",
-                "-inkey",
-                str(key),
-                "-in",
-                str(certificate),
-                "-keypbe",
-                "PBE-SHA1-3DES",
-                "-certpbe",
-                "PBE-SHA1-3DES",
-                "-macalg",
-                "sha1",
-                "-passout",
-                "pass:loopback-only",
-                "-out",
-                str(output / "tls-loopback.p12"),
-            ],
-            check=True,
-        )
+        export_identity(key, certificate, output / "tls-loopback.p12")
 
     inputs = [arg for color in ("red", "lime", "blue") for arg in ("-f", "lavfi", "-i", f"color={color}:s=176x144:r=12:d=1")]
     # Reserving space for the front index forces a byte seek beyond the HTTP read buffer.

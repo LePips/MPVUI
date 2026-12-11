@@ -35,7 +35,7 @@ extension MPVSession {
         String,
         String
     )] {
-        var options: [(String, String)] = [("ao", "avfoundation,")]
+        var options: [(String, String)] = [("ao", "avfoundation,"), ("tls-verify", "yes")]
         options += configuration.audio.mpvOptions.map { ($0.key, $0.value) }
 
         options += MPVRenderingOptions.hardwareDecodingOptions(configuration.hardwareDecoding, backend: configuration.videoOutput).map { (

@@ -1,0 +1,113 @@
+diff --git a/libavformat/tls_gnutls.c b/libavformat/tls_gnutls.c
+--- a/libavformat/tls_gnutls.c
++++ b/libavformat/tls_gnutls.c
+@@ -21,6 +21,9 @@
+ 
+ #include <errno.h>
+ 
++#include <CoreFoundation/CoreFoundation.h>
++#include <Security/Security.h>
++
+ #include <gnutls/gnutls.h>
+ #include <gnutls/dtls.h>
+ #include <gnutls/x509.h>
+@@ -529,6 +532,59 @@
+     return ret;
+ }
+ 
++/* Evaluate the server-provided DER chain against the Apple trust store. */
++static int verify_apple_server_trust(gnutls_session_t session, const char *host)
++{
++    const gnutls_datum_t *peers;
++    unsigned int count;
++    CFMutableArrayRef chain;
++    CFStringRef hostname;
++    SecPolicyRef policy;
++    SecTrustRef trust = NULL;
++    OSStatus status;
++    int ret = AVERROR(EIO);
++
++    if (!host || !*host || gnutls_certificate_type_get(session) != GNUTLS_CRT_X509)
++        return ret;
++    peers = gnutls_certificate_get_peers(session, &count);
++    if (!peers || !count)
++        return ret;
++
++    chain = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
++    if (!chain)
++        return AVERROR(ENOMEM);
++    for (unsigned int i = 0; i < count; i++) {
++        CFDataRef der = CFDataCreate(NULL, peers[i].data, peers[i].size);
++        SecCertificateRef certificate;
++        if (!der)
++            goto end;
++        certificate = SecCertificateCreateWithData(NULL, der);
++        CFRelease(der);
++        if (!certificate)
++            goto end;
++        CFArrayAppendValue(chain, certificate);
++        CFRelease(certificate);
++    }
++
++    hostname = CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8);
++    if (!hostname)
++        goto end;
++    policy = SecPolicyCreateSSL(true, hostname);
++    CFRelease(hostname);
++    if (!policy)
++        goto end;
++    status = SecTrustCreateWithCertificates(chain, policy, &trust);
++    CFRelease(policy);
++    if (status == errSecSuccess && trust && SecTrustEvaluateWithError(trust, NULL))
++        ret = 0;
++
++end:
++    if (trust)
++        CFRelease(trust);
++    CFRelease(chain);
++    return ret;
++}
++
+ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+ {
+     TLSContext *c = h->priv_data;
+@@ -537,6 +593,7 @@
+     gnutls_x509_crt_t cert = NULL;
+     gnutls_x509_privkey_t pkey = NULL;
+     int have_cert_pkey = 0;
++    int use_apple_trust;
+     int ret;
+ 
+     ff_gnutls_init();
+@@ -549,6 +606,7 @@
+             goto fail;
+     }
+ 
++    use_apple_trust = !s->listen && !s->is_dtls && !s->ca_file;
+     gnutls_certificate_allocate_credentials(&c->cred);
+     if (s->ca_file) {
+         ret = gnutls_certificate_set_x509_trust_file(c->cred, s->ca_file, GNUTLS_X509_FMT_PEM);
+@@ -556,7 +614,7 @@
+             av_log(h, AV_LOG_ERROR, "%s\n", gnutls_strerror(ret));
+     }
+ #if GNUTLS_VERSION_NUMBER >= 0x030020
+-    else
++    else if (!use_apple_trust)
+         gnutls_certificate_set_x509_system_trust(c->cred);
+ #endif
+     gnutls_certificate_set_verify_flags(c->cred, s->verify ?
+@@ -653,7 +711,13 @@
+             goto fail;
+     }
+     c->need_shutdown = 1;
+-    if (s->verify) {
++    if (s->verify && use_apple_trust) {
++        ret = verify_apple_server_trust(c->session, s->host);
++        if (ret < 0) {
++            av_log(h, AV_LOG_ERROR, "Server certificate failed Apple TLS verification\n");
++            goto fail;
++        }
++    } else if (s->verify) {
+         unsigned int status, cert_list_size;
+         gnutls_x509_crt_t cert;
+         const gnutls_datum_t *cert_list;

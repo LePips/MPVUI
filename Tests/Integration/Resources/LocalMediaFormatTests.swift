@@ -4,7 +4,6 @@ import Darwin
 import Foundation
 import Libmpv
 import MPVCore
-import Security
 import Testing
 import VideoToolbox
 
@@ -2197,7 +2196,7 @@ struct LocalMediaFormatTests {
     @Test(arguments: [("udp", "mpegts"), ("rtp", "rtp"), ("sdp", "sdp")])
     func `transport stream decodes over UDP, RTP and SDP`(scheme: String, reader: String) async throws {
         let transport = try Data(contentsOf: TestPaths.testMedia("codecs-datagrams.ts"))
-        let port = try LoopbackTransport.availablePort()
+        let port = try scheme == "udp" ? LoopbackTransport.availablePort() : LoopbackTransport.availableRTPPort()
         let description = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sdp")
         defer { try? FileManager.default.removeItem(at: description) }
         let source: URL
@@ -2440,7 +2439,7 @@ struct LocalMediaFormatTests {
     @Test(arguments: ["mp3adu", "mp3adufloat"])
     func `MPEG audio ADU decoders preserve the RTP tone`(decoder: String) async throws {
         let encoded = try Data(contentsOf: TestPaths.testMedia("codecs-reservoir-free.mp3"))
-        let port = try LoopbackTransport.availablePort()
+        let port = try LoopbackTransport.availableRTPPort()
         let description = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sdp")
         defer { try? FileManager.default.removeItem(at: description) }
         try LoopbackTransport.mpegAudioADUSessionDescription(port: port).write(
@@ -2577,7 +2576,7 @@ struct LocalMediaFormatTests {
             defer { server.stop() }
             try await check(server.start())
         } else {
-            let port = try LoopbackTransport.availablePort()
+            let port = try LoopbackTransport.availableRTPPort()
             let sender = Task.detached { try await LoopbackTransport.send(encoded, as: clip, to: port) }
             defer { sender.cancel() }
             if reader == "sdp" {
@@ -2655,7 +2654,7 @@ struct LocalMediaFormatTests {
     func `SRTP opens authenticated MPEG transport directly`() async throws {
         let clip = try Catalog.load().srtpTransport
         let recording = try Data(contentsOf: TestPaths.testMedia(clip.file))
-        let port = try LoopbackTransport.availablePort()
+        let port = try LoopbackTransport.availableRTPPort()
         let sender = Task.detached { try await LoopbackTransport.send(recording, as: clip, to: port) }
         defer { sender.cancel() }
         let options = try transportOptions.merging([
@@ -4169,7 +4168,7 @@ struct LocalMediaFormatTests {
             try await check(server.start())
             return
         }
-        let port = try LoopbackTransport.availablePort()
+        let port = try LoopbackTransport.availableRTPPort()
         let sender = Task.detached { try await LoopbackTransport.send(recording, as: clip, to: port) }
         defer { sender.cancel() }
         if reader == "rtp" {
@@ -4380,21 +4379,6 @@ struct LocalMediaFormatTests {
                 try (name, Data(contentsOf: TestPaths.testMedia(name)))
             }
         )
-    }
-
-    private func loopbackTLSIdentity() throws -> sec_identity_t {
-        let data = try Data(contentsOf: TestPaths.testMedia("tls-loopback.p12"))
-        var options: [String: Any] = [kSecImportExportPassphrase as String: "loopback-only"]
-        #if os(macOS)
-        options[kSecImportToMemoryOnly as String] = true
-        #endif
-        var imported: CFArray?
-        let status = SecPKCS12Import(data as CFData, options as CFDictionary, &imported)
-        try #require(status == errSecSuccess)
-        let items = try #require(imported as? [[String: Any]])
-        let item = try #require(items.first?[kSecImportItemIdentity as String])
-        try #require(CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID())
-        return try #require(sec_identity_create(item as! SecIdentity))
     }
 
     private func checkPairedPCM(_ pair: Pair, options: [String: String], expectVideo: Bool)

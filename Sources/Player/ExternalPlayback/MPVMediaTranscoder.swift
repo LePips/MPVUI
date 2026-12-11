@@ -59,6 +59,7 @@ final class MPVMediaTranscoder: @unchecked Sendable {
 
     static func options(for request: Request) -> [String: String] {
         var options = request.options
+        options["tls-verify"] = request.options["tls-verify"] ?? "yes"
         let scale = "w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
 
         let filter = request.toneMapHDR

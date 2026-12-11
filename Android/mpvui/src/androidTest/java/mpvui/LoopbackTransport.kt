@@ -6,6 +6,7 @@ import android.system.OsConstants
 import org.junit.Assume.assumeTrue
 import java.io.Closeable
 import java.io.IOException
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -43,7 +44,25 @@ internal class LoopbackTransport private constructor(
 
     private val address = InetAddress.getByName("127.0.0.1")
     private val socket = DatagramSocket(0, address)
-    val port = DatagramSocket(0, address).use { it.localPort }
+    val port = receiverPort()
+
+    private fun receiverPort(): Int {
+        // libavformat also binds the adjacent RTCP port. Probe the pair while
+        // the sender is bound so it cannot occupy either receiver socket.
+        repeat(32) {
+            DatagramSocket(0, address).use { first ->
+                val rtp = first.localPort and 0xfffe
+                val other = if (first.localPort == rtp) rtp + 1 else rtp
+                try {
+                    DatagramSocket(other, address).use { return rtp }
+                } catch (_: BindException) {
+                    // Another process owns the adjacent port. Try a new pair.
+                }
+            }
+        }
+        error("No available loopback RTP/RTCP port pair")
+    }
+
     private val worker = thread(name = "Datagram transport fixture", isDaemon = true) {
         try {
             while (!socket.isClosed) {

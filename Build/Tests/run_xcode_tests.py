@@ -2,14 +2,17 @@
 """Generate an Apple test project, run it on a device or simulator, and retain its result bundle."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import fcntl
 import json
 from pathlib import Path
 import subprocess
 import sys
 import uuid
 
-from generate_device_test_project import add_team_argument, generate
+from generate_device_test_project import SCHEME, add_team_argument, generate
+from generate_tls import generate_simulator_identity
 from prepare_test_media import prepare
 from run_swift_tests import keep_awake
 
@@ -19,7 +22,7 @@ from validation import publish_evidence
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_command(*, project, derived_data, platform, device_id, result_bundle, only_testing=None, operating_system="iOS"):
+def test_command(*, project, derived_data, platform, device_id, result_bundle, only_testing=None, operating_system="iOS", scheme=SCHEME):
     if platform not in ("device", "simulator") or not device_id:
         raise ValueError("Choose a device or simulator and provide its identifier")
     if operating_system not in ("iOS", "tvOS"):
@@ -30,7 +33,7 @@ def test_command(*, project, derived_data, platform, device_id, result_bundle, o
         "-project",
         str(project),
         "-scheme",
-        "MPVUIRegressionTests",
+        scheme,
         "-configuration",
         "Release",
         "-derivedDataPath",
@@ -72,12 +75,28 @@ def simulators():
     """Return available iOS and tvOS simulator names and platforms by identifier."""
     listing = subprocess.run(["xcrun", "simctl", "list", "devices", "available", "--json"], check=True, capture_output=True, text=True)
     return {
-        device["udid"]: {"name": device["name"], "os": platform}
+        device["udid"]: {"name": device["name"], "type": device["deviceTypeIdentifier"], "runtime": runtime, "os": platform}
         for runtime, devices in json.loads(listing.stdout)["devices"].items()
         for platform in ("iOS", "tvOS")
         if f".{platform}-" in runtime
         for device in devices
     }
+
+
+@contextmanager
+def tls_test_simulator(simulator, certificate):
+    """Install the test CA in a new simulator matching the requested destination."""
+    simctl = ["xcrun", "simctl"]
+    created = subprocess.run(
+        [*simctl, "create", "MPVUI TLS Tests", simulator["type"], simulator["runtime"]], check=True, capture_output=True, text=True
+    )
+    identifier = created.stdout.strip()
+    try:
+        subprocess.run([*simctl, "bootstatus", identifier, "-b"], check=True)
+        subprocess.run([*simctl, "keychain", identifier, "add-root-cert", str(certificate)], check=True)
+        yield identifier
+    finally:
+        subprocess.run([*simctl, "delete", identifier], check=True)
 
 
 def main(argv=None):
@@ -86,6 +105,9 @@ def main(argv=None):
     parser.add_argument("--os", choices=("iOS", "tvOS"), help="Device platform. Inferred for simulators, otherwise defaults to iOS")
     add_team_argument(parser)
     parser.add_argument("--only-testing", action="append", help="Xcode test identifier to select. Repeat to select multiple suites")
+    parser.add_argument(
+        "--with-tls-test-root", action="store_true", help="Run on a disposable matching simulator with the fixture CA trusted"
+    )
     args = parser.parse_args(argv)
     available = simulators()
     if not args.device:
@@ -99,25 +121,49 @@ def main(argv=None):
         )
         parser.error("Choose a device or simulator identifier")
     simulator = available.get(args.device)
+    if args.with_tls_test_root and not simulator:
+        parser.error("--with-tls-test-root requires an iOS or tvOS simulator")
     operating_system = simulator["os"] if simulator else args.os or "iOS"
     if simulator and args.os and args.os != operating_system:
         parser.error(f"Simulator runs {operating_system}, not {args.os}")
-    output = ROOT / ".build/device-tests" / operating_system.lower()
-    project = generate(ROOT, output, args.team, operating_system)
-    prepare(output / "GeneratedMedia")
+    # A simultaneous device build regenerates the project and scheme with
+    # different signing settings. Keep the simulator project and intermediates separate.
+    destination_folder = operating_system.lower() + ("-simulator" if simulator else "")
+    output = ROOT / ".build/device-tests" / destination_folder
+    if args.with_tls_test_root:
+        output = output / "TLSTrust"
+        output.mkdir(parents=True, exist_ok=True)
+        # Keep the installed root and the server identity bundled by Xcode from the same run.
+        with (output / "run.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return run_tests(args, simulator, operating_system, output)
+    return run_tests(args, simulator, operating_system, output)
+
+
+def run_tests(args, simulator, operating_system, output):
+    destination = nullcontext(args.device)
+    scheme = SCHEME
+    project = generate(ROOT, output, args.team, operating_system, tls_test_root=args.with_tls_test_root)
+    media = output / "GeneratedMedia"
+    prepare(media)
+    if args.with_tls_test_root:
+        generate_simulator_identity(media)
+        destination = tls_test_simulator(simulator, media / "tls-simulator-root.cer")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     bundle = ROOT / ".build/device-tests/Results" / (stamp + ".xcresult")
     bundle.parent.mkdir(parents=True, exist_ok=True)
-    command = test_command(
-        project=project,
-        derived_data=output / "DerivedData",
-        platform="simulator" if args.device in available else "device",
-        device_id=args.device,
-        result_bundle=bundle,
-        only_testing=args.only_testing,
-        operating_system=operating_system,
-    )
-    completed = subprocess.run(keep_awake(command))
+    with destination as device_id:
+        command = test_command(
+            project=project,
+            derived_data=output / "DerivedData",
+            platform="simulator" if simulator else "device",
+            device_id=device_id,
+            result_bundle=bundle,
+            only_testing=args.only_testing,
+            operating_system=operating_system,
+            scheme=scheme,
+        )
+        completed = subprocess.run(keep_awake(command))
     if not bundle.exists():
         raise ValueError(f"Xcode produced no result bundle (exit {completed.returncode})")
     summary = result_summary(bundle)

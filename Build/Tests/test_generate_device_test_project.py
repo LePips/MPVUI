@@ -78,6 +78,9 @@ class DeviceTestProjectTests(unittest.TestCase):
         self.assertIn("WindowGroup", (self.output / "TestHost.swift").read_text())
         self.assertEqual(host["settings"]["base"]["INFOPLIST_KEY_UIApplicationSceneManifest_Generation"], "YES")
         self.assertEqual(tests["settings"]["base"]["BUNDLE_LOADER"], "$(TEST_HOST)")
+        self.assertEqual(tests["settings"]["base"]["SWIFT_OPTIMIZATION_LEVEL"], "-Onone")
+        self.assertNotIn("SWIFT_OPTIMIZATION_LEVEL", spec["settings"]["base"])
+        self.assertNotIn("SWIFT_OPTIMIZATION_LEVEL", host["settings"]["base"])
         self.assertEqual(
             tests["settings"]["base"]["TEST_HOST"],
             f"$(BUILT_PRODUCTS_DIR)/{project.HOST_TARGET}.app/{project.HOST_TARGET}",

@@ -111,6 +111,10 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "base": {
                         "PRODUCT_BUNDLE_IDENTIFIER": "com.lepips.MPVUIRegressionTests.Tests",
                         "GENERATE_INFOPLIST_FILE": "YES",
+                        # Xcode 27.2's LLVM coroutine splitter crashes on async
+                        # Swift Testing assertions under -O. Only the XCTest
+                        # bundle uses -Onone; package products remain Release.
+                        "SWIFT_OPTIMIZATION_LEVEL": "-Onone",
                         "TEST_HOST": f"$(BUILT_PRODUCTS_DIR)/{HOST_TARGET}.app/{HOST_TARGET}",
                         "BUNDLE_LOADER": "$(TEST_HOST)",
                         "MPVUI_PACKAGE_ID": repository.name.removesuffix(".git").lower(),
@@ -149,7 +153,14 @@ def add_team_argument(parser):
     )
 
 
-def generate(repository: Path, output: Path, team: str | None = None, platform: str = "iOS") -> Path:
+def generate(
+    repository: Path,
+    output: Path,
+    team: str | None = None,
+    platform: str = "iOS",
+    *,
+    tls_test_root: bool = False,
+) -> Path:
     repository, output = repository.resolve(), output.resolve()
     generated_root = repository / ".build"
     if output == generated_root or not output.is_relative_to(generated_root):
@@ -168,6 +179,8 @@ def generate(repository: Path, output: Path, team: str | None = None, platform: 
     spec = output / "project.json"
     specification = project_spec(repository, output, team, platform)
     environment = specification["schemes"][SCHEME]["test"]["environmentVariables"]
+    if tls_test_root:
+        environment["MPVUI_TEST_TLS_ROOT_INSTALLED"] = "1"
     reference = environment.get("MPVUI_DOLBY_AUDIO_REFERENCE")
     if reference and Path(reference).is_absolute():
         source = Path(reference).resolve()

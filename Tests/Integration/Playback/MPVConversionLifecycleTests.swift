@@ -7,6 +7,24 @@ import Testing
 @MainActor
 struct MPVConversionLifecycleTests {
 
+    @Test(arguments: [nil, "yes", "no"])
+    func `external playback uses the same TLS policy for packaging and rendering`(verification: String?) {
+        var sourceOptions = ["tls-ca-file": "/test-ca.pem"]
+        sourceOptions["tls-verify"] = verification
+        let packaging = MPVMediaPackagingOptions(mpv: sourceOptions)
+        let rendering = MPVMediaTranscoder.options(for: .init(
+            source: URL(fileURLWithPath: "/test.mp4"),
+            playlist: URL(fileURLWithPath: "/stream.m3u8"),
+            startTime: .zero,
+            options: packaging.mpv
+        ))
+
+        #expect(packaging.input["tls_verify"] == (verification == "no" ? "0" : "1"))
+        #expect(rendering["tls-verify"] == (verification ?? "yes"))
+        #expect(packaging.input["ca_file"] == sourceOptions["tls-ca-file"])
+        #expect(rendering["tls-ca-file"] == sourceOptions["tls-ca-file"])
+    }
+
     @Test(arguments: [false, true])
     func `conversion failures finish delivery and permit repeated teardown`(invalidOption: Bool) async throws {
         let files = try TemporaryTestDirectory()

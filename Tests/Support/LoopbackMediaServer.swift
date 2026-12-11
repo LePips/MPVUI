@@ -1,6 +1,23 @@
 import Foundation
 @testable import MPVUI
 import Network
+import Security
+import Testing
+
+func loopbackTLSIdentity(_ filename: String = "tls-loopback.p12") throws -> sec_identity_t {
+    let data = try Data(contentsOf: TestPaths.testMedia(filename))
+    var options: [String: Any] = [kSecImportExportPassphrase as String: "loopback-only"]
+    #if os(macOS)
+    options[kSecImportToMemoryOnly as String] = true
+    #endif
+    var imported: CFArray?
+    let status = SecPKCS12Import(data as CFData, options as CFDictionary, &imported)
+    try #require(status == errSecSuccess)
+    let items = try #require(imported as? [[String: Any]])
+    let item = try #require(items.first?[kSecImportItemIdentity as String])
+    try #require(CFGetTypeID(item as CFTypeRef) == SecIdentityGetTypeID())
+    return try #require(sec_identity_create(item as! SecIdentity))
+}
 
 /// Serves the exact fixture bytes on loopback for incoming playback tests.
 final class LoopbackMediaServer: @unchecked Sendable {
@@ -36,6 +53,11 @@ final class LoopbackMediaServer: @unchecked Sendable {
     private var requestPragmas: [String: Set<String>] = [:]
     private var failureResponses: Set<Int> = []
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var receivedConnection = false
+
+    var acceptedConnection: Bool {
+        queue.sync { receivedConnection }
+    }
 
     init(
         resources: [String: Data] = [:],
@@ -112,6 +134,7 @@ final class LoopbackMediaServer: @unchecked Sendable {
                 }
 
                 self.connections[ObjectIdentifier(connection)] = connection
+                self.receivedConnection = true
                 connection.start(queue: self.queue)
                 if let stream = self.rawStream, self.gopherSelector == nil {
                     self.send(stream, on: connection)

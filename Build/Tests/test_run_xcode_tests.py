@@ -12,12 +12,24 @@ from generate_device_test_project import TEAM_ENVIRONMENT
 import run_xcode_tests as runner
 
 
+SIMULATORS = {
+    "SIM-1": {"name": "iPhone", "os": "iOS", "type": "iPhone-Type", "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-18-6"},
+    "TV-SIM-1": {"name": "Apple TV", "os": "tvOS", "type": "Apple-TV-Type", "runtime": "com.apple.CoreSimulator.SimRuntime.tvOS-18-5"},
+}
+
+
 class XcodeTestRunnerTests(unittest.TestCase):
     def run_main(self, root, arguments, events, team=None, environment=None, operating_system="iOS"):
-        output = root / ".build/device-tests" / operating_system.lower()
+        device = arguments[arguments.index("--device") + 1]
+        destination = operating_system.lower() + ("-simulator" if device in ("SIM-1", "TV-SIM-1") else "")
+        output = root / ".build/device-tests" / destination
+        if "--with-tls-test-root" in arguments:
+            output = output / "TLSTrust"
 
-        def generate(repository, destination, selected, platform):
-            self.assertEqual((repository, destination, selected, platform), (root, output, team, operating_system))
+        def generate(repository, destination, selected, platform, *, tls_test_root=False):
+            expected_output = output
+            self.assertEqual((repository, destination, selected, platform), (root, expected_output, team, operating_system))
+            self.assertEqual(tls_test_root, "--with-tls-test-root" in arguments)
             events.append("generate")
             return destination / "MPVUIRegressionTests.xcodeproj"
 
@@ -32,11 +44,7 @@ class XcodeTestRunnerTests(unittest.TestCase):
 
         with (
             patch.object(runner, "ROOT", root),
-            patch.object(
-                runner,
-                "simulators",
-                return_value={"SIM-1": {"name": "iPhone", "os": "iOS"}, "TV-SIM-1": {"name": "Apple TV", "os": "tvOS"}},
-            ),
+            patch.object(runner, "simulators", return_value=SIMULATORS),
             patch.object(runner, "generate", side_effect=generate),
             # Ignore a team set in the developer's shell so each case controls it.
             patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != TEAM_ENVIRONMENT} | (environment or {}), clear=True),
@@ -68,6 +76,8 @@ class XcodeTestRunnerTests(unittest.TestCase):
                 self.assertEqual(events[:2], ["generate", "prepare"])
                 command = events[2]
                 self.assertEqual("ONLY_ACTIVE_ARCH=YES" in command, simulator)
+                data = Path(command[command.index("-derivedDataPath") + 1])
+                self.assertEqual(data.parent.name, "ios-simulator" if simulator else "ios")
                 self.assertIn(("platform=iOS Simulator" if simulator else "platform=iOS") + f",id={device}", command)
 
     def test_missing_device_lists_choices_without_running_tests(self):
@@ -94,6 +104,76 @@ class XcodeTestRunnerTests(unittest.TestCase):
                 self.assertEqual(self.run_main(Path(directory), ["--device", device, *flags], events, operating_system="tvOS"), 0)
                 self.assertIn(f"platform={destination},id={device}", events[2])
 
+    def test_tls_root_runs_xcode_on_the_disposable_simulator(self):
+        for device, template in SIMULATORS.items():
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                media = root / ".build/device-tests" / (template["os"].lower() + "-simulator") / "TLSTrust/GeneratedMedia"
+                events = []
+
+                @contextlib.contextmanager
+                def temporary_simulator(simulator, root_certificate):
+                    self.assertEqual(simulator, template)
+                    self.assertEqual(root_certificate, media / "tls-simulator-root.cer")
+                    identity.assert_called_once_with(media)
+                    events.append("enter simulator")
+                    yield "DISPOSABLE-1"
+                    events.append("exit simulator")
+
+                with (
+                    patch.object(runner, "generate_simulator_identity") as identity,
+                    patch.object(runner, "tls_test_simulator", side_effect=temporary_simulator),
+                ):
+                    status = self.run_main(root, ["--device", device, "--with-tls-test-root"], events, operating_system=template["os"])
+
+                self.assertEqual(status, 0)
+                self.assertEqual(events[:3], ["generate", "prepare", "enter simulator"])
+                self.assertEqual(events[4:], ["exit simulator"])
+                command = events[3]
+                self.assertEqual(command[command.index("-destination") + 1], f"platform={template['os']} Simulator,id=DISPOSABLE-1")
+
+    def test_tls_root_rejects_physical_devices_before_preparation(self):
+        with (
+            patch.object(runner, "simulators", return_value=SIMULATORS),
+            patch.object(runner, "generate") as generate,
+            patch.object(runner, "generate_simulator_identity") as identity,
+            patch.object(runner.subprocess, "run") as run,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            with self.assertRaises(SystemExit):
+                runner.main(["--device", "PHONE-1", "--with-tls-test-root"])
+        self.assertIn("simulator", stderr.getvalue().lower())
+        generate.assert_not_called()
+        identity.assert_not_called()
+        run.assert_not_called()
+
+    def test_tls_simulator_always_deletes_the_device_it_created(self):
+        template = SIMULATORS["SIM-1"]
+        certificate = Path("/test-root.pem")
+        for failure in ("bootstatus", "keychain", "test"):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def run(command, **kwargs):
+                    self.assertEqual(command[:2], ["xcrun", "simctl"])
+                    calls.append(command[2:])
+                    if command[2] == failure:
+                        raise RuntimeError("simulated failure")
+                    return SimpleNamespace(stdout="DISPOSABLE-1\n", returncode=0)
+
+                with patch.object(runner.subprocess, "run", side_effect=run), self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                    with runner.tls_test_simulator(template, certificate) as device:
+                        self.assertEqual(device, "DISPOSABLE-1")
+                        self.assertEqual(failure, "test")
+                        raise RuntimeError("simulated failure")
+
+                self.assertEqual(calls[0][0], "create")
+                self.assertEqual(calls[0][-2:], [template["type"], template["runtime"]])
+                self.assertIn(["bootstatus", "DISPOSABLE-1", "-b"], calls)
+                if failure != "bootstatus":
+                    self.assertIn(["keychain", "DISPOSABLE-1", "add-root-cert", str(certificate)], calls)
+                self.assertEqual(calls[-1], ["delete", "DISPOSABLE-1"])
+
     def test_multiple_test_selections_reach_xcode_as_separate_arguments(self):
         with tempfile.TemporaryDirectory() as directory:
             events = []
@@ -104,15 +184,12 @@ class XcodeTestRunnerTests(unittest.TestCase):
 
     def test_simulator_platform_comes_from_runtime_and_rejects_a_mismatched_override(self):
         devices = {
-            "com.apple.CoreSimulator.SimRuntime.tvOS-18-5": [{"udid": "TV-1", "name": "Custom name"}],
-            "com.apple.CoreSimulator.SimRuntime.iOS-18-6": [{"udid": "PHONE-1", "name": "Phone"}],
+            SIMULATORS["TV-SIM-1"]["runtime"]: [{"udid": "TV-SIM-1", "name": "Apple TV", "deviceTypeIdentifier": "Apple-TV-Type"}],
+            SIMULATORS["SIM-1"]["runtime"]: [{"udid": "SIM-1", "name": "iPhone", "deviceTypeIdentifier": "iPhone-Type"}],
             "com.apple.CoreSimulator.SimRuntime.watchOS-26-0": [{"udid": "WATCH-1", "name": "Watch"}],
         }
         with patch.object(runner.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps({"devices": devices}))):
-            self.assertEqual(
-                runner.simulators(),
-                {"TV-1": {"name": "Custom name", "os": "tvOS"}, "PHONE-1": {"name": "Phone", "os": "iOS"}},
-            )
+            self.assertEqual(runner.simulators(), SIMULATORS)
         with (
             patch.object(runner, "simulators", return_value={"TV-1": {"name": "Custom name", "os": "tvOS"}}),
             patch.object(runner, "generate") as generate,
