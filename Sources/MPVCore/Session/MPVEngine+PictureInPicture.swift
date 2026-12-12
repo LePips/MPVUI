@@ -169,7 +169,7 @@ package extension MPVSession {
     }
 
     func seekForPictureInPicture(to time: Duration) async -> Bool {
-        await (try? performSeek(to: time, timeout: .seconds(8), pausesAfterEnd: true)) != nil
+        await (try? performSeek(.absolute(time), timeout: .seconds(8), pausesAfterEnd: true)) != nil
     }
 
     private func isCurrentNativePiPRequest(_ request: NativePiPCompositionRequest) -> Bool {

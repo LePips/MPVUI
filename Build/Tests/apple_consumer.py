@@ -51,6 +51,13 @@ let package = Package(name: "Consumer", platforms: [.macOS(.v15)],
 import MPVUI
 import SwiftUI
 @main struct Consumer {
+    @MainActor static func checkSessionCallbacks(_ controller: MPVSessionController) {
+        let _: (Duration) -> Void = controller.seek(to:)
+        let _: (Duration) -> Void = controller.seek(by:)
+        let _: (Duration, Duration) async throws -> MPVSeekResult = controller.session.seekAndWait(to:timeout:)
+        let _: (MPVSessionCommand, String?) throws -> MPVSessionOperation = controller.session.send
+    }
+
     @MainActor static func main() async {
         let configuration = MPVPlayerConfiguration(
             automaticallyPlays: false,
@@ -60,6 +67,19 @@ import SwiftUI
             renderingQuality: .init(isDebandingEnabled: true)
         )
         let player = MPVPlayer(configuration: configuration)
+        // These method references and command payloads are used by existing Swift clients.
+        let _: (Duration) -> Void = player.seek(to:)
+        let _: (Duration) -> Void = player.seek(by:)
+        let _: (Duration, Duration) async throws -> MPVSeekResult = player.seekAndWait(to:timeout:)
+        let _: (Duration, Duration) async throws -> MPVSeekResult = player.seekAndWait(by:timeout:)
+        func seekTime(_ command: MPVSessionCommand) -> Duration? {
+            switch command {
+            case let .seek(to: time), let .seekByOffset(time): time
+            default: nil
+            }
+        }
+        precondition(seekTime(.seek(to: .seconds(2))) == .seconds(2))
+        precondition(seekTime(.seekByOffset(.seconds(-1))) == .seconds(-1))
         precondition(!player.isPlaybackReady && player.generation == 0)
         var events = player.makeEventStream().makeAsyncIterator()
         if case let .snapshot(snapshot) = await events.next()?.change {

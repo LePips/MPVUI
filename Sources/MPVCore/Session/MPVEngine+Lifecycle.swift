@@ -223,7 +223,12 @@ package extension MPVSession {
         }
         diagnosticsTimer?.cancel()
         diagnosticsTimer = nil
-        cancelPendingSeek()
+        // Retire an unsent wait before capturing the position for a replacement client.
+        if preservePlayback {
+            seeks.cancelWaiter()
+        } else {
+            seeks.reset()
+        }
 
         // A deferred load has no native session to retire. Preserve its
         // pending state across surface changes, but fully clear it on shutdown.
@@ -232,19 +237,16 @@ package extension MPVSession {
         }
 
         if handle != nil, preservePlayback, isFileLoaded || isLoading {
-            lastPosition =
-                pendingSeekAfterLoad
-                    ?? getDouble("time-pos").flatMap(Duration.init(mpvSeconds:))
-                    ?? lastPosition
-
-            pendingStartTime = lastPosition
-            pendingSeekAfterLoad = nil
+            let destination = seeks.pendingDestination()
+                ?? .init(position: getDouble("time-pos").flatMap(Duration.init(mpvSeconds:)) ?? lastPosition, precision: .exact)
+            lastPosition = destination.position
+            needsSourceLoad = sourceURL != nil
+            seeks.prepareLoad(at: destination)
 
             if !isPlaybackHeldForDisplay {
                 shouldAutoPlay = !(getFlag("pause") ?? isPaused)
             }
 
-            needsSourceLoad = sourceURL != nil
             snapshotRuntimeProperties()
             pendingExternalTracks = externalTracks
         }
@@ -271,6 +273,7 @@ package extension MPVSession {
 
             lifecycleDiagnostics.handlesDestroyed &+= 1
         }
+        seeks.retireNative()
 
         // Canceled async readers may hold security-scoped resources until the
         // native handle has joined its command workers above.
@@ -303,8 +306,6 @@ package extension MPVSession {
             didReachEnd = false
             sourceURL = nil
             sourceArgument = nil
-            pendingStartTime = nil
-            pendingSeekAfterLoad = nil
             needsSourceLoad = false
             lastPosition = .zero
             lastDuration = .zero

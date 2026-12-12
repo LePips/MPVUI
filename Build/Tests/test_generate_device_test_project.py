@@ -46,11 +46,15 @@ class DeviceTestProjectTests(unittest.TestCase):
         self.assertEqual(team([], {project.TEAM_ENVIRONMENT: "ENVTEAM001"}), "ENVTEAM001")
         self.assertEqual(team(["--team", "FLAGTEAM01"], {project.TEAM_ENVIRONMENT: "ENVTEAM001"}), "FLAGTEAM01")
 
-    def test_audio_system_opt_in_reaches_the_test_process(self):
-        for enabled in ("0", "1"):
-            with patch.dict(project.os.environ, {"MPVUI_RUN_NATIVE_AUDIO_TESTS": enabled}):
-                spec = project.project_spec(self.repository, self.output, None, "tvOS")
-            self.assertEqual(spec["schemes"][project.SCHEME]["test"]["environmentVariables"]["MPVUI_RUN_NATIVE_AUDIO_TESTS"], enabled)
+    def test_playback_system_opt_in_reaches_the_test_process(self):
+        for key in (
+            "MPVUI_RUN_NATIVE_AUDIO_TESTS",
+            "MPVUI_RUN_AIRPLAY_VIDEO_TESTS",
+        ):
+            for enabled in ("0", "1"):
+                with patch.dict(project.os.environ, {key: enabled}):
+                    spec = project.project_spec(self.repository, self.output, None)
+                self.assertEqual(spec["schemes"][project.SCHEME]["test"]["environmentVariables"][key], enabled)
 
     def test_local_audio_reference_is_bundled_for_the_device(self):
         reference = self.repository / "reference.mkv"

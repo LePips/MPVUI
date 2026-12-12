@@ -442,13 +442,11 @@ package extension MPVSession {
     private func attachVideoOutput(to target: MPVRenderTarget) {
         dispatchPrecondition(condition: .onQueue(queue))
 
-        // Enabling video replaces mpv's position source. Capture the audio
-        // timeline first, including any seek requested while the file opens.
+        // Enabling video replaces mpv's position source. An outstanding seek
+        // still owns the destination when we realign audio and video.
         let currentPosition = isRequestedPlaylistEntryActive ? getDouble("time-pos").flatMap(Duration.init(mpvSeconds:)) : nil
-
-        let position = pendingSeekAfterLoad
-            ?? currentPosition
-            ?? lastPosition
+        let destination = seeks.pendingDestination()
+            ?? .init(position: (currentPosition ?? lastPosition).clampPositiveOrZero, precision: .exact)
 
         renderTarget = target
         outputHeadroom = target.outputHeadroom
@@ -494,10 +492,10 @@ package extension MPVSession {
                 // Reset both decoders and clocks together so queued audio cannot
                 // run ahead of the newly attached video. FILE_LOADED may still
                 // be queued even though native track selection has completed.
-                pendingSeekAfterLoad = position.clampPositiveOrZero
+                seeks.enqueue(destination)
 
                 if isFileLoaded {
-                    applyPendingSeekAfterLoad()
+                    applyDeferredSeek()
                 }
             }
 

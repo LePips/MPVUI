@@ -1,10 +1,30 @@
 import CMPV
+import Dispatch
 import Foundation
 import MPVCore
 import Synchronization
 import Testing
 
 struct MPVSessionContractTests {
+
+    @Test
+    func `concurrent submissions reserve distinct generations in operation order`() {
+        let player = session()
+        defer { player.close() }
+        let operations = Mutex<[MPVSessionOperation]>([])
+        DispatchQueue.concurrentPerform(iterations: 32) { _ in
+            do {
+                let operation = try player.send(.stop)
+                operations.withLock { $0.append(operation) }
+            } catch {
+                Issue.record(error)
+            }
+        }
+
+        let generations = operations.withLock { $0.sorted { $0.id < $1.id }.map(\.generation) }
+        #expect(generations == Array(UInt64(1) ... 32))
+        #expect(player.snapshot.generation == 32)
+    }
 
     @Test
     func `startup distinguishes video from audio cover art and explicit video off`() {
@@ -174,13 +194,38 @@ struct MPVSessionContractTests {
 
         try player.send(.executeCommand("no-osd", arguments: ["raw", "expand-properties", "set", "options/sub-text-intercept", "yes"]))
         #expect(player.snapshot.error == .reservedProperty(name: "options/sub-text-intercept"))
+        let dynamicName = "${missing:sub-text-intercept}"
+        try player.send(.executeCommand("expand-properties", arguments: ["cycle-values", "!reverse", dynamicName, "yes"]))
+        #expect(player.snapshot.error == .reservedProperty(name: dynamicName))
+        try player.send(.executeCommand("expand-properties", arguments: ["raw", "set", dynamicName, "yes"]))
+        guard case .commandFailed = player.snapshot.error else {
+            Issue.record("A trailing raw flag must disable property expansion")
+            return
+        }
+
         #expect(player.snapshot.generation == 0)
         #expect(player.queue.sync { player.handle == nil })
 
         player.queue.sync {
-            player.recordPersistentCommandMutation(["no-osd", "cycle_values", "audio-delay", "0", "1"])
+            player.recordPersistentCommandMutation(.init(["no-osd", "cycle_values", "audio-delay", "0", "1"]))
             #expect(player.commandMutatedOptions == ["audio-delay"])
         }
+    }
+
+    @Test
+    func `native commands reject incomplete argument lists before dispatch`() {
+        let unexpectedDispatch: (UnsafeMutablePointer<UnsafePointer<CChar>?>) -> Int32 = { _ in
+            Issue.record("Submitted an incomplete command to libmpv")
+            return 0
+        }
+
+        #expect(MPVSession.withCommandArguments([], unexpectedDispatch) == MPV_ERROR_INVALID_PARAMETER.rawValue)
+        let status = MPVSession.withCommandArguments(
+            ["sub-add", "track.srt", "auto", "", "en"],
+            duplicate: { $0 == "auto" ? nil : strdup($0) },
+            unexpectedDispatch
+        )
+        #expect(status == MPV_ERROR_NOMEM.rawValue)
     }
 
     @Test
@@ -346,6 +391,10 @@ struct MPVSessionContractTests {
         #expect(first.generation == 0 && third.generation == 0)
         #expect(player.snapshot.position == .seconds(9.625))
         #expect(player.snapshot.isPaused)
+
+        let fourth = try player.sendSeek(.relative(.seconds(1)), precision: .keyframes)
+        #expect(fourth.id == third.id + 1 && fourth.generation == third.generation)
+        #expect(player.snapshot.position == .seconds(10.625))
     }
 
     @Test
@@ -359,6 +408,7 @@ struct MPVSessionContractTests {
         #expect(player.snapshot.isClosed)
         #expect(player.snapshot.state == .stopped)
         #expect(throws: MPVPlayerError.clientUnavailable) { try player.send(.play) }
+        #expect(throws: MPVPlayerError.clientUnavailable) { try player.sendSeek(.absolute(.zero), precision: .keyframes) }
         #expect(player.queue.sync { player.handle == nil && player.lifecycleDiagnostics.handlesDestroyed == 1 })
 
         var final: MPVSessionSnapshot?

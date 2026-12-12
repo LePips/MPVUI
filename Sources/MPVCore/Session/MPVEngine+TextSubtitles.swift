@@ -1,10 +1,6 @@
 import CMPV
 import Foundation
 
-#if canImport(Darwin)
-import Darwin
-#endif
-
 // Observes semantic subtitle snapshots and manages cancellable cue queries.
 extension MPVSession {
 
@@ -73,25 +69,9 @@ extension MPVSession {
                         continuation: continuation
                     )
 
-                    let command = ["sub-text-cues", String(track.mpvID)]
-
-                    var arguments: [UnsafePointer<CChar>?] = command.map { argument in
-                        guard let duplicate = strdup(argument) else {
-                            return nil
-                        }
-
-                        return UnsafePointer(duplicate)
+                    let status = Self.withCommandArguments(["sub-text-cues", String(track.mpvID)]) {
+                        mpv_command_async(handle, id, $0)
                     }
-                    arguments.append(nil)
-
-                    defer {
-                        for case let pointer? in arguments {
-                            free(UnsafeMutablePointer(mutating: pointer))
-                        }
-                    }
-
-                    let status = mpv_command_async(handle, id, &arguments)
-
                     if status < 0 {
                         subtitleQueries.removeValue(forKey: id)
                         continuation.resume(throwing: subtitleQueryError(status))

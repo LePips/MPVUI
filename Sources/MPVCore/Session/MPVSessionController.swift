@@ -96,8 +96,7 @@ public final class MPVSessionController {
 
     /// Submits a typed command and reports submission failures through ``lastError``.
     public func send(_ command: MPVSessionCommand) {
-        do { generation = try session.send(command).generation }
-        catch { lastError = error as? MPVPlayerError ?? .clientUnavailable }
+        submit { try session.send(command) }
     }
 
     /// Replaces the source with optional per-load playback settings.
@@ -131,12 +130,22 @@ public final class MPVSessionController {
 
     /// Seeks to an absolute source timestamp.
     public func seek(to time: Duration) {
-        send(.seek(to: time))
+        seek(to: time, precision: .exact)
+    }
+
+    /// Seeks to a source timestamp with the requested precision.
+    public func seek(to time: Duration, precision: MPVSeekPrecision) {
+        submit { try session.sendSeek(.absolute(time), precision: precision) }
     }
 
     /// Seeks relative to the current or pending position.
     public func seek(by offset: Duration) {
-        send(.seekByOffset(offset))
+        seek(by: offset, precision: .exact)
+    }
+
+    /// Seeks forward or backward with the requested precision.
+    public func seek(by offset: Duration, precision: MPVSeekPrecision) {
+        submit { try session.sendSeek(.relative(offset), precision: precision) }
     }
 
     /// Selects a track from the current source.
@@ -162,6 +171,11 @@ public final class MPVSessionController {
     /// Clears a recoverable failure.
     public func clearLastError() {
         send(.clearLastError)
+    }
+
+    private func submit(_ operation: () throws -> MPVSessionOperation) {
+        do { generation = try operation().generation }
+        catch { lastError = error as? MPVPlayerError ?? .clientUnavailable }
     }
 
     private func apply(_ value: MPVSessionSnapshot) {

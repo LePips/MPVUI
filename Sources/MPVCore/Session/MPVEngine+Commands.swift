@@ -40,9 +40,40 @@ package extension MPVSession {
         format(duration.seconds)
     }
 
+    // libmpv treats the first null pointer as the end of the command. Never submit a partial list.
+    static func withCommandArguments(
+        _ arguments: [String],
+        duplicate: (String) -> UnsafeMutablePointer<CChar>? = { strdup($0) },
+        _ command: (UnsafeMutablePointer<UnsafePointer<CChar>?>) -> Int32
+    ) -> Int32 {
+        guard !arguments.isEmpty else { return MPV_ERROR_INVALID_PARAMETER.rawValue }
+
+        var pointers: [UnsafePointer<CChar>?] = []
+        pointers.reserveCapacity(arguments.count + 1)
+        defer {
+            for case let pointer? in pointers {
+                free(UnsafeMutablePointer(mutating: pointer))
+            }
+        }
+
+        for argument in arguments {
+            guard !argument.utf8.contains(0) else { return MPV_ERROR_INVALID_PARAMETER.rawValue }
+            guard let pointer = duplicate(argument) else { return MPV_ERROR_NOMEM.rawValue }
+
+            pointers.append(UnsafePointer(pointer))
+        }
+        pointers.append(nil)
+        return command(&pointers)
+    }
+
     private static func canonicalOptionName(_ name: String) -> String {
         let property = name.hasPrefix("options/") ? String(name.dropFirst("options/".count)) : name
-        return property == "video" ? "vid" : property
+        return switch property {
+        case "video": "vid"
+        case "audio": "aid"
+        case "sub": "sid"
+        default: property
+        }
     }
 
     func performPropertySet(_ name: String, value: String) {
@@ -72,12 +103,14 @@ package extension MPVSession {
         guard !name.isEmpty else {
             return
         }
-        guard !([name] + arguments).contains(where: { $0.contains("\0") }) else {
+
+        let parsed = MPVOptionOwnership.Command([name] + arguments)
+        guard !parsed.tokens.contains(where: { $0.contains("\0") }) else {
             queue.async { [weak self] in self?.publishCommandError(MPV_ERROR_INVALID_PARAMETER.rawValue, context: "Command") }
             return
         }
 
-        if let property = MPVOptionOwnership.rendererPropertyModified(by: name, arguments: arguments) {
+        if let property = parsed.protectedProperty {
             queue.async { [weak self] in
                 self?.publish(.error(.reservedProperty(name: property), fatal: false))
             }
@@ -85,10 +118,8 @@ package extension MPVSession {
             return
         }
 
-        let (commandName, commandArguments) = MPVOptionOwnership.commandComponents(name, arguments: arguments)
-
         if ["loadfile", "loadlist", "playlist-next", "playlist-prev", "playlist-play-index", "playlist-remove", "playlist-clear"]
-            .contains(commandName)
+            .contains(parsed.name)
         {
             queue.async { [weak self] in
                 self?.publish(
@@ -106,39 +137,32 @@ package extension MPVSession {
             return
         }
 
-        if commandName == "stop", commandArguments.isEmpty {
+        if parsed.name == "stop", parsed.arguments.isEmpty {
             stop()
             return
         }
 
-        if commandName == "set",
-           commandArguments.count == 2,
-           let property = commandArguments.first,
+        if parsed.name == "set",
+           parsed.arguments.count == 2,
+           let property = parsed.arguments.first,
            Self.canonicalOptionName(property) == "vid",
-           let value = commandArguments.last
+           let value = parsed.arguments.last
         {
             setProperty(property, to: value)
             return
         }
 
-        command([name] + arguments, allowsStoppedClient: true)
+        command(parsed, allowsStoppedClient: true)
     }
 
-    func recordPersistentCommandMutation(_ arguments: [String]) {
-        guard let name = arguments.first else {
-            return
-        }
-
-        let (command, arguments) = MPVOptionOwnership.commandComponents(name, arguments: Array(arguments.dropFirst()))
+    func recordPersistentCommandMutation(_ command: MPVOptionOwnership.Command) {
         let property: String
 
-        if ["set", "add", "multiply", "cycle", "cycle-values", "change-list"].contains(command),
-           let name = arguments.first
-        {
+        if let name = command.property {
             recordPlaybackPolicyMutation(name)
             property = Self.canonicalOptionName(name)
-        } else if command == "vf" || command == "af" {
-            property = command
+        } else if command.name == "vf" || command.name == "af" {
+            property = command.name
         } else {
             return
         }
@@ -149,14 +173,12 @@ package extension MPVSession {
         guard !property.isEmpty,
               !property.contains("/"),
               !MPVOptionOwnership.reservedProperties.contains(property),
+              !MPVOptionOwnership.timelineProperties.contains(property),
               ![
                   "start",
                   "end",
                   "length",
                   "playlist-start",
-                  "time-pos",
-                  "percent-pos",
-                  "chapter",
                   "playlist-pos",
                   "playlist-pos-1",
                   "playlist-playing-pos"
@@ -247,80 +269,46 @@ package extension MPVSession {
         try check(mpv_set_option_string(handle, name, value), context: "Set option \(name)")
     }
 
-    func command(_ arguments: [String], allowsStoppedClient: Bool = false) {
+    func command(_ command: MPVOptionOwnership.Command, allowsStoppedClient: Bool = false) {
         queue.async { [weak self] in
             guard let self else {
                 return
-            }
-
-            if let name = arguments.first {
-                let (command, values) = MPVOptionOwnership.commandComponents(name, arguments: Array(arguments.dropFirst()))
-                if ["seek", "frame-step", "frame-back-step", "revert-seek"].contains(command)
-                    ||
-                    (["set", "add", "cycle"].contains(command) && values.first
-                        .map { ["time-pos", "percent-pos", "chapter"].contains($0) } == true)
-                {
-                    self.cancelPendingSeek()
-                }
             }
 
             if allowsStoppedClient {
                 self.createStoppedClientForExplicitCommandIfNeeded()
             }
 
-            let status = self.runCommand(arguments)
+            let status = self.runCommand(command)
+            self.finishRawCommand(command, status: status)
+        }
+    }
 
-            if status < 0 {
-                self.publishCommandError(status, context: arguments.first ?? "Command")
-            }
+    func finishRawCommand(_ command: MPVOptionOwnership.Command, status: Int32) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard status >= 0 else {
+            publishCommandError(status, context: command.tokens.first ?? "Command")
+            return
+        }
+
+        if ["seek", "sub-seek", "frame-step", "frame-back-step", "revert-seek"].contains(command.name) {
+            seeks.reset()
+        } else if let property = command.property {
+            didWriteProperty(Self.canonicalOptionName(property))
         }
     }
 
     func runCommand(_ arguments: [String]) -> Int32 {
-        dispatchPrecondition(condition: .onQueue(queue))
-        guard !arguments.contains(where: { $0.contains("\0") }) else { return MPV_ERROR_INVALID_PARAMETER.rawValue }
-        guard let handle else { return MPV_ERROR_UNINITIALIZED.rawValue }
-
-        var cArguments: [UnsafePointer<CChar>?] = arguments.map { argument in
-            guard let duplicate = strdup(argument) else { return nil }
-
-            return UnsafePointer(duplicate)
-        }
-        cArguments.append(nil)
-
-        defer {
-            for case let pointer? in cArguments {
-                free(UnsafeMutablePointer(mutating: pointer))
-            }
-        }
-
-        let status = mpv_command(handle, &cArguments)
-        recordAcceptedCommand(arguments, status: status)
-
-        return status
+        runCommand(MPVOptionOwnership.Command(arguments))
     }
 
     func runCommandReturningValue(_ arguments: [String]) -> (Int32, MPVNodeValue?) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard !arguments.contains(where: { $0.contains("\0") }) else { return (MPV_ERROR_INVALID_PARAMETER.rawValue, nil) }
         guard let handle else { return (MPV_ERROR_UNINITIALIZED.rawValue, nil) }
 
-        var cArguments: [UnsafePointer<CChar>?] = arguments.map { argument in
-            guard let duplicate = strdup(argument) else { return nil }
-
-            return UnsafePointer(duplicate)
-        }
-        cArguments.append(nil)
-
-        defer {
-            for case let pointer? in cArguments {
-                free(UnsafeMutablePointer(mutating: pointer))
-            }
-        }
-
         var result = mpv_node()
-        let status = mpv_command_ret(handle, &cArguments, &result)
-        recordAcceptedCommand(arguments, status: status)
+        let status = Self.withCommandArguments(arguments) { mpv_command_ret(handle, $0, &result) }
+        recordAcceptedCommand(.init(arguments), status: status)
         guard status >= 0 else { return (status, nil) }
 
         defer { mpv_free_node_contents(&result) }
@@ -344,38 +332,40 @@ package extension MPVSession {
             return
         }
 
-        desiredProperties[Self.canonicalOptionName(name)] = value
-
-        if ["vid", "aid", "sid", "secondary-sid"].contains(Self.canonicalOptionName(name)) {
-            trackSelectionRevisions[Self.canonicalOptionName(name), default: 0] &+= 1
-        }
-
-        let audioSetting = ["volume", "mute", "speed"].contains(Self.canonicalOptionName(name))
-
-        guard handle != nil else {
-            if audioSetting {
-                refreshAudioState()
+        // A rejected write must not become a replay setting or supersede an
+        // outstanding track import or seek. Without a client, defer the write.
+        let property = Self.canonicalOptionName(name)
+        if handle != nil {
+            let status = setPropertyImmediately(name, to: value)
+            guard status >= 0 else {
+                publishCommandError(status, context: "Set \(name)")
+                return
             }
-
-            return
         }
 
-        let status = setPropertyImmediately(name, to: value)
-
-        if status < 0 {
-            publishCommandError(status, context: "Set \(name)")
-            return
+        if !MPVOptionOwnership.timelineProperties.contains(property) {
+            desiredProperties[property] = value
         }
 
-        recordPlaybackPolicyMutation(name)
+        if ["vid", "aid", "sid", "secondary-sid"].contains(property) {
+            trackSelectionRevisions[property, default: 0] &+= 1
+        }
 
-        if Self.canonicalOptionName(name) == "vid" {
-            continuePreloadIfPossible()
-        } else if audioSetting {
+        if handle != nil {
+            didWriteProperty(property)
+            recordPlaybackPolicyMutation(name)
+        }
+
+        if ["volume", "mute", "speed"].contains(property) {
             refreshAudioState()
-        } else if Self.textSubtitleSnapshotRefreshProperties.contains(
-            name.lowercased()
-        ) {
+            return
+        }
+
+        guard handle != nil else { return }
+
+        if property == "vid" {
+            continuePreloadIfPossible()
+        } else if Self.textSubtitleSnapshotRefreshProperties.contains(property.lowercased()) {
             // `sub-text-snapshot` is a computed property. mpv updates the
             // value synchronously when subtitle settings change, but does not emit
             // a property-change notification for that dependency, so refresh
@@ -465,6 +455,22 @@ package extension MPVSession {
 
     func mpvErrorMessage(_ code: Int32) -> String {
         mpv_error_string(code).map { String(cString: $0) } ?? "Unknown mpv error"
+    }
+
+    private func runCommand(_ command: MPVOptionOwnership.Command) -> Int32 {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let handle else { return MPV_ERROR_UNINITIALIZED.rawValue }
+
+        let status = Self.withCommandArguments(command.tokens) { mpv_command(handle, $0) }
+        recordAcceptedCommand(command, status: status)
+
+        return status
+    }
+
+    private func didWriteProperty(_ name: String) {
+        if MPVOptionOwnership.timelineProperties.contains(name) {
+            seeks.reset()
+        }
     }
 
     private func createStoppedClientForExplicitCommandIfNeeded() {

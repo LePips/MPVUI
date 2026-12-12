@@ -425,7 +425,7 @@ package extension MPVSession {
     }
 
     func publishFatalError(_ error: MPVPlayerError, globally: Bool = false) {
-        failPendingSeek(error)
+        seeks.reset(throwing: error)
         cancelExternalTrackRequests()
         fatalPlaybackError = error
         lastState = .failed(error)

@@ -9,6 +9,13 @@ import Testing
 @MainActor
 struct MPVExternalPlaybackTests {
 
+    enum SeekInterruption: CaseIterable {
+
+        case cancel
+        case supersede
+        case timeout
+    }
+
     // The simulator checks HDR metadata and compressed packets.
     // HDR playback and GPU tone mapping need capabilities available on physical hardware.
     private nonisolated static let playbackMedia = [
@@ -62,7 +69,10 @@ struct MPVExternalPlaybackTests {
 
         let retained = try #require(controller)
         retained.updateAudio()
-        retained.seek(to: .seconds(1))
+        await #expect(throws: MPVPlayerError.seekUnavailable) {
+            try await retained.seekAndWait(.absolute(.seconds(1)), precision: .keyframes, timeout: .seconds(1))
+        }
+        retained.seek(.absolute(.seconds(1)))
         retained.setPlaying(true)
         retained.stop()
         #expect(!retained.controlsPlayback && retained.systemPlayer.currentItem == nil)
@@ -173,8 +183,12 @@ struct MPVExternalPlaybackTests {
         )
 
         for target in [Duration.seconds(4), .seconds(2)] {
-            let seek = try await player.seekAndWait(to: target, timeout: .seconds(30))
-            #expect(seek.target == target)
+            let seek = if target == .seconds(4) {
+                try await player.seekAndWait(to: target, timeout: .seconds(30))
+            } else {
+                try await player.seekAndWait(by: target - player.position, precision: .keyframes, timeout: .seconds(30))
+            }
+            #expect(abs((seek.target - target).seconds) < 0.05)
             #expect(
                 abs((seek.position - target).seconds) < 0.2,
                 """
@@ -204,6 +218,74 @@ struct MPVExternalPlaybackTests {
     }
 
     @Test
+    func `missing source during an external seek reports the restart failure and restores local control`() async throws {
+        let files = try TemporaryTestDirectory()
+        defer { files.remove() }
+        let source = files.url.appendingPathComponent("movie.mkv")
+        try FileManager.default.copyItem(at: TestPaths.multitrackMedia, to: source)
+
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        try await fixture.loadPaused(source, at: .seconds(8))
+        player.disableTrack(.subtitle)
+        let playback = player.externalPlayback
+        try await playback.start()
+        try #require(playback.preparationPlan?.requiresLocalHLS == true)
+        try FileManager.default.removeItem(at: source)
+
+        // Seeking before the packaged window must reopen the source.
+        do {
+            _ = try await player.seekAndWait(to: .seconds(2), precision: .keyframes)
+            Issue.record("Rebuilding the window succeeded after its source disappeared")
+        } catch let error as MPVPlayerError {
+            guard case .externalPlaybackFailed = error else { throw error }
+
+            #expect(playback.lastError == error)
+        }
+        #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+    }
+
+    @Test(arguments: SeekInterruption.allCases)
+    func `external seek interruption preserves the latest requested window`(_ interruption: SeekInterruption) async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        try await fixture.loadPaused(TestPaths.multitrackMedia, at: .seconds(8))
+        player.disableTrack(.subtitle)
+        let playback = player.externalPlayback
+        try await playback.start()
+
+        let target = Duration.seconds(4)
+        let seek = Task {
+            try await player.seekAndWait(
+                to: target,
+                precision: .keyframes,
+                timeout: interruption == .timeout ? .nanoseconds(1) : .seconds(30)
+            )
+        }
+        if interruption == .timeout {
+            await #expect(throws: MPVPlayerError.seekTimedOut) { try await seek.value }
+        } else {
+            try await eventually("seek starts rebuilding the HLS window", pollInterval: .milliseconds(1)) { playback.isPreparing }
+            if interruption == .cancel {
+                seek.cancel()
+            } else {
+                let replacement = try await player.seekAndWait(by: .seconds(-1), precision: .keyframes, timeout: .seconds(30))
+                #expect(replacement.target == .seconds(3))
+            }
+            await #expect(throws: CancellationError.self) { try await seek.value }
+        }
+
+        // Canceling the wait leaves the accepted seek in effect. Only a newer seek changes the target.
+        let expected = interruption == .supersede ? .seconds(3) : target
+        try await eventually("the latest window is prepared at its source time", timeout: .seconds(30)) {
+            playback.isPrepared && player.isPaused && abs((player.position - expected).seconds) < 0.2
+        }
+        #expect(playback.lastError == nil)
+    }
+
+    @Test
     func `cancelling preparation restores local playback`() async throws {
         let fixture = PlaybackFixture()
         defer { fixture.close() }
@@ -225,6 +307,22 @@ struct MPVExternalPlaybackTests {
         #expect(player.externalPlayback.lastError == nil)
         #expect(player.externalPlayback.preparationPlan == nil)
         try await eventually("cancelled handoff restored") { player.isPaused && abs(player.position.seconds - 1) < 0.2 }
+    }
+
+    @Test
+    func `an already cancelled alternate preparation leaves a prepared item alone`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"))
+        let playback = fixture.player.externalPlayback
+        try await playback.start()
+        let item = try #require(playback.systemPlayer.currentItem)
+        let task = Task { try await playback.start(using: TestPaths.baselineMedia) }
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(playback.isPrepared && playback.systemPlayer.currentItem === item)
+        #expect(playback.lastError == nil)
     }
 
     @Test
@@ -252,11 +350,16 @@ struct MPVExternalPlaybackTests {
         #expect(!player.externalPlayback.isPrepared)
     }
 
-    @Test
-    func `route selection defers packaging and disconnect restores custom playback`() async throws {
-        let fixture = PlaybackFixture()
+    @Test(arguments: [false, true])
+    func `route selection defers packaging and disconnect restores custom playback`(videoActivityChangesFirst: Bool) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            logLevel: .info,
+            videoOutput: .sampleBuffer
+        ))
         defer { fixture.close() }
-        try await fixture.loadPaused(TestPaths.multitrackMedia, at: .seconds(4))
+        try await fixture.loadPaused(TestPaths.multitrackMedia, at: .seconds(8))
         fixture.player.disableTrack(.subtitle)
 
         let playback = fixture.player.externalPlayback
@@ -279,14 +382,66 @@ struct MPVExternalPlaybackTests {
 
         #expect(playback.systemPlayer.currentItem === item)
 
-        playback.updateAirPlayRoute(isSelected: false)
+        // Move outside the initial HLS window, then disconnect while paused.
+        // The local renderer is still parked at eight seconds until handback.
+        _ = try await fixture.player.seekAndWait(to: .seconds(2), timeout: .seconds(30))
+        let window = try #require(playback.systemPlayer.currentItem)
+        try await eventually("rebuilt HLS window includes the next second") {
+            window.seekableTimeRanges.contains { $0.timeRangeValue.duration.seconds > 1 }
+        }
+        let landed = try await fixture.player.seekAndWait(to: .seconds(3), timeout: .seconds(30)).position
+        try #require(abs(landed.seconds - 3) < 0.2)
+        try #require(playback.systemPlayer.currentItem === window)
+        playback.updateExternalVideoActivity(isActive: true)
+        let marker = "LOCAL_PAUSED_POSITION="
+        var localPosition: Double?
+        fixture.player.logHandler = { message in
+            let text = message.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix(marker) {
+                let fields = text.dropFirst(marker.count).split(separator: "/")
+                if fields.count == 3, fields[0] == "yes", fields[1] == "no" {
+                    localPosition = Double(fields[2])
+                }
+            }
+        }
+        // AVPlayer switches back to its local clock when the receiver leaves.
+        // Deliver both notification orders without requiring a receiver on CI.
+        playback.systemPlayer.replaceCurrentItem(with: AVPlayerItem(asset: window.asset))
+        try #require(abs(playback.systemPlayer.currentTime().seconds) < 0.05)
+        if videoActivityChangesFirst {
+            playback.updateExternalVideoActivity(isActive: false)
+            playback.updateAirPlayRoute(isSelected: false)
+        } else {
+            playback.updateAirPlayRoute(isSelected: false)
+            playback.updateExternalVideoActivity(isActive: false)
+        }
 
         #expect(!playback.isPreparing && !playback.isPrepared)
         #expect(playback.systemPlayer.currentItem == nil)
 
-        try await eventually("route disconnect restores mpv") {
-            fixture.player.isPaused && abs(fixture.player.position.seconds - 4) < 0.2
+        try await eventually("paused mpv has completed the seek to the receiver's position") {
+            fixture.player.executeCommand("expand-properties", arguments: ["print-text", marker + "${pause}/${seeking}/${=time-pos}"])
+            return fixture.player.isPlaybackReady && fixture.player.state == .paused
+                && abs(fixture.player.position.seconds - landed.seconds) < 0.2
+                && localPosition.map { abs($0 - landed.seconds) < 0.2 } == true
         }
+    }
+
+    @Test
+    func `stopping the player cancels a queued route handoff`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"))
+        let player = fixture.player
+        let playback = player.externalPlayback
+        playback.updateAirPlayRoute(isSelected: true)
+        player.stop()
+
+        // A queued handoff still sees the same source and tracks retained for replay.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(player.state == .stopped)
+        #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+        #expect(playback.lastError == nil)
     }
 
     @Test(arguments: [false, true])
@@ -607,6 +762,10 @@ struct MPVExternalPlaybackTests {
 
         #expect(player.externalPlayback.systemPlayer.volume == 0.23)
         #expect(player.externalPlayback.systemPlayer.isMuted)
+        let target = Duration.seconds(3.5)
+        let seek = try await player.seekAndWait(to: target, precision: .keyframes)
+        #expect(seek.target == target)
+        #expect(abs(seek.position.seconds - player.externalPlayback.systemPlayer.currentTime().seconds) < 0.2)
         player.seek(to: .seconds(2))
         try await eventually("system seek") { abs(player.position.seconds - 2) < 0.2 && player.state == .paused }
         player.externalPlayback.stop()
@@ -614,6 +773,38 @@ struct MPVExternalPlaybackTests {
 
         #expect(!player.externalPlayback.isPrepared)
         #expect(player.mediaInformation.sourceURL == TestPaths.baselineMedia)
+    }
+
+    @Test
+    func `direct keyframe seeks respect signed offsets and accumulate pending requests`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"), at: .seconds(1))
+        try await player.externalPlayback.start()
+        #expect(player.externalPlayback.preparationPlan == .direct)
+
+        await #expect(throws: MPVPlayerError.seekTimedOut) {
+            try await player.seekAndWait(by: .seconds(2), precision: .keyframes, timeout: .zero)
+        }
+        let held = try await player.seekAndWait(by: .zero, precision: .keyframes)
+        #expect(abs(held.target.seconds - 1) < 0.1)
+        #expect(abs((held.position - held.target).seconds) < 0.05)
+
+        // Queue both requests in the same turn before AVPlayer completes the first.
+        player.seek(to: .seconds(2))
+        player.seek(by: .seconds(2), precision: .keyframes)
+        #expect(player.position == .seconds(4))
+        try await eventually("forward external seek lands at or after four seconds") {
+            player.isPaused && player.state == .paused && player.position.seconds >= 4 - 0.05
+        }
+
+        let origin = player.position
+        let back = try await player.seekAndWait(by: .seconds(-1), precision: .keyframes)
+        #expect(abs((back.target - (origin - .seconds(1))).seconds) < 0.05)
+        #expect(back.position <= back.target + .milliseconds(50))
+        #expect(abs(back.position.seconds - player.externalPlayback.systemPlayer.currentTime().seconds) < 0.05)
+        #expect(player.isPaused)
     }
 
     @Test(arguments: [

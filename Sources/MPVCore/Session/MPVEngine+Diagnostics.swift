@@ -39,15 +39,13 @@ package extension MPVSession {
         }
     }
 
-    func recordAcceptedCommand(_ arguments: [String], status: Int32) {
+    func recordAcceptedCommand(_ command: MPVOptionOwnership.Command, status: Int32) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard status >= 0, let name = arguments.first else { return }
+        guard status >= 0 else { return }
 
-        let (command, _) = MPVOptionOwnership.commandComponents(name, arguments: Array(arguments.dropFirst()))
+        recordPersistentCommandMutation(command)
 
-        recordPersistentCommandMutation(arguments)
-
-        switch command {
+        switch command.name {
         case "loadfile":
             lifecycleDiagnostics.loadCommands &+= 1
         case "seek":

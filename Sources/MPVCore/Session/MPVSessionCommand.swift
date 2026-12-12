@@ -109,15 +109,7 @@ public extension MPVSession {
     /// - Throws: ``MPVPlayerError/clientUnavailable`` if the session is closed.
     @discardableResult
     func send(_ command: MPVSessionCommand, sourceArgument: String? = nil) throws -> MPVSessionOperation {
-        try queue.sync {
-            guard !isClosed else { throw MPVPlayerError.clientUnavailable }
-
-            let id = nextOperationID
-
-            nextOperationID &+= 1
-
-            var generation = currentGeneration
-
+        try submit { generation in
             switch command {
             case let .load(url, playAutomatically, startTime):
                 generation &+= 1
@@ -139,9 +131,9 @@ public extension MPVSession {
                 generation &+= 1
                 stop(generation: generation)
 
-            case let .seek(time): seek(to: time)
+            case let .seek(time): seek(.absolute(time), precision: .exact)
 
-            case let .seekByOffset(time): seek(by: time)
+            case let .seekByOffset(time): seek(.relative(time), precision: .exact)
 
             case .stepForward: frameStep(backward: false)
 
@@ -181,9 +173,14 @@ public extension MPVSession {
                     self.record(.state(self.latestSnapshot.state))
                 }
             }
-
-            return MPVSessionOperation(id: id, generation: generation)
         }
+    }
+
+    /// Submits an absolute or relative seek with the requested precision.
+    /// Returns its operation identifier and generation, or throws if the session is closed.
+    @discardableResult
+    func sendSeek(_ position: MPVSeekPosition, precision: MPVSeekPrecision) throws -> MPVSessionOperation {
+        try submit { _ in seek(position, precision: precision) }
     }
 
     /// Accumulates renderer requests for the current source without changing its output.
@@ -229,5 +226,20 @@ public extension MPVSession {
     /// Repeated calls are harmless, and further commands are rejected.
     func close() {
         shutdownSynchronously()
+    }
+
+    private func submit(_ accept: (inout UInt64) -> Void) throws -> MPVSessionOperation {
+        try queue.sync {
+            guard !isClosed else { throw MPVPlayerError.clientUnavailable }
+
+            let id = nextOperationID
+            nextOperationID &+= 1
+            // A concurrent submit may already be queued ahead of the load or
+            // stop enqueued below. Reserve its generation before leaving the queue.
+            var generation = max(submittedGeneration, currentGeneration)
+            accept(&generation)
+            submittedGeneration = generation
+            return MPVSessionOperation(id: id, generation: generation)
+        }
     }
 }

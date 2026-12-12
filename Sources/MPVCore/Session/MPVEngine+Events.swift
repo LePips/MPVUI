@@ -219,7 +219,7 @@ package extension MPVSession {
 
             if deferredPlaylistEndStatus != nil {
                 deferredPlaylistEndStatus = nil
-                failPendingSeek(MPVPlayerError.seekUnavailable)
+                seeks.reset(throwing: MPVPlayerError.seekUnavailable)
                 cancelExternalTrackRequests()
             }
 
@@ -251,8 +251,7 @@ package extension MPVSession {
             isFileLoaded = true
             isIdle = false
             refreshTiming()
-            preparePendingSeekAfterLoad()
-            applyPendingSeekAfterLoad()
+            prepareSeeksAfterLoad()
             refreshBuffer()
             refreshAudioState()
             refreshMediaInformation()
@@ -266,7 +265,7 @@ package extension MPVSession {
             }
 
             clearTextSubtitleSnapshot()
-            pendingSeek?.sawSeek = true
+            seeks.didSeek()
             seekUptime = DispatchTime.now().uptimeNanoseconds
             isSeeking = true
             publishState(.seeking)
@@ -309,6 +308,9 @@ package extension MPVSession {
             }
 
             refreshTiming()
+            if advanceSeekOnRestart() {
+                return
+            }
             refreshBuffer()
             refreshTextSubtitleSnapshot()
             refreshState()
@@ -317,16 +319,13 @@ package extension MPVSession {
 
             // FILE_LOADED can publish .paused before a frame exists. A restart
             // also occurs for paused playback after its first frame is ready.
-            if let request = pendingSeek,
-               request.sawSeek,
-               abs((lastPosition - request.target).seconds) < 1
-            {
-                if isPaused, lastDuration > .zero, request.target == lastDuration {
+            if let target = seeks.settledDestination(at: lastPosition) {
+                if target.precision == .exact, isPaused, lastDuration > .zero, target.position == lastDuration {
                     // mpv can keep the last decoded frame on screen indefinitely while paused.
                     // An explicit seek to the endpoint must retire this item just as natural EOF does.
                     let status = runCommand(["stop", "keep-playlist"])
                     guard status >= 0 else {
-                        failPendingSeek(MPVPlayerError.seekFailed(code: status, message: mpvErrorMessage(status)))
+                        seeks.cancelWaiter(throwing: MPVPlayerError.seekFailed(code: status, message: mpvErrorMessage(status)))
                         return
                     }
 
@@ -392,7 +391,7 @@ package extension MPVSession {
 
         case MPV_EVENT_QUEUE_OVERFLOW:
             cancelSubtitleQueries()
-            failPendingSeek(MPVPlayerError.eventQueueOverflow)
+            seeks.reset(throwing: MPVPlayerError.eventQueueOverflow)
             // Native command replies have reserved queue slots even during overflow.
             cancelExternalTrackRequests()
 
@@ -418,6 +417,8 @@ package extension MPVSession {
     }
 
     func resetMediaObservations() {
+        isPausedForCache = false
+        seeks.retireNative()
         videoToolboxSessionUsesHardware = nil
         lastContainerFramesPerSecond = nil
         lastEstimatedFramesPerSecond = nil
@@ -575,7 +576,7 @@ package extension MPVSession {
             return
         }
         guard let data = event.data else {
-            cancelPendingSeek()
+            seeks.reset()
             playbackRequestIsActive = false
             publishState(.ended)
 
@@ -601,7 +602,7 @@ package extension MPVSession {
         }
 
         if endEvent.reason == MPV_END_FILE_REASON_REDIRECT {
-            cancelPendingSeek()
+            seeks.reset()
 
             let firstID = endEvent.playlist_insert_id
             let count = Int64(endEvent.playlist_insert_num_entries)
@@ -668,6 +669,7 @@ package extension MPVSession {
 
     private func finishPlayback(reason: mpv_end_file_reason, error: Int32 = 0) {
         let failedDuringLoad = !isFileLoaded
+        let terminalSeek = seeks.retireNative()
         cancelExternalTrackRequests()
 
         playbackRequestIsActive = false
@@ -684,24 +686,24 @@ package extension MPVSession {
 
         switch reason {
         case MPV_END_FILE_REASON_EOF:
+            seeks.discardExpired()
+            if let queued = seeks.queued, lastSeekable {
+                reloadCurrentSource(at: queued)
+                return
+            }
             didReachEnd = true
             lastPosition = lastDuration
             publishTiming()
             publishState(.ended)
 
-            // An exact seek to the endpoint can retire the VO without a
-            // playback-restart event. The terminal timeline is authoritative.
-            let reachedRequestedEnd = pendingSeek.map {
-                lastDuration > .zero && $0.target >= lastDuration - .milliseconds(1)
-            } ?? false
-            if reachedRequestedEnd {
+            if seeks.reachedEnd(duration: lastDuration, terminal: terminalSeek) {
                 completePendingSeek(at: lastPosition)
             } else {
-                failPendingSeek(MPVPlayerError.seekUnavailable)
+                seeks.reset(throwing: MPVPlayerError.seekUnavailable)
             }
 
         case MPV_END_FILE_REASON_STOP, MPV_END_FILE_REASON_QUIT:
-            cancelPendingSeek()
+            seeks.reset()
             publishState(.stopped)
 
         case MPV_END_FILE_REASON_ERROR:

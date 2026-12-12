@@ -2,7 +2,7 @@ import CMPV
 import Dispatch
 import Foundation
 
-// Loads sources and applies playback controls, including deferred seeks.
+// Loads sources and applies playback controls.
 package extension MPVSession {
 
     var requestedVideoSelection: String {
@@ -93,7 +93,7 @@ package extension MPVSession {
             self.seekUptime = nil
             self.dolbyVisionResolver.reset()
             self.videoToolboxSessionUsesHardware = nil
-            self.cancelPendingSeek()
+            self.seeks.reset(startTime: startTime?.clampPositiveOrZero ?? self.configuration.startTime)
             self.clearTextSubtitleSnapshot()
             self.stopSecurityScopedAccess()
             self.stopExternalSecurityScopedAccess()
@@ -102,11 +102,6 @@ package extension MPVSession {
             self.sourceURL = url
             self.sourceArgument = sourceArgument
 
-            self.pendingStartTime =
-                startTime?.clampPositiveOrZero
-                    ?? self.configuration.startTime
-
-            self.pendingSeekAfterLoad = nil
             self.needsSourceLoad = true
             self.shouldAutoPlay = playAutomatically ?? self.configuration.automaticallyPlays
             self.isWaitingForDisplayPreparation = waitForDisplayMatching && self.shouldAutoPlay
@@ -117,7 +112,7 @@ package extension MPVSession {
             self.fatalPlaybackError = nil
             self.isLoading = true
             self.isFileLoaded = false
-            self.lastPosition = self.pendingStartTime?.clampPositiveOrZero ?? .zero
+            self.lastPosition = self.seeks.startTime?.clampPositiveOrZero ?? .zero
             self.lastDuration = .zero
             self.lastSeekable = false
             self.desiredProperties.removeValue(forKey: "vid")
@@ -181,17 +176,9 @@ package extension MPVSession {
             self.currentGeneration = generation
             self.isWaitingForDisplayPreparation = false
 
-            if self.handle != nil, self.isFileLoaded {
-                let result = self.runCommand(["seek", Self.format(position), "absolute+exact"])
-
-                if result < 0 {
-                    self.publishCommandError(result, context: "Restore playback after external playback")
-                }
-            } else {
-                self.pendingStartTime = position
+            if self.requestSeek(.absolute(position), precision: .exact) {
+                self.lastPosition = position
             }
-
-            self.lastPosition = position
             self.setPlayingImmediately(!paused)
             self.publishTiming()
         }
@@ -233,7 +220,7 @@ package extension MPVSession {
             self.latestSnapshot.requestedVideoFeatures = nil
             self.cancelSubtitleQueries()
             self.cancelExternalTrackRequests()
-            self.cancelPendingSeek()
+            self.seeks.reset()
 
             // Snapshot before stop unloads the file and track selections.
             self.snapshotRuntimeProperties()
@@ -246,8 +233,6 @@ package extension MPVSession {
             self.shouldAutoPlay = false
             self.isWaitingForDisplayPreparation = false
             self.needsSourceLoad = false
-            self.pendingStartTime = nil
-            self.pendingSeekAfterLoad = nil
             self.fatalPlaybackError = nil
             self.pendingExternalTracks = self.externalTracks
 
@@ -280,8 +265,6 @@ package extension MPVSession {
             // Avoid destroyHandle's active-playback position snapshot: stop
             // means replay from zero, while preserving the source and settings.
             self.destroyHandle(preservePlayback: true)
-            self.pendingStartTime = nil
-            self.pendingSeekAfterLoad = nil
             self.lastPosition = .zero
             self.stopSecurityScopedAccess()
             self.stopExternalSecurityScopedAccess()
@@ -292,76 +275,8 @@ package extension MPVSession {
         }
     }
 
-    func seek(to time: Duration) {
-        let target = time.clampPositiveOrZero
-
-        queue.async { [weak self] in
-            guard let self, !self.isClosed else {
-                return
-            }
-
-            self.cancelPendingSeek()
-
-            if self.handle == nil || !self.isFileLoaded {
-                if self.handle != nil, self.isLoading, !self.needsSourceLoad {
-                    self.pendingSeekAfterLoad = target
-                } else {
-                    self.pendingStartTime = target
-                }
-
-                self.lastPosition = target
-                self.publishTiming()
-            } else {
-                let status = self.runCommand(["seek", Self.format(target), "absolute+exact"])
-
-                if status < 0 {
-                    self.publishCommandError(status, context: "Seek")
-                }
-            }
-        }
-    }
-
-    func seek(by offset: Duration) {
-        queue.async { [weak self] in
-            guard let self, !self.isClosed else {
-                return
-            }
-
-            self.cancelPendingSeek()
-
-            if self.handle == nil || !self.isFileLoaded {
-                let pendingPosition =
-                    self.pendingSeekAfterLoad
-                        ?? self.pendingStartTime
-                        ?? self.lastPosition
-
-                let unclampedTarget = (pendingPosition + offset).clampPositiveOrZero
-
-                let target =
-                    self.lastDuration > .zero
-                        ? min(unclampedTarget, self.lastDuration)
-                        : unclampedTarget
-
-                if self.handle != nil, self.isLoading, !self.needsSourceLoad {
-                    self.pendingSeekAfterLoad = target
-                } else {
-                    self.pendingStartTime = target
-                }
-
-                self.lastPosition = target
-                self.publishTiming()
-            } else {
-                let status = self.runCommand(["seek", Self.format(offset), "relative+exact"])
-
-                if status < 0 {
-                    self.publishCommandError(status, context: "Seek")
-                }
-            }
-        }
-    }
-
     func frameStep(backward: Bool) {
-        command([backward ? "frame-back-step" : "frame-step"])
+        command(.init([backward ? "frame-back-step" : "frame-step"]))
     }
 
     func setVolume(_ volume: Double) {
@@ -395,12 +310,8 @@ package extension MPVSession {
 
         resetFileLocalPlaybackPolicyOverrides()
         var arguments = ["loadfile", sourceArgument ?? platform.mediaPath(sourceURL), "replace"]
-
-        if let start = pendingStartTime, start > .zero {
-            // mpv expects the playlist index before per-file options.
-            // -1 keeps replacement semantics while allowing the start option.
-            arguments.append("-1")
-            arguments.append("start=\(Self.format(start))")
+        if let start = seeks.startTime, start > .zero {
+            arguments += ["-1", "start=\(Self.format(start))"]
         }
 
         // Apply the transport state before mpv can start the new file, including
@@ -446,7 +357,7 @@ package extension MPVSession {
         // so another immediate surface rebuild preserves and resubmits it.
         isLoading = true
         needsSourceLoad = false
-        pendingStartTime = nil
+        seeks.didSubmitLoad()
     }
 
     func continuePreloadIfPossible() {
@@ -458,17 +369,7 @@ package extension MPVSession {
 
         configurePreciseSeekOffset()
 
-        // A seek received during discovery can become the initial position,
-        // without starting and then resetting the audio/video clocks.
-        if let position = pendingSeekAfterLoad {
-            let status = setPropertyImmediately("file-local-options/start", to: Self.format(position))
-
-            if status >= 0 {
-                pendingSeekAfterLoad = nil
-            } else {
-                publishCommandError(status, context: "Set startup position")
-            }
-        }
+        applyStartupSeek()
 
         // Apply the current item's selection before mpv creates either decoder.
         // Without a surface, video stays disabled even for embedded cover art.
@@ -528,26 +429,6 @@ package extension MPVSession {
         }
     }
 
-    func applyPendingSeekAfterLoad() {
-        dispatchPrecondition(condition: .onQueue(queue))
-        guard let target = pendingSeekAfterLoad else {
-            return
-        }
-
-        pendingSeekAfterLoad = nil
-
-        let status = runCommand(["seek", Self.format(target), "absolute+exact"])
-
-        if status < 0 {
-            publishCommandError(status, context: "Seek")
-            failPendingSeek(MPVPlayerError.seekFailed(code: status, message: mpvErrorMessage(status)))
-            return
-        }
-
-        lastPosition = target
-        publishTiming()
-    }
-
     func startSecurityScopedAccessIfNeeded(for url: URL) {
         guard securityScopedURL == nil, platform.beginSourceAccess(url) else {
             return
@@ -562,6 +443,33 @@ package extension MPVSession {
         }
 
         securityScopedURL = nil
+    }
+
+    /// Reopens the same item and its retained tracks without changing the client's load generation.
+    internal func reloadCurrentSource(at destination: MPVSeekCoordinator.Destination) {
+        guard let sourceURL else { return }
+
+        isStoppedForResourceRelease = false
+        needsSourceLoad = true
+        seeks.prepareLoad(at: destination)
+        lastPosition = destination.position
+        didReachEnd = false
+        playbackRequestIsActive = true
+        fatalPlaybackError = nil
+        isFileLoaded = false
+        isLoading = true
+        hasPlaybackStarted = false
+        for index in externalTracks.indices {
+            externalTracks[index].isLoaded = false
+        }
+        pendingExternalTracks = externalTracks
+        startSecurityScopedAccessIfNeeded(for: sourceURL)
+        publishState(.loading)
+        if handle == nil {
+            createHandle()
+        } else {
+            loadPendingSourceIfPossible()
+        }
     }
 
     private func releaseDisplayPreparation() {
@@ -592,28 +500,8 @@ package extension MPVSession {
         shouldAutoPlay = playing
         isPaused = !playing
 
-        if playing, !isFileLoaded, !isLoading, let sourceURL {
-            isStoppedForResourceRelease = false
-
-            let restartPosition = pendingStartTime?.clampPositiveOrZero ?? .zero
-            pendingStartTime = restartPosition
-            pendingSeekAfterLoad = nil
-            lastPosition = restartPosition
-            didReachEnd = false
-            playbackRequestIsActive = true
-            fatalPlaybackError = nil
-            needsSourceLoad = true
-            isLoading = true
-            pendingExternalTracks = externalTracks
-            startSecurityScopedAccessIfNeeded(for: sourceURL)
-            publishState(.loading)
-
-            if handle == nil {
-                createHandle()
-            } else {
-                loadPendingSourceIfPossible()
-            }
-
+        if playing, !isFileLoaded, !isLoading, sourceURL != nil {
+            reloadCurrentSource(at: seeks.queued ?? .init(position: seeks.startTime?.clampPositiveOrZero ?? .zero, precision: .exact))
             return
         }
 

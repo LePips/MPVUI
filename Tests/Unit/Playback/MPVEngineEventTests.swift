@@ -45,39 +45,157 @@ struct MPVEngineEventTests {
 
     @Test(arguments: [true, false], [29.0, 29.9995, 30.0])
     func `EOF completes only seeks that reached the requested endpoint`(knownDuration: Bool, target: Double) async {
-        let engine = MPVSession(configuration: .init()) { _ in }
-        defer {
-            engine.close()
+        let result = await endDuringSeek(to: .init(position: .seconds(target), precision: .exact), knownDuration: knownDuration)
+        #expect((result != nil) == (knownDuration && target >= 29.999))
+    }
+
+    @Test(arguments: [false, true])
+    func `EOF settles a forward keyframe seek after the native seek begins`(sawSeek: Bool) async {
+        let destination = MPVSeekCoordinator.Destination(position: .seconds(29), precision: .keyframes, prefersFollowingKeyframe: true)
+        let result = await endDuringSeek(to: destination, knownDuration: true, sawSeek: sawSeek)
+        if sawSeek {
+            #expect(result?.target == .seconds(29) && result?.position == .seconds(30))
+        } else {
+            #expect(result == nil)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func `queued seeks survive an unrelated restart and report a later native rejection`(awaitsResult: Bool) async throws {
+        let engine = MPVSession(configuration: .init(automaticallyPlays: false)) { _ in }
+        defer { engine.close() }
+        let first = MPVSeekCoordinator.Destination(position: .seconds(1), precision: .exact)
+        let next = MPVSeekCoordinator.Destination(position: .seconds(4), precision: .keyframes)
+        engine.queue.sync {
+            // Model queued events from an item that mpv has already retired.
+            // The idle native client will reject the next seek when it is dispatched.
+            engine.createHandle()
+            engine.drainEvents()
+            engine.sourceURL = TestPaths.baselineMedia
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
+            engine.lastSeekable = true
+            engine.seeks.didSubmit(first)
         }
 
-        let result: MPVSeekResult? = try? await withCheckedThrowingContinuation { continuation in
-            engine.queue.async {
-                engine.playbackRequestIsActive = true
-                engine.isFileLoaded = true
-                engine.lastDuration = knownDuration ? .seconds(30) : .zero
-                engine.pendingSeek = .init(
-                    id: UUID(),
-                    generation: engine.currentGeneration,
-                    target: .seconds(target),
-                    cancellation: .init(),
-                    continuation: continuation
-                )
+        let waiter: Task<MPVSeekResult, any Error>?
+        if awaitsResult {
+            waiter = Task { try await engine.seekAndWait(to: next.position, precision: next.precision) }
+        } else {
+            waiter = nil
+            try engine.sendSeek(.absolute(next.position), precision: next.precision)
+        }
+        defer { waiter?.cancel() }
+        try await eventually("the newer seek waits for the outstanding native command") {
+            engine.queue.sync { engine.seeks.queued == next }
+        }
 
-                var end = mpv_event_end_file()
-                end.reason = MPV_END_FILE_REASON_EOF
+        engine.queue.sync {
+            var event = mpv_event()
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.seeks.queued == next && engine.seeks.inFlight?.destination == first)
 
-                withUnsafeMutablePointer(to: &end) { pointer in
-                    var event = mpv_event()
-                    event.event_id = MPV_EVENT_END_FILE
-                    event.data = UnsafeMutableRawPointer(pointer)
-                    engine.handleEvent(event)
+            event.event_id = MPV_EVENT_SEEK
+            engine.handleEvent(event)
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.seeks.pendingDestination() == nil)
+        }
+
+        let code = MPV_ERROR_COMMAND.rawValue
+        let message = engine.mpvErrorMessage(code)
+        if let waiter {
+            let error = MPVPlayerError.seekFailed(code: code, message: message)
+            await #expect(throws: error) { try await waiter.value }
+            #expect(engine.snapshot.error == error)
+        } else {
+            #expect(engine.snapshot.error == .commandFailed(context: "Seek", code: code, message: message))
+        }
+        #expect(engine.snapshot.state.error == nil)
+    }
+
+    @Test(arguments: ["cancel", "timeout", "fatal"])
+    func `an interrupted queued seek cannot run after its predecessor restarts`(interruption: String) async throws {
+        let session = MPVSession(configuration: .init(automaticallyPlays: false)) { _ in }
+        defer { session.close() }
+        let first = MPVSeekCoordinator.Destination(position: .seconds(1), precision: .exact)
+        session.queue.sync {
+            session.sourceURL = TestPaths.baselineMedia
+            session.playbackRequestIsActive = true
+            session.isFileLoaded = true
+            session.hasPlaybackStarted = true
+            session.lastSeekable = true
+            session.seeks.didSubmit(first)
+            session.seeks.didSeek()
+        }
+        let request = Task {
+            try await session.seekAndWait(to: .seconds(5), timeout: interruption == "timeout" ? .milliseconds(200) : .seconds(8))
+        }
+        defer { request.cancel() }
+        try await eventually("the later seek awaits the native restart") {
+            session.queue.sync { session.seeks.queued?.position == .seconds(5) }
+        }
+        switch interruption {
+        case "cancel":
+            request.cancel()
+            await #expect(throws: CancellationError.self) { try await request.value }
+
+        case "fatal":
+            session.queue.sync { session.publishFatalError(.clientCreationFailed) }
+            await #expect(throws: MPVPlayerError.clientCreationFailed) { try await request.value }
+
+        default:
+            await #expect(throws: MPVPlayerError.seekTimedOut) { try await request.value }
+        }
+        session.queue.sync {
+            #expect(session.seeks.waiter == nil && session.seeks.queued == nil)
+            #expect(session.seeks.inFlight?.destination == (interruption == "fatal" ? nil : first))
+            #expect(!session.advanceSeekOnRestart())
+            #expect(session.seeks.pendingDestination() == nil)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func `a late restart or relative seek cannot use an expired request`(superseded: Bool) async {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+
+        do {
+            let _: MPVSeekResult = try await withCheckedThrowingContinuation { continuation in
+                engine.queue.sync {
+                    let target = MPVSeekCoordinator.Destination(position: .seconds(4), precision: .exact)
+                    engine.playbackRequestIsActive = true
+                    engine.isFileLoaded = true
+                    engine.lastSeekable = true
+                    engine.lastPosition = target.position
+                    engine.seeks.replace(with: .init(
+                        deadline: .now - .milliseconds(1),
+                        generation: engine.currentGeneration,
+                        destination: target,
+                        cancellation: .init(),
+                        continuation: continuation
+                    ))
+                    if superseded {
+                        engine.seeks.didSubmit(.init(position: .seconds(1), precision: .exact))
+                        engine.seeks.enqueue(target)
+                        engine.requestSeek(.relative(.seconds(2)), precision: .exact)
+                        #expect(engine.seeks.queued?.position == .seconds(3))
+                    } else {
+                        engine.seeks.didSubmit(target)
+                        engine.seeks.didSeek()
+                        var event = mpv_event()
+                        event.event_id = MPV_EVENT_PLAYBACK_RESTART
+                        engine.handleEvent(event)
+                        #expect(engine.seeks.waiter == nil && engine.seeks.inFlight == nil)
+                    }
                 }
             }
+            Issue.record("An expired seek completed successfully")
+        } catch {
+            #expect(error as? MPVPlayerError == .seekTimedOut)
         }
-
-        #expect((result != nil) == (knownDuration && target >= 29.999))
-        #expect(engine.snapshot.state == .ended && engine.snapshot.position == (knownDuration ? .seconds(30) : .zero))
-        #expect(engine.queue.sync { engine.pendingSeek == nil })
     }
 
     @Test
@@ -493,6 +611,35 @@ struct MPVEngineEventTests {
         }
     }
 
+    @Test(arguments: [
+        ["no-osd", "seek", "3", "absolute+exact"],
+        ["sub-seek", "1"],
+        ["frame-step"],
+        ["set", "time-pos", "3"],
+        ["set", "playback-time", "3"],
+        ["cycle-values", "chapter", "1", "3"],
+        ["no-osd", "cycle_values", "!reverse", "time-pos", "8"],
+        ["add", "percent-pos", "5"],
+    ])
+    func `only accepted raw timeline commands supersede outstanding typed seeks`(arguments: [String]) {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            let active = MPVSeekCoordinator.Destination(position: .seconds(1), precision: .exact)
+            let queued = MPVSeekCoordinator.Destination(position: .seconds(4), precision: .keyframes, prefersFollowingKeyframe: true)
+            engine.seeks.didSubmit(active)
+            engine.seeks.didSeek()
+            engine.seeks.enqueue(queued)
+
+            engine.finishRawCommand(.init(arguments), status: MPV_ERROR_COMMAND.rawValue)
+            engine.finishRawCommand(.init(["set", "volume", "37"]), status: 0)
+            #expect(engine.seeks.inFlight?.destination == active && engine.seeks.queued == queued)
+
+            engine.finishRawCommand(.init(arguments), status: 0)
+            #expect(engine.seeks.inFlight == nil && engine.seeks.queued == nil)
+        }
+    }
+
     @Test
     @MainActor
     func `overflow reports a recoverable error and refreshes the active snapshot`() async throws {
@@ -503,10 +650,14 @@ struct MPVEngineEventTests {
             engine.playbackRequestIsActive = true
             engine.isPausedForCache = true
 
+            engine.seeks.didSubmit(.init(position: .seconds(1), precision: .exact))
+            engine.seeks.enqueue(.init(position: .seconds(4), precision: .keyframes, prefersFollowingKeyframe: true))
+
             var event = mpv_event()
             event.event_id = MPV_EVENT_QUEUE_OVERFLOW
             engine.handleEvent(event)
 
+            #expect(engine.seeks.inFlight == nil && engine.seeks.queued == nil)
             #expect(engine.lastState == .buffering)
             #expect(engine.lifecycleDiagnostics.bufferingStateTransitions == 1)
         }
@@ -653,5 +804,47 @@ struct MPVEngineEventTests {
 
             #expect(engine.lastState == .failed(.clientCreationFailed))
         }
+    }
+
+    private func endDuringSeek(
+        to destination: MPVSeekCoordinator.Destination,
+        knownDuration: Bool,
+        sawSeek: Bool = false
+    ) async -> MPVSeekResult? {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+
+        let result: MPVSeekResult? = try? await withCheckedThrowingContinuation { continuation in
+            engine.queue.async {
+                engine.playbackRequestIsActive = true
+                engine.isFileLoaded = true
+                engine.lastDuration = knownDuration ? .seconds(30) : .zero
+                engine.seeks.replace(with: .init(
+                    deadline: ContinuousClock.now + .seconds(8),
+                    generation: engine.currentGeneration,
+                    destination: destination,
+                    cancellation: .init(),
+                    continuation: continuation
+                ))
+                engine.seeks.didSubmit(destination)
+                if sawSeek {
+                    engine.seeks.didSeek()
+                }
+
+                var end = mpv_event_end_file()
+                end.reason = MPV_END_FILE_REASON_EOF
+
+                withUnsafeMutablePointer(to: &end) { pointer in
+                    var event = mpv_event()
+                    event.event_id = MPV_EVENT_END_FILE
+                    event.data = UnsafeMutableRawPointer(pointer)
+                    engine.handleEvent(event)
+                }
+            }
+        }
+
+        #expect(engine.snapshot.state == .ended && engine.snapshot.position == (knownDuration ? .seconds(30) : .zero))
+        #expect(engine.queue.sync { engine.seeks.waiter == nil })
+        return result
     }
 }

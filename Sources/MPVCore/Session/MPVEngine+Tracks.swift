@@ -366,16 +366,7 @@ package extension MPVSession {
 
         let commandName = track.type == .subtitle ? "sub-add" : "\(track.type.rawValue)-add"
         let arguments = [commandName, path, "auto", track.descriptor.title ?? "", track.descriptor.language ?? ""]
-        var pointers: [UnsafePointer<CChar>?] = arguments.map { argument in
-            strdup(argument).map { UnsafePointer($0) }
-        }
-        pointers.append(nil)
-        defer {
-            for case let pointer? in pointers {
-                free(UnsafeMutablePointer(mutating: pointer))
-            }
-        }
-        let status = mpv_command_async(handle, request.id, &pointers)
+        let status = Self.withCommandArguments(arguments) { mpv_command_async(handle, request.id, $0) }
         if status < 0 {
             finishExternalTrackRequest(request, status: status)
         }

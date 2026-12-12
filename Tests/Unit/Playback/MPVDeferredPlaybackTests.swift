@@ -8,7 +8,7 @@ import Testing
 struct MPVDeferredPlaybackTests {
 
     @Test
-    func `convenience initializer starts loading with configured start position`() {
+    func `convenience initializer starts at the configured position and accepts seeks before the duration is known`() async throws {
         let player = MPVPlayer(url: TestPaths.baselineMedia, configuration: .init(
             additionalOptions: ["ao": "null"],
             automaticallyPlays: false,
@@ -19,32 +19,35 @@ struct MPVDeferredPlaybackTests {
         #expect(player.position == .seconds(2))
         #expect(player.mediaInformation.sourceURL == TestPaths.baselineMedia)
         #expect(player.videoTracks.isEmpty)
+        #expect(player.duration == .zero)
+        player.seek(to: .seconds(-3))
+        try await eventually("the pending position clamps to the beginning") { player.position == .zero }
     }
 
     @Test
     func `relative seeks accumulate before client creation and clamp at zero`() async {
         let engine = MPVSession(configuration: .init()) { _ in }
-        engine.queue.sync { engine.pendingStartTime = .seconds(2) }
+        engine.queue.sync { engine.seeks.reset(startTime: .seconds(2)) }
         engine.seek(by: .seconds(3))
         engine.seek(by: .seconds(-1))
         _ = await engine.lifecycleSnapshot()
 
-        #expect(engine.queue.sync { engine.pendingStartTime == .seconds(4) })
+        #expect(engine.queue.sync { engine.seeks.startTime == .seconds(4) })
         engine.seek(by: .seconds(-10))
         _ = await engine.lifecycleSnapshot()
 
-        #expect(engine.queue.sync { engine.pendingStartTime == .zero })
+        #expect(engine.queue.sync { engine.seeks.startTime == .zero })
     }
 
     @Test
     func `absolute seek replaces the pending position used by the next relative seek`() async {
         let engine = MPVSession(configuration: .init()) { _ in }
-        engine.queue.sync { engine.pendingStartTime = .seconds(2) }
+        engine.queue.sync { engine.seeks.reset(startTime: .seconds(2)) }
         engine.seek(to: .seconds(7))
         engine.seek(by: .seconds(2))
         _ = await engine.lifecycleSnapshot()
 
-        #expect(engine.queue.sync { engine.pendingStartTime == .seconds(9) })
+        #expect(engine.queue.sync { engine.seeks.startTime == .seconds(9) })
     }
 
     @Test(arguments: [0.0, -1, .nan, .infinity, -.infinity])

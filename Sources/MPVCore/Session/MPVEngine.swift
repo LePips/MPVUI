@@ -20,7 +20,6 @@ public final class MPVSession: @unchecked Sendable {
     package var latestSnapshot = MPVSessionSnapshot()
     package var observers: [UUID: AsyncStream<MPVSessionEvent>.Continuation] = [:]
     package var nativeObservers: [UUID: @Sendable (MPVSessionEvent) -> Void] = [:]
-
     package let queue = DispatchQueue(label: "com.lepips.MPVUI.engine", qos: .userInitiated)
     package let queueKey = DispatchSpecificKey<UInt8>()
     package let queueValue: UInt8 = 1
@@ -49,13 +48,9 @@ public final class MPVSession: @unchecked Sendable {
 
     package var sourceURL: URL?
     package var sourceArgument: String?
-    package var pendingStartTime: Duration?
-    package var pendingSeekAfterLoad: Duration?
     package var needsSourceLoad = false
-
     // Held after demuxing, before track selection or decoder creation.
     package var pendingPreloadHookID: UInt64?
-
     // A stopped player keeps its source and surface for replay without keeping
     // native decoder/renderer allocations alive. Geometry updates cannot restart it.
     package var isStoppedForResourceRelease = false
@@ -108,7 +103,6 @@ public final class MPVSession: @unchecked Sendable {
 
     // MARK: - Picture in picture
 
-    package var pendingSeek: SeekRequest?
     package var nativePiPCompositionRequestID: UInt64 = 0
 
     // MARK: - Diagnostics and color updates
@@ -125,6 +119,12 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+
+    var submittedGeneration: UInt64 = 0
+
+    // MARK: - Seeking
+
+    var seeks = MPVSeekCoordinator()
 
     private let updateDeliveryTask: Task<Void, Never>
 
@@ -162,7 +162,7 @@ public final class MPVSession: @unchecked Sendable {
         }
 
         shouldAutoPlay = configuration.automaticallyPlays
-        pendingStartTime = configuration.startTime
+        seeks.reset(startTime: configuration.startTime)
 
         desiredProperties = [
             "volume": Self.format(configuration.volume),

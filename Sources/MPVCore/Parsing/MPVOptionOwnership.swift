@@ -4,6 +4,69 @@ import Foundation
 /// Raw commands may customize mpv without replacing the configured video output.
 package enum MPVOptionOwnership {
 
+    // Keep the original tokens for libmpv. Use the same parsed command for
+    // validation, track fallback, seek ordering and replay after recreation.
+    package struct Command: Sendable {
+
+        private static let prefixes: Set<String> = [
+            "no-osd",
+            "osd-bar",
+            "osd-msg",
+            "osd-msg-bar",
+            "osd-auto",
+            "expand-properties",
+            "raw",
+            "repeatable",
+            "nonrepeatable",
+            "nonscalable",
+            "async",
+            "sync",
+        ]
+
+        private static let protectedProperties = rendererProperties.union(["sub-text-intercept", "sub-text-snapshot"])
+
+        let tokens: [String]
+        let name: String
+        let arguments: ArraySlice<String>
+        let property: String?
+        let expandsProperties: Bool
+
+        var protectedProperty: String? {
+            guard let property else { return nil }
+
+            // libmpv expands property names as well as values. Ownership and
+            // timeline ordering require a literal name at submission time.
+            if expandsProperties, property.contains("$") {
+                return property
+            }
+            return Self.protectedProperties.contains(normalizedProperty(property)) ? property : nil
+        }
+
+        package init(_ tokens: [String]) {
+            self.tokens = tokens
+            var components = tokens[...]
+            var expands = false
+            while let first = components.first, Self.prefixes.contains(first) {
+                if first == "expand-properties" || first == "raw" {
+                    expands = first == "expand-properties"
+                }
+                components = components.dropFirst()
+            }
+
+            expandsProperties = expands
+            name = (components.first ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "_", with: "-")
+            components = components.dropFirst()
+            if name == "cycle-values", components.first == "!reverse" {
+                components = components.dropFirst()
+            }
+            arguments = components
+            property = propertyCommands.contains(name) ? components.first : nil
+        }
+    }
+
     /// Renderer and surface wiring must remain consistent with the configuration.
     package static let rendererProperties: Set<String> = ["vo", "gpu-api", "gpu-context", "wid", "force-window", "avfoundation-osd-layer"]
 
@@ -56,6 +119,9 @@ package enum MPVOptionOwnership {
         ]
     )
 
+    static let propertyCommands: Set<String> = ["set", "add", "multiply", "cycle", "cycle-values", "change-list"]
+    static let timelineProperties: Set<String> = ["time-pos", "playback-time", "percent-pos", "chapter"]
+
     package static func normalizedProperty(_ name: String) -> String {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -64,50 +130,6 @@ package enum MPVOptionOwnership {
         }
 
         return name
-    }
-
-    package static func rendererPropertyModified(by rawName: String, arguments: [String]) -> String? {
-        let (name, arguments) = commandComponents(rawName, arguments: arguments)
-
-        guard ["set", "add", "multiply", "cycle", "cycle-values", "change-list"].contains(name),
-              let property = arguments.first,
-              rendererProperties.union(["sub-text-intercept", "sub-text-snapshot"]).contains(normalizedProperty(property))
-        else { return nil }
-
-        return property
-    }
-
-    // libmpv accepts these prefixes before the actual command and normalizes
-    // underscores to hyphens in command names. Ownership follows that command.
-    package static func commandComponents(_ name: String, arguments: [String]) -> (String, ArraySlice<String>) {
-        let prefixes: Set<String> = [
-            "no-osd",
-            "osd-bar",
-            "osd-msg",
-            "osd-msg-bar",
-            "osd-auto",
-            "expand-properties",
-            "raw",
-            "repeatable",
-            "nonrepeatable",
-            "nonscalable",
-            "async",
-            "sync",
-        ]
-
-        var components = ([name] + arguments)[...]
-
-        while let first = components.first, prefixes.contains(first) {
-            components = components.dropFirst()
-        }
-
-        return (
-            (components.first ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .replacingOccurrences(of: "_", with: "-"),
-            components.dropFirst()
-        )
     }
 
     package static func isManaged(_ rawName: String, deinterlace: MPVDeinterlacePolicy) -> Bool {

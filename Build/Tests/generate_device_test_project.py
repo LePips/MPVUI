@@ -132,6 +132,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "parallelizable": False,
                     "environmentVariables": {
                         "MPVUI_RUN_NATIVE_AUDIO_TESTS": os.environ.get("MPVUI_RUN_NATIVE_AUDIO_TESTS", "0"),
+                        "MPVUI_RUN_AIRPLAY_VIDEO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_VIDEO_TESTS", "0"),
                         **(
                             {"MPVUI_DOLBY_AUDIO_REFERENCE": os.environ["MPVUI_DOLBY_AUDIO_REFERENCE"]}
                             if "MPVUI_DOLBY_AUDIO_REFERENCE" in os.environ

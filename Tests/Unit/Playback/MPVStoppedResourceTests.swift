@@ -33,8 +33,8 @@ struct MPVStoppedResourceTests {
                     engine.playbackRequestIsActive = true
                     engine.isLoading = true
                     engine.needsSourceLoad = true
-                    engine.pendingStartTime = .seconds(7)
-                    engine.pendingSeekAfterLoad = .seconds(8)
+                    engine.seeks.reset(startTime: .seconds(7))
+                    engine.seeks.enqueue(.init(position: .seconds(8), precision: .exact))
                     engine.lastPosition = .seconds(6)
                     engine.lastDuration = .seconds(60)
                     engine.lastSeekable = true
@@ -61,7 +61,7 @@ struct MPVStoppedResourceTests {
             #expect(engine.externalTracks.isEmpty && engine.pendingExternalTracks.isEmpty)
             #expect(engine.handle == nil && engine.diagnosticsTimer == nil)
             #expect(engine.subtitleQueries.isEmpty && engine.lastTextSubtitleSnapshot.isEmpty)
-            #expect(engine.pendingStartTime == nil && engine.pendingSeekAfterLoad == nil)
+            #expect(engine.seeks.startTime == nil && engine.seeks.queued == nil)
             #expect(engine.requestedPlaylistEntryID == nil && engine.activePlaylistEntryID == nil)
             #expect(engine.requestedLoadUptime == nil && engine.seekUptime == nil)
             #expect(!engine.playbackRequestIsActive && !engine.needsSourceLoad && !engine.isLoading)
@@ -133,8 +133,8 @@ struct MPVStoppedResourceTests {
             engine.playbackRequestIsActive = true
             engine.isLoading = true
             engine.needsSourceLoad = true
-            engine.pendingStartTime = .seconds(7)
-            engine.pendingSeekAfterLoad = .seconds(8)
+            engine.seeks.reset(startTime: .seconds(7))
+            engine.seeks.enqueue(.init(position: .seconds(8), precision: .exact))
             engine.lastPosition = .seconds(6)
             engine.desiredProperties["audio-delay"] = "0.25"
 
@@ -154,7 +154,7 @@ struct MPVStoppedResourceTests {
             #expect(engine.isStoppedForResourceRelease)
             #expect(engine.handle == nil && engine.diagnosticsTimer == nil)
             #expect(!engine.playbackRequestIsActive && !engine.needsSourceLoad && !engine.isLoading)
-            #expect(engine.pendingStartTime == nil && engine.pendingSeekAfterLoad == nil)
+            #expect(engine.seeks.startTime == nil && engine.seeks.queued == nil)
             #expect(engine.lastPosition == .zero && engine.isPaused)
             #expect(engine.securityScopedURL == nil && engine.externalSecurityScopedURLs.isEmpty)
             #expect(engine.externalTracks.count == 1 && engine.pendingExternalTracks.count == 1)
@@ -166,7 +166,7 @@ struct MPVStoppedResourceTests {
         engine.queue.sync {
             #expect(!engine.isStoppedForResourceRelease)
             #expect(engine.playbackRequestIsActive && !engine.needsSourceLoad && engine.isLoading)
-            #expect(engine.pendingStartTime == nil && engine.lastPosition == .zero)
+            #expect(engine.seeks.startTime == nil && engine.lastPosition == .zero)
             #expect(engine.sourceURL == TestPaths.baselineMedia)
             #expect(engine.handle != nil) // Replay works without a view.
         }
@@ -236,7 +236,7 @@ struct MPVStoppedResourceTests {
 
         engine.queue.sync {
             #expect(engine.sourceURL == TestPaths.baselineMedia)
-            #expect(engine.pendingStartTime == nil)
+            #expect(engine.seeks.startTime == nil)
             #expect(!engine.isStoppedForResourceRelease)
         }
 
@@ -250,7 +250,7 @@ struct MPVStoppedResourceTests {
         engine.queue.sync {
             #expect(engine.currentGeneration == 4)
             #expect(engine.sourceURL == TestPaths.multitrackMedia)
-            #expect(engine.pendingStartTime == nil)
+            #expect(engine.seeks.startTime == nil)
             #expect(!engine.needsSourceLoad && engine.playbackRequestIsActive)
             #expect(!engine.isStoppedForResourceRelease && engine.isPaused)
         }

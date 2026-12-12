@@ -323,6 +323,48 @@ struct MPVHeadlessPlaybackTests {
         #expect(player.lastError == nil)
     }
 
+    @Test
+    func `attaching video preserves an in-flight forward keyframe seek`() async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"], automaticallyPlays: false)) { _ in }
+        defer { session.close() }
+        try session.load(TestPaths.testMedia("video-h264-long-gop.mkv"), playAutomatically: false, startTime: .seconds(2), generation: 1)
+        session.disableTrack(.video)
+        try await eventually("headless audio reaches the start position") {
+            session.queue.sync { session.hasPlaybackStarted && abs(session.lastPosition.seconds - 2) < 0.1 }
+        }
+        let video = try #require(session.snapshot.mediaInformation.tracks.first { $0.type == .video })
+        session.selectTrack(video.id)
+        let layer = MPVPlayer(configuration: .init(automaticallyPlays: false)).sampleBufferDisplayLayer
+        let target = MPVRenderTarget(
+            layerAddress: Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque())),
+            layerOwner: layer,
+            drawableWidth: 2,
+            drawableHeight: 2,
+            usesExtendedDynamicRange: false,
+            displaySupportsExtendedDynamicRange: false,
+            outputHeadroom: 1
+        )
+
+        // Keep the native restart queued until attachment has selected video.
+        let seek: Task<MPVSeekResult, any Error>
+        do {
+            session.eventDrainSource.suspend()
+            defer { session.eventDrainSource.resume() }
+            seek = Task {
+                try await session.performSeek(.relative(.seconds(4)), precision: .keyframes, timeout: .seconds(8), pausesAfterEnd: false)
+            }
+            try await eventually("the audio-only seek is in flight") {
+                session.queue.sync { session.seeks.inFlight != nil }
+            }
+            session.attach(to: target)
+            _ = session.snapshot
+        }
+        let result = try await seek.value
+        #expect(abs(result.target.seconds - 6) < 0.1)
+        #expect(abs(result.position.seconds - 10) < 0.2)
+        #expect(session.snapshot.isPaused && session.snapshot.mediaInformation.dimensions != nil)
+    }
+
     @Test(arguments: MPVPlayerConfiguration.VideoOutput.allCases)
     func `PiP retention keeps decoding video and releasing it resumes headless playback`(
         output: MPVPlayerConfiguration.VideoOutput

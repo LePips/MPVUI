@@ -79,14 +79,14 @@ struct MPVRawCommandPersistenceTests {
 
         engine.queue.sync {
             for property in ["pause", "wid", "vo", "file-local-options/video-zoom", "start"] {
-                engine.recordAcceptedCommand(["set", property, "1"], status: 0)
+                engine.recordAcceptedCommand(.init(["set", property, "1"]), status: 0)
             }
 
-            engine.recordAcceptedCommand(["set", "video-rotate", "invalid"], status: MPV_ERROR_COMMAND.rawValue)
+            engine.recordAcceptedCommand(.init(["set", "video-rotate", "invalid"]), status: MPV_ERROR_COMMAND.rawValue)
 
             #expect(engine.commandMutatedOptions.isEmpty)
-            engine.recordAcceptedCommand(["set", "chapter", "1"], status: 0)
-            engine.recordAcceptedCommand(["set", "time-pos", "1"], status: 0)
+            engine.recordAcceptedCommand(.init(["set", "chapter", "1"]), status: 0)
+            engine.recordAcceptedCommand(.init(["set", "time-pos", "1"]), status: 0)
 
             #expect(engine.commandMutatedOptions.isEmpty)
         }

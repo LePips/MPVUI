@@ -140,14 +140,7 @@ public final class MPVPlayer {
     ///
     /// - Important: Experimental.
     public var externalPlayback: MPVExternalPlaybackController {
-        if let storedExternalPlayback {
-            return storedExternalPlayback
-        }
-
-        let controller = MPVExternalPlaybackController(player: self)
-        storedExternalPlayback = controller
-
-        return controller
+        externalPlayback(using: AVPlayer.init)
     }
 
     /// System picture-in-picture controls for this playback session.
@@ -388,27 +381,33 @@ public final class MPVPlayer {
     /// Seeks to an absolute timeline position, clamped to the known media duration.
     /// Negative positions become zero, including when the duration is unknown.
     public func seek(to time: Duration) {
-        let target =
-            duration > .zero
-                ? clamped(time, to: .zero ... duration)
-                : time.clampPositiveOrZero
+        seek(to: time, precision: .exact)
+    }
 
+    /// Seeks to a source timestamp with the requested precision.
+    public func seek(to time: Duration, precision: MPVSeekPrecision) {
+        // Each backend resolves its own timeline, including live cache windows.
         if isUsingExternalPlayback {
-            storedExternalPlayback?.seek(to: target)
+            storedExternalPlayback?.seek(.absolute(time), precision: precision)
             return
         }
 
-        engine?.seek(to: target)
+        engine?.seek(to: time, precision: precision)
     }
 
     /// Seeks by a relative duration.
     public func seek(by offset: Duration) {
+        seek(by: offset, precision: .exact)
+    }
+
+    /// Seeks forward or backward with the requested precision.
+    public func seek(by offset: Duration, precision: MPVSeekPrecision) {
         if isUsingExternalPlayback {
-            seek(to: position + offset)
+            storedExternalPlayback?.seek(.relative(offset), precision: precision)
             return
         }
 
-        engine?.seek(by: offset)
+        engine?.seek(by: offset, precision: precision)
     }
 
     /// Seeks and returns the native destination after playback restarts, preserving play/pause intent.
@@ -418,34 +417,30 @@ public final class MPVPlayer {
     ///
     /// - Throws: `MPVPlayerError` on unavailability, failure, or timeout, or `CancellationError`.
     public func seekAndWait(to time: Duration, timeout: Duration = .seconds(8)) async throws -> MPVSeekResult {
-        if isUsingExternalPlayback, let storedExternalPlayback {
-            let result = try await storedExternalPlayback.seekAndWait(to: time, timeout: timeout)
-            playbackEvents.publish(.seekCompleted(result))
-            return result
-        }
-        guard let engine else {
-            throw MPVPlayerError.clientUnavailable
-        }
+        try await seekAndWait(to: time, precision: .exact, timeout: timeout)
+    }
 
-        let generation = playbackGeneration
-        let result: Result<MPVSeekResult, any Error>
-        do {
-            result = try await .success(engine.seekAndWait(to: time, timeout: timeout))
-        } catch {
-            result = .failure(error)
-        }
-        await engine.synchronizeUpdates()
-        try Task.checkCancellation()
-        guard generation == playbackGeneration else {
-            throw CancellationError()
-        }
-
-        return try result.get()
+    /// Seeks to a timestamp with the requested precision and returns the native destination.
+    public func seekAndWait(
+        to time: Duration,
+        precision: MPVSeekPrecision,
+        timeout: Duration = .seconds(8)
+    ) async throws -> MPVSeekResult {
+        try await seekAndWait(.absolute(time), precision: precision, timeout: timeout)
     }
 
     /// Seeks relative to the current position and waits for the resolved destination.
     public func seekAndWait(by offset: Duration, timeout: Duration = .seconds(8)) async throws -> MPVSeekResult {
-        try await seekAndWait(to: position + offset, timeout: timeout)
+        try await seekAndWait(by: offset, precision: .exact, timeout: timeout)
+    }
+
+    /// Seeks by a signed offset with the requested precision and returns the native destination.
+    public func seekAndWait(
+        by offset: Duration,
+        precision: MPVSeekPrecision,
+        timeout: Duration = .seconds(8)
+    ) async throws -> MPVSeekResult {
+        try await seekAndWait(.relative(offset), precision: precision, timeout: timeout)
     }
 
     /// Advances one decoded frame and pauses playback.
@@ -727,7 +722,8 @@ public final class MPVPlayer {
 
     /// Sets an mpv property not covered by the typed API.
     ///
-    /// Values persist before surface attachment and across native client recreation.
+    /// Settings persist before surface attachment and across native client recreation.
+    /// Timeline writes such as `time-pos` apply only to the current item and supersede pending seeks.
     /// Use typed methods for normalization and immediate state updates. MPVUI rejects
     /// properties it manages for rendering or playback and reports them through ``lastError``.
     /// - Note: Renderer-specific properties have no effect on outputs that do not support them.
@@ -773,6 +769,47 @@ public final class MPVPlayer {
         }
 
         lastError = nil
+    }
+
+    func externalPlayback(using makeSystemPlayer: () -> AVPlayer) -> MPVExternalPlaybackController {
+        if let storedExternalPlayback {
+            return storedExternalPlayback
+        }
+
+        let controller = MPVExternalPlaybackController(player: self, systemPlayer: makeSystemPlayer())
+        storedExternalPlayback = controller
+
+        return controller
+    }
+
+    private func seekAndWait(
+        _ position: MPVSeekPosition,
+        precision: MPVSeekPrecision,
+        timeout: Duration
+    ) async throws -> MPVSeekResult {
+        if isUsingExternalPlayback, let storedExternalPlayback {
+            let result = try await storedExternalPlayback.seekAndWait(position, precision: precision, timeout: timeout)
+            playbackEvents.publish(.seekCompleted(result))
+            return result
+        }
+        guard let engine else {
+            throw MPVPlayerError.clientUnavailable
+        }
+
+        let generation = playbackGeneration
+        let result: Result<MPVSeekResult, any Error>
+        do {
+            result = try await .success(engine.performSeek(position, precision: precision, timeout: timeout, pausesAfterEnd: false))
+        } catch {
+            result = .failure(error)
+        }
+        await engine.synchronizeUpdates()
+        try Task.checkCancellation()
+        guard generation == playbackGeneration else {
+            throw CancellationError()
+        }
+
+        return try result.get()
     }
 }
 
@@ -872,9 +909,10 @@ extension MPVPlayer {
         await engine?.externalPlaybackOptions() ?? MPVMediaPackagingOptions()
     }
 
-    func resumeAfterExternalPlayback(paused: Bool) {
+    func resumeAfterExternalPlayback(at position: Duration, paused: Bool) {
         cancelAutoplayDisplayPreparation()
         playbackGeneration &+= 1
+        self.position = position
         isPaused = paused
         state = paused ? .paused : .loading
         isPlaybackReady = false
