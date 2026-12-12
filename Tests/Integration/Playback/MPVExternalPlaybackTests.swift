@@ -36,6 +36,18 @@ struct MPVExternalPlaybackTests {
         #endif
     }
 
+    #if os(iOS) || os(tvOS)
+    private var selectedAirPlayPolicy: AVAudioSession.RouteSharingPolicy? {
+        let session = AVAudioSession.sharedInstance()
+        guard session.category == .playback else { return nil }
+
+        if session.routeSharingPolicy == .independent || session.currentRoute.outputs.contains(where: { $0.portType == .airPlay }) {
+            return session.routeSharingPolicy
+        }
+        return nil
+    }
+    #endif
+
     @Test
     func `unprepared external playback cannot create a session and does not retain its owner`() async throws {
         weak var owner: MPVPlayer?
@@ -427,6 +439,123 @@ struct MPVExternalPlaybackTests {
         }
     }
 
+    @Test(arguments: ["audio-pcm.wav", "audio-alac.m4a", "audio-adts.aac", "codecs-album.m4a"])
+    func `audio only route handoff keeps playable music direct and resumes from pause`(_ name: String) async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        let source = try TestPaths.testMedia(name)
+        player.load(source, playAutomatically: false)
+        try await eventually("headless audio is paused and ready") {
+            player.state == .paused && player.audioTracks.contains(where: \.isSelected)
+        }
+
+        let playback = player.externalPlayback
+        #expect(playback.isAudioOnly)
+        if name == "codecs-album.m4a" {
+            #expect(player.videoTracks.contains { $0.isStillImage })
+        }
+        #expect(try await playback.makePreparationPlan() == .direct)
+        player.setMuted(true)
+        #if os(iOS) || os(tvOS)
+        let expectedPolicy = selectedAirPlayPolicy ?? .longFormAudio
+        #endif
+        playback.updateAirPlayRoute(isSelected: true)
+        try await eventually("audio route prepares the original asset") { playback.isPrepared }
+        #expect(playback.preparationPlan == .direct)
+        #expect((playback.systemPlayer.currentItem?.asset as? AVURLAsset)?.url == source)
+        #if os(iOS) || os(tvOS)
+        #expect(AVAudioSession.sharedInstance().routeSharingPolicy == expectedPolicy)
+        #endif
+        player.play()
+        try await eventually("direct audio clock advances") { player.position > .milliseconds(300) }
+        player.pause()
+        let paused = player.position
+        #expect(player.isPaused)
+        #expect(playback.systemPlayer.rate == 0)
+        player.play()
+        try await eventually("direct audio resumes") { player.position > paused + .milliseconds(300) }
+        player.pause()
+        let resumePosition = player.position
+        playback.updateAirPlayRoute(isSelected: false)
+        try await eventually("mpv resumes the same music paused") {
+            player.state == .paused && abs((player.position - resumePosition).seconds) < 0.2
+        }
+    }
+
+    @Test(arguments: ["vid", "video"])
+    func `audio only handoff preserves disabled video in an otherwise playable movie`(_ option: String) async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: [option: "no", "sid": "no", "ao": "null"]))
+        defer { player.stop() }
+        player.load(TestPaths.baselineMedia, playAutomatically: false)
+        try await eventually("the movie loads headless as audio") {
+            player.state == .paused && !player.videoTracks.isEmpty && player.audioTracks.contains(where: \.isSelected)
+        }
+        let playback = player.externalPlayback
+        #expect(playback.isAudioOnly)
+        let options = await player.externalPlaybackOptions()
+        #expect(options.videoIndex == -2)
+        #expect(try await playback.makePreparationPlan().method == .remuxing)
+        let stream = try MPVHLSStream(startTime: .zero)
+        do {
+            _ = try await stream.start(source: TestPaths.baselineMedia, packaging: options, advertisedHost: "127.0.0.1")
+            #expect(stream.packagingInfo?.hasVideo == false)
+            #expect(stream.packagingInfo?.audioCopied == true)
+            await stream.stop()
+        } catch {
+            await stream.stop()
+            throw error
+        }
+    }
+
+    @Test
+    func `video only handoff preserves disabled audio in an otherwise playable movie`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        try await fixture.loadPaused(TestPaths.baselineMedia)
+        try #require(player.audioTracks.contains { $0.isSelected })
+        player.disableTrack(.subtitle)
+        player.disableTrack(.audio)
+        try await eventually("audio is disabled locally") { !player.audioTracks.contains { $0.isSelected } }
+        let playback = player.externalPlayback
+        #expect(try await playback.makePreparationPlan().method == .remuxing)
+        try await playback.start()
+        #expect(playback.preparationPlan?.method == .remuxing)
+        let item = try #require(playback.systemPlayer.currentItem)
+        let enabledAudio = item.tracks.filter { $0.assetTrack?.mediaType == .audio && $0.isEnabled }
+        #expect(enabledAudio.isEmpty)
+    }
+
+    @Test
+    func `audio only handoff plays the selected track in a multilingual music file`() async throws {
+        let source = try TestPaths.testMedia("audio-multitrack.m4a")
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        player.load(source, playAutomatically: false)
+        try await eventually("the music file exposes both languages") { player.state == .paused && player.audioTracks.count == 2 }
+        let alternate = try #require(player.audioTracks.first { $0.codec == "aac" && !$0.isSelected })
+        player.selectTrack(alternate.id)
+        try await eventually("alternate audio selection is active") { player.audioTracks.first { $0.isSelected }?.id == alternate.id }
+        // The first (ALAC) track would require conversion. The selected mono AAC can be copied.
+        #expect(try await player.externalPlayback.makePreparationPlan().method == .remuxing)
+        let options = await player.externalPlaybackOptions()
+        let stream = try MPVHLSStream(startTime: .zero)
+        do {
+            let url = try await stream.start(source: source, packaging: options, advertisedHost: "127.0.0.1")
+            let file = try await downloadFirstFragment(from: url)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .audio)
+            let track = try #require(tracks.first)
+            let description = try #require(try await track.load(.formatDescriptions).first)
+            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mChannelsPerFrame == 1)
+            #expect(stream.packagingInfo?.audioCopied == true)
+            await stream.stop()
+        } catch {
+            await stream.stop()
+            throw error
+        }
+    }
+
     @Test
     func `stopping the player cancels a queued route handoff`() async throws {
         let fixture = PlaybackFixture()
@@ -751,7 +880,14 @@ struct MPVExternalPlaybackTests {
         #expect(plan.method == .directPlayback && !plan.requiresLocalHLS && !plan.isTranscoding)
         #expect(!plan.requiresForeground && plan.renderingReasons.isEmpty)
         #expect(!player.externalPlayback.controlsPlayback)
+        #if os(iOS)
+        // A movie opened on a local route should discover shared video receivers.
+        let expectedPolicy = selectedAirPlayPolicy ?? .longFormVideo
+        #endif
         try await player.externalPlayback.start()
+        #if os(iOS)
+        #expect(AVAudioSession.sharedInstance().routeSharingPolicy == expectedPolicy)
+        #endif
 
         #expect(player.externalPlayback.preparationPlan == plan)
         #expect(player.externalPlayback.isPrepared)

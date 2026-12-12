@@ -33,6 +33,7 @@ class CommandRoutingTests(unittest.TestCase):
         self.assertEqual(route("test", "SUITE=core"), [("Build/Tests/coverage.py", "--lane", "core")])
         self.assertEqual(route("test", "FILTER=PlaybackTests"), [("Build/Tests/run_swift_tests.py", "--filter", "PlaybackTests")])
         self.assertEqual(route("benchmark", "DEVICE=phone"), [("Build/Benchmarks/benchmark.py", "device")])
+        self.assertEqual(route("benchmark", "STEP=airplay-audio"), [("Build/Benchmarks/analyze_airplay_audio.py",)])
         self.assertEqual(route("release", "STEP=repro", "PROFILE=release")[0][-2:], ("--profile", "release"))
         example = route("test", "PLATFORM=android", "SUITE=example", "PROFILE=release")
         self.assertEqual(example[0], ("Build/Tests/prepare_test_media.py",))

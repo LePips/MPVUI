@@ -9,7 +9,7 @@ struct MPVSubtitleSwitchingTests {
 
     @Test(arguments: MPVSubtitleRole.allCases)
     func `subtitle preroll keeps buffered audio and video playable`(role: MPVSubtitleRole) async throws {
-        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let stream = try GatedMediaStream(TestPaths.multitrackMedia)
 
         let session = try NativePlaybackSession(options: [
             "audio": "auto",
@@ -30,7 +30,7 @@ struct MPVSubtitleSwitchingTests {
         try session.registerStream(
             protocol: "gated",
             userData: Unmanaged.passUnretained(stream).toOpaque(),
-            open: SeekGatedMediaStream.open
+            open: GatedMediaStream.open
         )
 
         try session.command(["loadfile", "gated://multitrack.mkv"])
@@ -44,7 +44,7 @@ struct MPVSubtitleSwitchingTests {
 
         let beforeBytes = try #require(session.property("demuxer-cache-state")?.mapValue?["fw-bytes"]?.integerValue)
 
-        stream.arm()
+        stream.hold(.seek)
         try session.command(["set", role.selectionProperty, "1"])
         try await eventually("subtitle refresh seek reaches the delayed source") { stream.isBlocked }
 

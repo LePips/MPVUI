@@ -3,6 +3,13 @@ import Foundation
 // Builds playback and media snapshots and publishes generation-tagged updates.
 package extension MPVSession {
 
+    private var isBuffering: Bool {
+        guard fatalPlaybackError == nil, !didReachEnd else { return false }
+
+        return isPausedForCache || (isWaitingForAudioOutput && playbackRequestIsActive && isFileLoaded
+            && !isPaused && !isSeeking && !isLoading && !isWaitingForDisplayPreparation)
+    }
+
     static func resolvedPresentationFallback(
         backend: MPVPresentationStatus.FallbackReason?,
         policy: MPVPresentationStatus.FallbackReason?,
@@ -110,7 +117,8 @@ package extension MPVSession {
                 sourceID: track["src-id"]?.integerValue.flatMap(Int.init(exactly:)),
                 isHearingImpaired: track["hearing-impaired"]?.boolValue ?? false,
                 isVisualImpaired: track["visual-impaired"]?.boolValue ?? false,
-                isCommentary: track["commentary"]?.boolValue ?? false
+                isCommentary: track["commentary"]?.boolValue ?? false,
+                isStillImage: track["albumart"]?.boolValue == true || track["image"]?.boolValue == true
             )
         } ?? []
     }
@@ -163,7 +171,14 @@ package extension MPVSession {
         return (value * 1000).rounded() / 1000
     }
 
+    func refreshAudioOutputWait() {
+        #if canImport(Darwin)
+        isWaitingForAudioOutput = getFlag("audio-output-waiting") ?? false
+        #endif
+    }
+
     func refreshAll() {
+        refreshAudioOutputWait()
         refreshTiming()
         refreshBuffer()
         refreshAudioState()
@@ -182,7 +197,7 @@ package extension MPVSession {
                 .loading
             } else if isSeeking {
                 .seeking
-            } else if isPausedForCache {
+            } else if isBuffering {
                 .buffering
             } else if isIdle, !isFileLoaded {
                 sourceURL == nil ? .idle : .stopped
@@ -200,6 +215,10 @@ package extension MPVSession {
     }
 
     func publishState(_ state: MPVPlaybackState) {
+        if latestSnapshot.buffer.isBuffering != isBuffering {
+            refreshBuffer()
+        }
+
         if lastPublishedPaused != isPaused {
             lastPublishedPaused = isPaused
             publish(.paused(isPaused))
@@ -252,7 +271,7 @@ package extension MPVSession {
         publish(
             .buffer(
                 MPVBufferStatus(
-                    isBuffering: isPausedForCache,
+                    isBuffering: isBuffering,
                     progress: resumeProgress,
                     bufferedDurationAhead: (cache["cache-duration"]?.doubleValue
                         ?? getDouble("demuxer-cache-duration")).flatMap(Duration.init(mpvSeconds:))
@@ -429,6 +448,9 @@ package extension MPVSession {
         cancelExternalTrackRequests()
         fatalPlaybackError = error
         lastState = .failed(error)
+        if latestSnapshot.buffer.isBuffering {
+            refreshBuffer()
+        }
 
         let update = MPVEngineUpdate.error(error, fatal: true)
 

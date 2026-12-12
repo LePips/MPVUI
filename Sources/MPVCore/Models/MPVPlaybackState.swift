@@ -16,7 +16,7 @@ public enum MPVPlaybackState: Equatable, Sendable {
     /// Playback is intentionally paused.
     case paused
 
-    /// Playback is waiting for enough media data.
+    /// Playback is waiting for media data or for the audio output clock to advance.
     case buffering
 
     /// The player is seeking.

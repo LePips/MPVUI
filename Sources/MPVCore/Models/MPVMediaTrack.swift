@@ -56,6 +56,8 @@ public struct MPVMediaTrack: Hashable, Sendable {
     public let isVisualImpaired: Bool
     /// Whether the source marks this track as commentary.
     public let isCommentary: Bool
+    /// Whether a video track contains a still picture, including embedded album artwork.
+    package let isStillImage: Bool
 
     /// Text extraction capabilities of this subtitle format, or `nil` for other track types.
     /// Native composition availability is reported separately by the player's video capabilities.
@@ -86,7 +88,8 @@ public struct MPVMediaTrack: Hashable, Sendable {
         sourceID: Int? = nil,
         isHearingImpaired: Bool = false,
         isVisualImpaired: Bool = false,
-        isCommentary: Bool = false
+        isCommentary: Bool = false,
+        isStillImage: Bool = false
     ) {
         mpvID = id
         self.type = type
@@ -105,6 +108,7 @@ public struct MPVMediaTrack: Hashable, Sendable {
         self.isHearingImpaired = isHearingImpaired
         self.isVisualImpaired = isVisualImpaired
         self.isCommentary = isCommentary
+        self.isStillImage = isStillImage
     }
 }
 

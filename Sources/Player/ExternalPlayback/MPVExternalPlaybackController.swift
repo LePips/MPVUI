@@ -111,6 +111,14 @@ public final class MPVExternalPlaybackController {
         isPreparing || isPrepared
     }
 
+    // An album cover can be the selected video track in a music session.
+    var isAudioOnly: Bool {
+        guard let tracks = player?.mediaInformation.tracks else { return false }
+
+        return tracks.contains { $0.type == .audio && $0.isSelected }
+            && !tracks.contains { $0.type == .video && $0.isSelected && !$0.isStillImage }
+    }
+
     private var currentSourcePosition: Duration? {
         let seconds = systemPlayer.currentTime().seconds - timelineOrigin + (stream?.startTime.seconds ?? 0)
         return Duration(mpvSeconds: seconds)?.clampPositiveOrZero
@@ -295,12 +303,9 @@ public final class MPVExternalPlaybackController {
 
     func prepareForRouteSelection() {
         observeAirPlayRoutes()
-        guard player?.configuration.audio.audioSession == .automatic else { return }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
-            try session.setActive(true)
+            try configureAudioSession()
         } catch {
             lastError = .externalPlaybackFailed(error.localizedDescription)
         }
@@ -612,6 +617,33 @@ public final class MPVExternalPlaybackController {
         finishSeek(throwing: finished ? nil : lastError)
     }
 
+    #if os(iOS) || os(tvOS)
+    private func configureAudioSession() throws {
+        guard player?.configuration.audio.audioSession == .automatic else { return }
+
+        let session = AVAudioSession.sharedInstance()
+        // The selected speaker belongs to the active route-sharing policy. Changing
+        // policies here can move a movie's audio back to the iPhone during handoff.
+        // AirPlay Video can also have a system-owned independent route.
+        if session.category == .playback,
+           session.routeSharingPolicy == .independent || session.currentRoute.outputs.contains(where: { $0.portType == .airPlay })
+        {
+            try session.setActive(true)
+            return
+        }
+        if isAudioOnly {
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        } else {
+            #if os(iOS)
+            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
+            #else
+            try session.setCategory(.playback, mode: .moviePlayback)
+            #endif
+        }
+        try session.setActive(true)
+    }
+    #endif
+
     private func finishSeek(throwing error: (any Error)? = nil) {
         guard let request = pendingSeek else {
             return
@@ -719,15 +751,7 @@ public final class MPVExternalPlaybackController {
         await player.pauseForExternalPlayback()
         try validate(id)
         #if os(iOS) || os(tvOS)
-        if player.configuration.audio.audioSession == .automatic {
-            let session = AVAudioSession.sharedInstance()
-            #if os(iOS)
-            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
-            #else
-            try session.setCategory(.playback, mode: .moviePlayback)
-            #endif
-            try session.setActive(true)
-        }
+        try configureAudioSession()
         #endif
         player.updateExternalPlayback(
             position: position,
@@ -963,11 +987,23 @@ public final class MPVExternalPlaybackController {
     }
 
     private func canPlayDirectly(_ asset: AVURLAsset, options: MPVMediaPackagingOptions, isAlternate: Bool) async throws -> Bool {
-        if !isAlternate,
-           options.requiresRenderer || options.mpv.keys.contains(where: { MPVMediaPackagingOptions.sourceOptionNames.contains($0) })
-        {
-            try Task.checkCancellation()
-            return false
+        let hasVideo = player?.videoTracks.contains { !$0.isStillImage } == true
+        if !isAlternate {
+            // A direct item opens the whole file using AVKit's track selection. Package
+            // the requested streams when opening the original could re-enable a disabled track.
+            if options.videoIndex == -2, hasVideo {
+                return false
+            }
+            if options.audioIndex == -2, player?.audioTracks.contains(where: { !$0.isExternal }) == true {
+                return false
+            }
+            if !hasVideo, let player, player.audioTracks.filter({ !$0.isExternal }).count > 1 {
+                return false
+            }
+            if options.requiresRenderer || options.mpv.keys.contains(where: { MPVMediaPackagingOptions.sourceOptionNames.contains($0) }) {
+                try Task.checkCancellation()
+                return false
+            }
         }
 
         let timeout = Task {
@@ -976,15 +1012,29 @@ public final class MPVExternalPlaybackController {
         }
         defer { timeout.cancel() }
 
-        let compatibility = try? await withTaskCancellationHandler {
-            try await asset.load(.isPlayable, .isCompatibleWithAirPlayVideo)
+        let compatible = try? await withTaskCancellationHandler {
+            // The device decodes music routed to a speaker. Only video delivery
+            // to a receiver requires an AirPlay Video compatible asset.
+            if !isAlternate, !hasVideo, isAudioOnly {
+                return try await asset.load(.isPlayable)
+            }
+            let (playable, airPlayVideo) = try await asset.load(.isPlayable, .isCompatibleWithAirPlayVideo)
+            guard playable else { return false }
+
+            if airPlayVideo {
+                return true
+            }
+            guard isAlternate, isAudioOnly else { return false }
+
+            let tracks = try await asset.load(.tracks)
+            return tracks.contains { $0.mediaType == .audio } && !tracks.contains { $0.mediaType == .video }
         } onCancel: {
             asset.cancelLoading()
         }
 
         try Task.checkCancellation()
 
-        let direct = compatibility?.0 == true && compatibility?.1 == true
+        let direct = compatible == true
 
         if isAlternate, !direct {
             throw MPVPlayerError.externalPlaybackFailed("The alternate URL must provide media compatible with AirPlay.")

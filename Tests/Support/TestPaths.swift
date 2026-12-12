@@ -46,4 +46,16 @@ enum TestPaths {
 
         return url
     }
+
+    static func dolbyAudioReference() throws -> URL {
+        let location = try #require(ProcessInfo.processInfo.environment["MPVUI_DOLBY_AUDIO_REFERENCE"])
+        if location.hasPrefix("https://") || location.hasPrefix("http://") {
+            return try #require(URL(string: location))
+        }
+        if location.hasPrefix("/") {
+            try #require(FileManager.default.fileExists(atPath: location), "Missing Dolby audio reference: \(location)")
+            return URL(fileURLWithPath: location)
+        }
+        return try testMedia(location)
+    }
 }

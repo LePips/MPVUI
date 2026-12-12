@@ -1224,7 +1224,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "1aa8a32d50106fece910048c4a1230852361f63549b4afbe51fc0685ae2fe79f"
+          "sha256": "2ed6dc5c2a920e72b4c4c9769db7d0983be7d0b70733b06ab815763845867489"
         },
         {
           "id": "0024-avfoundation-pcm-feeding",
@@ -1295,6 +1295,30 @@
             "android"
           ],
           "sha256": "8f94c950fbd683c6208377f0aa4ce5df3aa187721634f6a927fb65009c1a85fc"
+        },
+        {
+          "id": "0032-drain-avfoundation-pcm-on-renderer-clock",
+          "path": "Build/Patches/mpv/0032-drain-avfoundation-pcm-on-renderer-clock.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "ea4c051bdfe80c0f05e494520855f3e220c01d2ba2a68e6a8e841659ff1ad3e3"
+        },
+        {
+          "id": "0033-tvos-hdmi-output-latency",
+          "path": "Build/Patches/mpv/0033-tvos-hdmi-output-latency.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "85be281ff195ff9324676c89c8ac31483d6f8e32df5d0ddd292320c2346cb681"
+        },
+        {
+          "id": "0034-avfoundation-seek-audio-recovery",
+          "path": "Build/Patches/mpv/0034-avfoundation-seek-audio-recovery.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3aaa7644c672fbfb135ecf0e672144cd40b12ec13980b679ce4195db142e7bfe"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",

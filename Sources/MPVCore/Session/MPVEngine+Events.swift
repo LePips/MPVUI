@@ -48,7 +48,13 @@ package extension MPVSession {
         "volume",
         "mute",
         "speed",
-    ]
+    ] + audioOutputProperties
+
+    #if canImport(Darwin)
+    private static let audioOutputProperties = ["audio-output-waiting"]
+    #else
+    private static let audioOutputProperties: [String] = []
+    #endif
 
     var isRequestedPlaylistEntryActive: Bool {
         guard playbackRequestIsActive,
@@ -69,7 +75,7 @@ package extension MPVSession {
             let format: mpv_format = switch property {
             case "hwdec-current":
                 MPV_FORMAT_STRING
-            case "idle-active", "paused-for-cache":
+            case "idle-active", "paused-for-cache", "audio-output-waiting":
                 MPV_FORMAT_FLAG
             case "cache-buffering-state", "chapter":
                 MPV_FORMAT_INT64
@@ -252,12 +258,13 @@ package extension MPVSession {
             isIdle = false
             refreshTiming()
             prepareSeeksAfterLoad()
+            refreshAudioOutputWait()
             refreshBuffer()
             refreshAudioState()
             refreshMediaInformation()
             loadPendingExternalTracks()
             refreshTextSubtitleSnapshot()
-            publishState(isPaused ? .paused : .ready)
+            refreshState()
 
         case MPV_EVENT_SEEK:
             guard isRequestedPlaylistEntryActive else {
@@ -265,6 +272,7 @@ package extension MPVSession {
             }
 
             clearTextSubtitleSnapshot()
+            isWaitingForAudioOutput = false
             seeks.didSeek()
             seekUptime = DispatchTime.now().uptimeNanoseconds
             isSeeking = true
@@ -291,6 +299,7 @@ package extension MPVSession {
             isSeeking = false
             isIdle = false
             hasPlaybackStarted = true
+            refreshAudioOutputWait()
             completeInitialBufferingIfReady()
 
             if checkAndroidVideoPresentation() {
@@ -377,7 +386,7 @@ package extension MPVSession {
             lifecycleDiagnostics.engineActivity.propertyChangeEvents[propertyName, default: 0] &+= 1
 
             let needsValue = propertyName == "time-pos" || propertyName == "paused-for-cache" || propertyName == "sub-text-snapshot"
-                || propertyName == "hwdec-current"
+                || propertyName == "hwdec-current" || propertyName == "audio-output-waiting"
                 || ["duration", "chapter", "estimated-vf-fps", "container-fps"].contains(propertyName)
 
             let copiedNode = needsValue ? MPVNodeValue(copying: property) : nil
@@ -417,6 +426,7 @@ package extension MPVSession {
     }
 
     func resetMediaObservations() {
+        isWaitingForAudioOutput = false
         isPausedForCache = false
         seeks.retireNative()
         videoToolboxSessionUsesHardware = nil
@@ -485,6 +495,14 @@ package extension MPVSession {
 
         case "seeking":
             isSeeking = getFlag(name) ?? isSeeking
+            refreshState()
+
+        case "audio-output-waiting":
+            let waiting = copiedNode?.boolValue ?? getFlag(name) ?? false
+            guard waiting != isWaitingForAudioOutput else { return }
+
+            flushPropertySnapshots()
+            isWaitingForAudioOutput = waiting
             refreshState()
 
         case "paused-for-cache":
@@ -620,6 +638,7 @@ package extension MPVSession {
             isFileLoaded = false
             isSeeking = false
             isPausedForCache = false
+            isWaitingForAudioOutput = false
             isIdle = false
             publishState(.loading)
 
@@ -681,6 +700,7 @@ package extension MPVSession {
         isFileLoaded = false
         isSeeking = false
         isPausedForCache = false
+        isWaitingForAudioOutput = false
         isIdle = true
         hasPlaybackStarted = false
 

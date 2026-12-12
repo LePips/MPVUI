@@ -128,7 +128,7 @@ package extension MPVSession {
                     "secondary-sub-visibility"
                 ] {
                     if name == "vid", renderTarget == nil {
-                        options[name] = desiredProperties[name] ?? configuration.additionalOptions[name] ?? "auto"
+                        options[name] = requestedVideoSelection
                         continue
                     }
 
@@ -164,7 +164,7 @@ package extension MPVSession {
                           let index = track["ff-index"]?.integerValue,
                           let nativeIndex = Int32(exactly: index)
                     else {
-                        if options[property] != "no", options[property] != "auto" {
+                        if options[property] != "no", options[property] != "-2", options[property] != "auto" {
                             packaging.renderingReasons.insert(.trackSelection)
                         }
 

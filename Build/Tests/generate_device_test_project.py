@@ -25,7 +25,15 @@ struct MPVUITestHost: App {
 
     var body: some Scene {
         WindowGroup {
+            #if os(iOS)
+            if ProcessInfo.processInfo.arguments.contains("-show-airplay-picker") {
+                TestRoutePicker()
+            } else {
+                Color.black.ignoresSafeArea()
+            }
+            #else
             Color.black.ignoresSafeArea()
+            #endif
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
@@ -132,6 +140,9 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "parallelizable": False,
                     "environmentVariables": {
                         "MPVUI_RUN_NATIVE_AUDIO_TESTS": os.environ.get("MPVUI_RUN_NATIVE_AUDIO_TESTS", "0"),
+                        "MPVUI_RUN_DOLBY_UNDERRUN_TESTS": os.environ.get("MPVUI_RUN_DOLBY_UNDERRUN_TESTS", "0"),
+                        "MPVUI_RUN_HDMI_SYNC_TESTS": os.environ.get("MPVUI_RUN_HDMI_SYNC_TESTS", "0"),
+                        "MPVUI_RUN_AIRPLAY_AUDIO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_AUDIO_TESTS", "0"),
                         "MPVUI_RUN_AIRPLAY_VIDEO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_VIDEO_TESTS", "0"),
                         **(
                             {"MPVUI_DOLBY_AUDIO_REFERENCE": os.environ["MPVUI_DOLBY_AUDIO_REFERENCE"]}
@@ -160,6 +171,7 @@ def generate(
     team: str | None = None,
     platform: str = "iOS",
     *,
+    airplay_output: str | None = None,
     tls_test_root: bool = False,
 ) -> Path:
     repository, output = repository.resolve(), output.resolve()
@@ -179,6 +191,38 @@ def generate(
     (output / "TestHost.swift").write_text(HOST_SOURCE)
     spec = output / "project.json"
     specification = project_spec(repository, output, team, platform)
+    if platform == "iOS":
+        host = specification["targets"][HOST_TARGET]
+        host["sources"].append({"path": str(repository / "Build/Tests/AirPlay/TestRoutePicker.swift")})
+        if airplay_output:
+            # Use a separate invocation to select the receiver before the audio
+            # tests launch. UI tests relaunch their host application.
+            ui_tests = "AirPlayRouteTests"
+            signing = {k: v for k, v in host["settings"]["base"].items() if k.startswith("CODE_SIGN") or k == "DEVELOPMENT_TEAM"}
+            specification["targets"][ui_tests] = {
+                "type": "bundle.ui-testing",
+                "platform": "iOS",
+                "sources": [{"path": str(repository / "Build/Tests/AirPlay/AirPlayRouteTests.swift")}],
+                "dependencies": [{"target": HOST_TARGET}],
+                "settings": {
+                    "base": {
+                        "PRODUCT_BUNDLE_IDENTIFIER": "com.lepips.MPVUIRegressionTests.Routes",
+                        "GENERATE_INFOPLIST_FILE": "YES",
+                        "TEST_TARGET_NAME": HOST_TARGET,
+                        **signing,
+                    }
+                },
+            }
+            specification["schemes"][ui_tests] = {
+                "build": {"targets": {HOST_TARGET: ["test"], ui_tests: ["test"]}},
+                "test": {
+                    "targets": [ui_tests],
+                    "environmentVariables": {
+                        "MPVUI_AIRPLAY_OUTPUT": airplay_output,
+                        "MPVUI_RUN_AIRPLAY_VIDEO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_VIDEO_TESTS", "0"),
+                    },
+                },
+            }
     environment = specification["schemes"][SCHEME]["test"]["environmentVariables"]
     if tls_test_root:
         environment["MPVUI_TEST_TLS_ROOT_INSTALLED"] = "1"

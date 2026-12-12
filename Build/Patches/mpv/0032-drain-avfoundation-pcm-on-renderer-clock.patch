@@ -1,0 +1,920 @@
+Subject: [PATCH] Pace AVFoundation PCM and report observed renderer progress
+
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+index 53b8ed7..8beecc1 100644
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -384,8 +384,22 @@ void ao_request_reload(struct ao *ao)
+     ao_add_events(ao, AO_EVENT_RELOAD);
+ }
+ 
+-// Request PCM for this player's failing compressed stream. Core owns decoder;
+-// AO sends thread-safe per-instance event.
++void ao_set_pcm_waiting(struct ao *ao, bool waiting)
++{
++    if (atomic_exchange(&ao->pcm_waiting, waiting) != waiting)
++        ao_add_events(ao, AO_EVENT_PCM_WAIT_CHANGED);
++}
++
++bool ao_pcm_waiting(struct ao *ao)
++{
++    return atomic_load(&ao->pcm_waiting);
++}
++
++void ao_request_pcm_recovery(struct ao *ao)
++{
++    ao_add_events(ao, AO_EVENT_RELOAD | AO_EVENT_PCM_RECOVERY);
++}
++
+ void ao_request_pcm_fallback(struct ao *ao)
+ {
+     ao_add_events(ao, AO_EVENT_RELOAD | AO_EVENT_PCM_FALLBACK);
+@@ -457,9 +471,16 @@ const char *ao_get_description(struct ao *ao)
+     return ao->driver->description;
+ }
+ 
+-bool ao_needs_drain_before_gapless(struct ao *ao)
++bool ao_uses_device_clock(struct ao *ao)
++{
++    return ao->device_clock;
++}
++
++bool ao_needs_drain_before_gapless(struct ao *ao, bool has_next)
+ {
+-    return ao->drain_before_gapless;
++    // A device-clock AO can have seconds of rendered audio after input EOF.
++    // PCM can overlap a successor, while a finite compressed item cannot.
++    return ao->drain_before_gapless || (ao->device_clock && !has_next);
+ }
+ 
+ bool ao_untimed(struct ao *ao)
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index 3c26a5e..ad4c631 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -46,6 +46,8 @@ enum {
+     AO_EVENT_RELOAD = 1,
+     AO_EVENT_HOTPLUG = 2,
+     AO_EVENT_PCM_FALLBACK = 4, // Compressed sink failed asynchronously.
++    AO_EVENT_PCM_RECOVERY = 8, // Sample-buffer renderer stopped making progress.
++    AO_EVENT_PCM_WAIT_CHANGED = 16,
+ };
+ 
+ enum {
+@@ -96,7 +98,7 @@ void ao_get_format(struct ao *ao,
+ const char *ao_get_name(struct ao *ao);
+ const char *ao_get_description(struct ao *ao);
+ bool ao_untimed(struct ao *ao);
+-bool ao_needs_drain_before_gapless(struct ao *ao);
++bool ao_needs_drain_before_gapless(struct ao *ao, bool has_next);
+ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg);
+ void ao_set_gain(struct ao *ao, float gain);
+ double ao_get_delay(struct ao *ao);
+@@ -110,6 +112,10 @@ struct mp_async_queue *ao_get_queue(struct ao *ao);
+ int ao_query_and_reset_events(struct ao *ao, int events);
+ void ao_request_reload(struct ao *ao);
+ void ao_request_pcm_fallback(struct ao *ao);
++void ao_request_pcm_recovery(struct ao *ao);
++void ao_set_pcm_waiting(struct ao *ao, bool waiting);
++bool ao_pcm_waiting(struct ao *ao);
++bool ao_uses_device_clock(struct ao *ao);
+ // Opt-in, thread-safe pull AO clock; cannot revive reset playback.
+ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+                                double clock_rate, bool playing);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 163e609..12b490f 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -38,6 +38,9 @@
+ #import <CoreAudioTypes/CoreAudioTypes.h>
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
++#if HAVE_COREAUDIO
++#include "audio/out/ao_coreaudio_properties.h"
++#endif
+ 
+ 
+ @interface AVObserver : NSObject {
+@@ -135,6 +138,8 @@ struct priv {
+     int64_t pcm_lookahead_ns;
+     int64_t pcm_credit_ns;
+     int64_t pcm_credit_time_ns;
++    int pcm_chunk_samples;
++    int64_t pcm_chunk_ns, pcm_retry_ns;
+     // Owned one-shot timer, idle at DISPATCH_TIME_FOREVER. Unlike
+     // dispatch_after, teardown can cancel before ao_uninit() frees AO
+     // referenced by handler.
+@@ -142,6 +147,13 @@ struct priv {
+     // PCM feeding flag; mutate only on p->queue. Frozen clock cannot drain,
+     // so stop timer from repeatedly checking exceeded bound.
+     bool feed_enabled;
++    bool pcm_source_eof, pcm_requesting, pcm_buffered_start, pcm_resume_anchor;
++    // References to the wireless renderer's unplayed PCM. A slow rate change
++    // can discard this tail, including audio from a non-seekable source.
++    CFMutableArrayRef pcm_history;
++    bool pcm_waiting_for_start;
++    int64_t pcm_observed_position, pcm_last_progress, pcm_last_clock_read;
++    int64_t pcm_unconfirmed_position;
+     double opt_max_lookahead;
+ };
+ 
+@@ -169,7 +181,9 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ #define PCM_DEFAULT_LOOKAHEAD (TARGET_OS_IPHONE ? 2.0 : 0.0)
+ #define PCM_ROUTE_RESERVE_S 2.0
+ #define PCM_RETRY_NS MP_TIME_MS_TO_NS(10)
+-#define PCM_FULL_RETRY_NS MP_TIME_MS_TO_NS(50)
++#define PCM_WAIT_NS MP_TIME_MS_TO_NS(250)
++#define PCM_HEARTBEAT_NS MP_TIME_MS_TO_NS(50)
++#define PCM_STALL_NS MP_TIME_MS_TO_NS(10000)
+ // Startup lead allows seconds of preroll before playhead moves. Steady-state
+ // cap would deadlock against frozen clock.
+ #define AVP_START_LEAD_NS(p) (2 * (p)->avp_lead_ns)
+@@ -786,9 +800,29 @@ static void avp_teardown_item(struct ao *ao)
+ 
+ static void feed(struct ao *ao);
+ 
++static void pcm_schedule(struct priv *p, int64_t delay_ns)
++{
++    dispatch_source_set_timer(p->feed_timer, dispatch_time(DISPATCH_TIME_NOW, delay_ns),
++                              DISPATCH_TIME_FOREVER, delay_ns / 10);
++}
++
+ static void pcm_request_media_data(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
++    // Readiness delivery can cease completely after a renderer failure.
++    pcm_schedule(p, p->pcm_retry_ns);
++    int64_t remaining = p->end_time_av - p->pcm_observed_position;
++    if (p->pcm_requesting || (p->pcm_source_eof && !remaining)) {
++        // Readiness may stay low across a gapless boundary. EOF belongs to
++        // the previous file, so let feed() check for a successor under the
++        // normal credit limit before it declares the renderer drained.
++        bool low = p->end_time_av >= 0 &&
++                   (!remaining || (p->pcm_lookahead_ns && remaining < 2 * p->pcm_chunk_ns));
++        if (low || (p->pcm_buffered_start && p->end_time_av < 0) || p->renderer.readyForMoreMediaData)
++            feed(ao);
++        return;
++    }
++    p->pcm_requesting = true;
+     [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+         feed(ao);
+     }];
+@@ -812,12 +846,9 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
+     struct priv *p = ao->priv;
+ 
+     [p->renderer stopRequestingMediaData];
+-    if (!p->feed_enabled)
+-        return;
+-    dispatch_source_set_timer(
+-        p->feed_timer,
+-        dispatch_time(DISPATCH_TIME_NOW, delay_ns),
+-        DISPATCH_TIME_FOREVER, delay_ns / 10);
++    p->pcm_requesting = false;
++    if (p->feed_enabled)
++        pcm_schedule(p, delay_ns);
+ }
+ 
+ // Toggle bounded PCM feed on p->queue. start()/stop() already hold queue;
+@@ -829,12 +860,20 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+     void (^block)(void) = ^{
+         // Pausing cannot accumulate credit for a burst on resume.
+         p->pcm_credit_time_ns = mp_time_ns();
++        p->pcm_last_progress = p->pcm_last_clock_read = p->pcm_credit_time_ns;
++        p->pcm_unconfirmed_position = 0;
+         p->feed_enabled = enabled;
++        p->pcm_waiting_for_start = enabled && p->pcm_history;
+         pcm_cancel_pending_feed(p);
+         if (enabled) {
++            if (p->pcm_waiting_for_start)
++                ao_set_pcm_waiting(ao, true);
+             pcm_request_media_data(ao);
+         } else {
+-            [p->renderer stopRequestingMediaData];
++            if (p->pcm_requesting)
++                [p->renderer stopRequestingMediaData];
++            p->pcm_requesting = false;
++            ao_set_pcm_waiting(ao, false);
+         }
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+@@ -843,9 +882,86 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+         dispatch_sync(p->queue, block);
+ }
+ 
++// AVFoundation updates the requested rate synchronously but its renderer clock
++// can stay parked or reanchor backward during AirPlay preroll and resume.
++// Publish observed progress only; a seek or a new AO start resets this cursor.
++static CMTime pcm_read_clock(struct priv *p)
++{
++    CMTime time = [p->synchronizer currentTime];
++    // Playback can continue while the clock is unavailable. Measure elapsed
++    // time between numeric readings, including rejected ones so a stale write
++    // head cannot become plausible just by repeating it.
++    if (!CMTIME_IS_NUMERIC(time))
++        return time;
++    int64_t now = mp_time_ns();
++    int64_t interval = now - p->pcm_last_clock_read;
++    p->pcm_last_clock_read = now;
++    // Confirm a forward jump only when the clock continues advancing at a
++    // plausible rate and enough time has elapsed since the last progress.
++    // A stale write head during a wireless reanchor never advances.
++    if (p->pcm_buffered_start && p->end_time_av > p->pcm_observed_position) {
++        int64_t raw = CMTimeGetNanoseconds(time);
++        if (raw > p->pcm_observed_position && raw - p->pcm_observed_position > interval + PCM_WAIT_NS) {
++            int64_t previous = p->pcm_unconfirmed_position;
++            if (!previous || raw <= previous || raw - previous > interval + PCM_WAIT_NS ||
++                raw - p->pcm_observed_position > now - p->pcm_last_progress + PCM_WAIT_NS) {
++                p->pcm_unconfirmed_position = raw;
++                return CMTimeFromNanoseconds(p->pcm_observed_position);
++            }
++        }
++    }
++    p->pcm_unconfirmed_position = 0;
++    return time;
++}
++
++static int64_t pcm_remaining(struct priv *p, CMTime time)
++{
++    if (CMTIME_IS_NUMERIC(time)) {
++        int64_t played = MPMIN(CMTimeGetNanoseconds(time), p->end_time_av);
++        if (played > p->pcm_observed_position) {
++            p->pcm_observed_position = played;
++            p->pcm_last_progress = mp_time_ns();
++            p->pcm_waiting_for_start = false;
++            while (p->pcm_history && CFArrayGetCount(p->pcm_history)) {
++                CMSampleBufferRef sample = (CMSampleBufferRef)CFArrayGetValueAtIndex(p->pcm_history, 0);
++                CMTime end = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample), CMSampleBufferGetDuration(sample));
++                if (CMTimeGetNanoseconds(end) > played)
++                    break;
++                CFArrayRemoveValueAtIndex(p->pcm_history, 0);
++            }
++        }
++    }
++    return MPMAX(0, p->end_time_av - p->pcm_observed_position);
++}
++
++static void pcm_check_renderer(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (!p->feed_enabled)
++        return;
++    CMTime time = pcm_read_clock(p);
++    int64_t remaining = pcm_remaining(p, time);
++    int64_t parked = mp_time_ns() - p->pcm_last_progress;
++    bool failed = p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed;
++    bool awaiting_renderer = remaining > 0 || (p->pcm_requesting && !p->pcm_source_eof);
++    ao_set_pcm_waiting(ao, p->pcm_waiting_for_start || (awaiting_renderer && parked >= PCM_WAIT_NS));
++    if (failed || parked >= p->pcm_lookahead_ns + PCM_STALL_NS) {
++        // Preserve the last observed audible position for the core's refresh seek.
++        MP_WARN(ao, "PCM renderer %s; reopening audio output\n", failed ? "failed" : "stalled");
++        ao_update_streaming_clock(ao, remaining, 0, true);
++        pcm_set_feeding(ao, false);
++        ao_request_pcm_recovery(ao);
++    } else {
++        if (p->end_time_av >= 0)
++            ao_update_streaming_clock(ao, remaining, 0, true);
++        pcm_request_media_data(ao);
++    }
++}
++
+ static bool pcm_init_feeding(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
++    p->end_time_av = -1;
+ 
+     if (p->opt_max_lookahead > 0) {
+         double lookahead = MPMAX(p->opt_max_lookahead, ao->def_buffer);
+@@ -858,10 +974,20 @@ static bool pcm_init_feeding(struct ao *ao)
+         lookahead = MPMAX(lookahead,
+             MPCLAMP(latency, 0, 10) + PCM_ROUTE_RESERVE_S);
+ #endif
+-        p->pcm_lookahead_ns = (int64_t)(lookahead * 1e9);
++        int64_t frame_ns = (1000000000LL + ao->samplerate - 1) / ao->samplerate;
++        p->pcm_lookahead_ns = MPMAX((int64_t)(lookahead * 1e9), 2 * frame_ns);
+         MP_VERBOSE(ao, "PCM lookahead bound: %.3f s\n", lookahead);
+     }
+ 
++    // Keep a full request in reserve even for a sub-200 ms queue.
++    p->pcm_chunk_samples = MPMAX(1, ao->samplerate / 5);
++    if (p->pcm_lookahead_ns) {
++        int64_t half_queue = p->pcm_lookahead_ns * ao->samplerate / 2000000000;
++        p->pcm_chunk_samples = MPCLAMP(half_queue, 1, p->pcm_chunk_samples);
++    }
++    p->pcm_chunk_ns = CMTimeGetNanoseconds(CMTimeMake(p->pcm_chunk_samples, ao->samplerate));
++    p->pcm_retry_ns = MPMIN(PCM_HEARTBEAT_NS, MPMAX(1, p->pcm_chunk_ns / 2));
++
+     p->feed_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                            p->queue);
+     if (!p->feed_timer) {
+@@ -870,8 +996,7 @@ static bool pcm_init_feeding(struct ao *ao)
+     }
+     dispatch_source_set_event_handler(p->feed_timer, ^{
+         pcm_cancel_pending_feed(p);
+-        if (p->feed_enabled)
+-            pcm_request_media_data(ao);
++        pcm_check_renderer(ao);
+     });
+     pcm_cancel_pending_feed(p);
+     // Keep resumed for its lifetime. Releasing a suspended source traps.
+@@ -882,14 +1007,18 @@ static bool pcm_init_feeding(struct ao *ao)
+ static void pcm_uninit_feeding(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+-    if (!p->feed_timer)
+-        return;
+-    dispatch_sync(p->queue, ^{
+-        pcm_set_feeding(ao, false);
+-        dispatch_source_cancel(p->feed_timer);
+-    });
+-    dispatch_release(p->feed_timer);
+-    p->feed_timer = NULL;
++    if (p->feed_timer) {
++        dispatch_sync(p->queue, ^{
++            pcm_set_feeding(ao, false);
++            dispatch_source_cancel(p->feed_timer);
++        });
++        dispatch_release(p->feed_timer);
++        p->feed_timer = NULL;
++    }
++    if (p->pcm_history) {
++        CFRelease(p->pcm_history);
++        p->pcm_history = NULL;
++    }
+ }
+ 
+ // All pacing state is confined to p->queue. Limit the next read as well as
+@@ -897,9 +1026,8 @@ static void pcm_uninit_feeding(struct ao *ao)
+ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+ {
+     struct priv *p = ao->priv;
+-    int samples = ao->samplerate / 10;
+     if (!p->pcm_lookahead_ns)
+-        return samples;
++        return p->pcm_chunk_samples;
+ 
+     int64_t now = mp_time_ns();
+     int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
+@@ -913,7 +1041,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+     int64_t lead = MPMAX(0, p->end_time_av - media_time_ns);
+     int64_t available = MPMIN(p->pcm_credit_ns,
+                               MPMAX(0, p->pcm_lookahead_ns - lead));
+-    return MPMIN(samples, available * ao->samplerate / 1000000000);
++    return available >= p->pcm_chunk_ns ? p->pcm_chunk_samples : 0;
+ }
+ 
+ static void feed(struct ao *ao)
+@@ -924,15 +1052,20 @@ static void feed(struct ao *ao)
+ 
+     if (!p->feed_enabled)
+         return;
+-    CMTime current = [p->synchronizer currentTime];
++    bool first = p->end_time_av < 0;
++    CMTime current = first && p->pcm_buffered_start ? CMTimeFromNanoseconds(p->pcm_observed_position)
++                                                    : pcm_read_clock(p);
++    if (first && !CMTIME_IS_NUMERIC(current))
++        current = CMTimeFromNanoseconds(p->pcm_observed_position);
+     if (!CMTIME_IS_NUMERIC(current)) {
+-        pcm_pause_feeding(ao, PCM_RETRY_NS);
++        pcm_pause_feeding(ao, MPMIN(PCM_RETRY_NS, p->pcm_retry_ns));
+         return;
+     }
+-    int64_t cur_time_av = CMTimeGetNanoseconds(current);
++    int64_t cur_time_av = MPMAX(CMTimeGetNanoseconds(current), p->pcm_observed_position);
+     int request_sample_count = pcm_request_samples(ao, cur_time_av);
+     if (!request_sample_count) {
+-        pcm_pause_feeding(ao, PCM_FULL_RETRY_NS);
++        ao_update_streaming_clock(ao, pcm_remaining(p, current), 0, true);
++        pcm_pause_feeding(ao, p->pcm_retry_ns);
+         return;
+     }
+ 
+@@ -942,22 +1075,32 @@ static void feed(struct ao *ao)
+ 
+     int buffer_size = request_sample_count * sstride;
+     void *data[] = {CFAllocatorAllocate(NULL, buffer_size, 0)};
++    if (!data[0]) {
++        MP_ERR(ao, "could not allocate PCM buffer\n");
++        goto error;
++    }
+ 
+     int64_t cur_time_mp = mp_time_ns();
+-    int64_t end_time_av = MPMAX(p->end_time_av, cur_time_av);
++    int64_t end_time_av = MPMAX(0, MPMAX(p->end_time_av, cur_time_av));
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+-    if (eof) {
+-        pcm_set_feeding(ao, false);
+-        ao_stop_streaming(ao);
+-    } else if (real_sample_count < request_sample_count) {
+-        // A short read puts mpv into underrun recovery. Yield the callback
+-        // until it can refill, including when the renderer remains ready.
+-        pcm_pause_feeding(ao, PCM_RETRY_NS);
+-    }
+-    if (real_sample_count == 0) {
+-        goto finish;
++    if (eof || real_sample_count)
++        p->pcm_source_eof = eof;
++    if (real_sample_count < request_sample_count) {
++        // Only an empty *renderer* is an underrun or the end of playback.
++        // A gapless successor can supply more samples while this tail plays.
++        int64_t remaining = pcm_remaining(p, current);
++        if (!real_sample_count && !remaining) {
++            pcm_set_feeding(ao, false);
++            ao_update_streaming_clock(ao, 0, 0, false);
++            goto finish;
++        }
++        pcm_pause_feeding(ao, p->pcm_source_eof ? p->pcm_retry_ns : MPMIN(PCM_RETRY_NS, p->pcm_retry_ns));
++        if (!real_sample_count) {
++            ao_update_streaming_clock(ao, remaining, 0, true);
++            goto finish;
++        }
+     }
+ 
+     if ((err = CMBlockBufferCreateWithMemoryBlock(
+@@ -1000,9 +1143,17 @@ static void feed(struct ao *ao)
+     }
+ 
+     [p->renderer enqueueSampleBuffer:sample_buffer];
++    if (p->pcm_history)
++        CFArrayAppendValue(p->pcm_history, sample_buffer);
++    if (first && p->pcm_buffered_start)
++        [p->synchronizer setRate:1 time:sample_timing_into[0].presentationTimeStamp];
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
++    // A gap before the first (or next) real sample is not buffered audio.
++    if (end_time_av > p->end_time_av)
++        p->pcm_observed_position = end_time_av;
+     p->end_time_av = end_time_av + time_delta;
++    ao_update_streaming_clock(ao, pcm_remaining(p, current), 0, true);
+     if (p->pcm_lookahead_ns)
+         p->pcm_credit_ns = MPMAX(0, p->pcm_credit_ns - time_delta);
+ 
+@@ -1010,7 +1161,7 @@ static void feed(struct ao *ao)
+ 
+ error:
+     pcm_set_feeding(ao, false);
+-    ao_request_reload(ao);
++    ao_request_pcm_recovery(ao);
+ finish:
+     if (data[0]) CFAllocatorDeallocate(NULL, data[0]);
+     if (block_buffer) CFRelease(block_buffer);
+@@ -1021,9 +1172,22 @@ static void pcm_start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     void (^block)(void) = ^{
++        CMTime time = [p->synchronizer currentTime];
++        int64_t current = CMTIME_IS_NUMERIC(time) ? CMTimeGetNanoseconds(time) : p->pcm_observed_position;
++        // A buffered output starts at the first queued sample. Keep its new
++        // anchor beyond flushed samples so late readings cannot consume them.
++        // A local mobile output can park if first started from inside enqueue.
++        if (p->pcm_buffered_start)
++            current = MPMAX(current, MPMAX(p->pcm_observed_position, p->end_time_av));
++        p->pcm_observed_position = MPMAX(0, current);
+         p->end_time_av = -1;
++        if (p->pcm_history)
++            CFArrayRemoveAllValues(p->pcm_history);
++        p->pcm_source_eof = false;
++        p->pcm_resume_anchor = false;
+         p->pcm_credit_ns = p->pcm_lookahead_ns;
+-        [p->synchronizer setRate:1];
++        if (!p->pcm_buffered_start || p->synchronizer.rate != 0)
++            [p->synchronizer setRate:p->pcm_buffered_start ? 0 : 1];
+         pcm_set_feeding(ao, true);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+@@ -1036,16 +1200,93 @@ static void pcm_stop(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     pcm_set_feeding(ao, false);
++    if (p->synchronizer.rate != 0)
++        [p->synchronizer setRate:0];
++    // Reset discards pending samples. A completed drain or a second reset
++    // has nothing to discard, and flushing a wireless route can block.
++    if (p->end_time_av >= 0 && !(p->pcm_source_eof && p->end_time_av <= p->pcm_observed_position))
++        [p->renderer flush];
++    if (p->pcm_buffered_start)
++        p->pcm_observed_position = MPMAX(p->pcm_observed_position, p->end_time_av);
++    p->end_time_av = -1;
++    if (p->pcm_history)
++        CFArrayRemoveAllValues(p->pcm_history);
++}
++
++// A wireless pause can finish only after the renderer has passed its old
++// write head. Queue the original, unplayed frames on a fresh stopped
++// timeline so resume cannot skip them or require another source seek.
++static void pcm_restore_paused_tail(struct ao *ao, CMTime raw_time)
++{
++    struct priv *p = ao->priv;
++    int64_t anchor = p->end_time_av;
++    if (CMTIME_IS_NUMERIC(raw_time))
++        anchor = MPMAX(anchor, CMTimeGetNanoseconds(raw_time));
++    int64_t next = anchor;
++    CFMutableArrayRef restored = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    if (!restored)
++        goto error;
++    for (CFIndex i = 0; i < CFArrayGetCount(p->pcm_history); i++) {
++        CMSampleBufferRef sample = (CMSampleBufferRef)CFArrayGetValueAtIndex(p->pcm_history, i);
++        int64_t start = CMTimeGetNanoseconds(CMSampleBufferGetPresentationTimeStamp(sample));
++        CMTime played = CMTimeFromNanoseconds(MPMAX(0, p->pcm_observed_position - start));
++        CMItemCount skip = CMTimeConvertScale(played, ao->samplerate, kCMTimeRoundingMethod_RoundTowardZero).value;
++        CMItemCount frames = CMSampleBufferGetNumSamples(sample) - skip;
++        if (frames <= 0)
++            continue;
++        CMSampleBufferRef partial = NULL, copy = NULL;
++        if (skip && CMSampleBufferCopySampleBufferForRange(NULL, sample, CFRangeMake(skip, frames), &partial) != noErr)
++            goto error;
++        CMSampleTimingInfo timing = {CMTimeMake(1, ao->samplerate), CMTimeFromNanoseconds(next), kCMTimeInvalid};
++        OSStatus err = CMSampleBufferCreateCopyWithNewTiming(NULL, partial ? partial : sample, 1, &timing, &copy);
++        if (partial)
++            CFRelease(partial);
++        if (err != noErr)
++            goto error;
++        CFArrayAppendValue(restored, copy);
++        CFRelease(copy);
++        next += CMTimeGetNanoseconds(CMTimeMake(frames, ao->samplerate));
++    }
+     [p->renderer flush];
+-    [p->synchronizer setRate:0];
++    [p->synchronizer setRate:0 time:CMTimeFromNanoseconds(anchor)];
++    for (CFIndex i = 0; i < CFArrayGetCount(restored); i++)
++        [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)CFArrayGetValueAtIndex(restored, i)];
++    CFRelease(p->pcm_history);
++    p->pcm_history = restored;
++    p->pcm_observed_position = anchor;
++    p->end_time_av = next;
++    p->pcm_resume_anchor = true;
++    return;
++error:
++    if (restored)
++        CFRelease(restored);
++    ao_request_pcm_recovery(ao);
+ }
+ 
+ static void pcm_set_pause(struct ao *ao, bool paused)
+ {
+     struct priv *p = ao->priv;
+     void (^block)(void) = ^{
+-        pcm_set_feeding(ao, !paused);
+-        [p->synchronizer setRate:paused ? 0 : 1];
++        if (paused) {
++            if (p->end_time_av >= 0)
++                ao_update_streaming_clock(ao, pcm_remaining(p, pcm_read_clock(p)), 0, true);
++            int64_t before = mp_time_ns();
++            pcm_set_feeding(ao, false);
++            [p->synchronizer setRate:0];
++            if (p->pcm_history && CFArrayGetCount(p->pcm_history)) {
++                CMTime raw = [p->synchronizer currentTime];
++                bool late = mp_time_ns() - before >= PCM_WAIT_NS;
++                if (late || (CMTIME_IS_NUMERIC(raw) && CMTimeGetNanoseconds(raw) > p->pcm_observed_position + PCM_WAIT_NS))
++                    pcm_restore_paused_tail(ao, raw);
++            }
++        } else {
++            if (p->pcm_resume_anchor)
++                [p->synchronizer setRate:1 time:CMTimeFromNanoseconds(p->pcm_observed_position)];
++            else if (!p->pcm_buffered_start || p->end_time_av >= 0)
++                [p->synchronizer setRate:1];
++            p->pcm_resume_anchor = false;
++            pcm_set_feeding(ao, true);
++        }
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         block();
+@@ -1311,12 +1552,45 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+ }
+ @end
+ 
++#if TARGET_OS_IPHONE
++static bool audio_route_is_airplay(AVAudioSession *session)
++{
++    for (AVAudioSessionPortDescription *output in session.currentRoute.outputs) {
++        if ([output.portType isEqualToString:AVAudioSessionPortAirPlay])
++            return true;
++    }
++    return false;
++}
++
++static AVAudioSessionRouteSharingPolicy audio_route_policy(AVAudioSessionRouteSharingPolicy current,
++                                                           bool airplay, bool music, bool pcm)
++{
++    // Keep the route group the user selected, including an app-specific
++    // AirPlay route. Independent and video policies belong to the system/host.
++    if (airplay || (current != AVAudioSessionRouteSharingPolicyDefault &&
++                    current != AVAudioSessionRouteSharingPolicyLongFormAudio))
++        return current;
++    // On Apple TV the default group can report HDMI even when the user
++    // chose HomePods. Decoded PCM follows the shared long-form audio output.
++    bool shared_audio = music || (TARGET_OS_IOS && !TARGET_OS_MACCATALYST) || (TARGET_OS_TV && pcm);
++    return shared_audio ? AVAudioSessionRouteSharingPolicyLongFormAudio
++                        : AVAudioSessionRouteSharingPolicyDefault;
++}
++#endif
++
+ static int init(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     AudioChannelLayout *layout = NULL;
+     bool spdif = af_fmt_is_spdif(ao->format);
+ 
++    // These renderers track only submitted media. Silence mode starts the
++    // pull driver before playback and skips the pause and reset callbacks.
++    if (ao->stream_silence) {
++        MP_WARN(ao, "Ignoring --audio-stream-silence on AVFoundation\n");
++        ao->stream_silence = false;
++    }
++
+     if (spdif && !p->opt_accept_compressed) {
+         MP_VERBOSE(ao, "compressed audio disabled; trying next audio output\n");
+         return CONTROL_ERROR;
+@@ -1337,8 +1611,16 @@ static int init(struct ao *ao)
+     if (p->opt_manage_session) {
+         AVAudioSession *session = AVAudioSession.sharedInstance;
+         NSError *error = nil;
+-        if (![session setCategory:AVAudioSessionCategoryPlayback
+-                            mode:AVAudioSessionModeMoviePlayback options:0 error:&error] ||
++        bool music = ao->init_flags & AO_INIT_MEDIA_ROLE_MUSIC;
++        AVAudioSessionMode mode = music ? AVAudioSessionModeDefault : AVAudioSessionModeMoviePlayback;
++        bool airplay = audio_route_is_airplay(session);
++        AVAudioSessionRouteSharingPolicy current = session.routeSharingPolicy;
++        AVAudioSessionRouteSharingPolicy policy = audio_route_policy(current, airplay, music, !spdif);
++        bool change_category = policy != AVAudioSessionRouteSharingPolicyIndependent &&
++            (policy != current || ![session.category isEqualToString:AVAudioSessionCategoryPlayback] ||
++             ![session.mode isEqualToString:mode]);
++        if ((change_category && ![session setCategory:AVAudioSessionCategoryPlayback mode:mode
++                                  routeSharingPolicy:policy options:0 error:&error]) ||
+             ![session setSupportsMultichannelContent:YES error:&error] ||
+             ![session setActive:YES error:&error]) {
+             MP_ERR(ao, "audio session setup failed: %s\n", error.localizedDescription.UTF8String);
+@@ -1457,6 +1739,22 @@ static int init(struct ao *ao)
+         goto error;
+     }
+ 
++#if TARGET_OS_IPHONE
++    p->pcm_buffered_start = audio_route_is_airplay(AVAudioSession.sharedInstance);
++    bool airplay_output = p->pcm_buffered_start;
++#else
++    p->pcm_buffered_start = true;
++    UInt32 transport = 0;
++    AudioDeviceID device;
++    bool airplay_output = ca_select_device(ao, ao->device, &device) == noErr &&
++        CA_GET(device, kAudioDevicePropertyTransportType, &transport) == noErr &&
++        transport == kAudioDeviceTransportTypeAirPlay;
++#endif
++    if (airplay_output) {
++        p->pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++        if (!p->pcm_history)
++            goto error;
++    }
+     if (!pcm_init_feeding(ao))
+         goto error;
+ 
+@@ -1467,11 +1765,10 @@ static int init(struct ao *ao)
+     }
+ 
+     [p->synchronizer addRenderer:p->renderer];
+-#if HAVE_MACOS_11_3_FEATURES
+-    if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
+-        [p->synchronizer setDelaysRateChangeUntilHasSufficientMediaData:NO];
+-    }
+-#endif
++    // Allow short clips and resumes to start without another route preroll.
++    if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *))
++        p->synchronizer.delaysRateChangeUntilHasSufficientMediaData = NO;
++    ao->device_clock = true;
+ 
+     // AVSampleBufferAudioRenderer only supports interleaved formats
+     ao->format = af_fmt_from_planar(ao->format);
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index 80e2f5f..c71d998 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -200,19 +200,20 @@ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+     bool wakeup = false;
+     mp_mutex_lock(&p->lock);
+     if (ao->device_clock && p->playing) {
++        bool progressed = delay_ns < p->device_delay_ns;
+         p->device_delay_ns = MPMAX(delay_ns, 0);
+         p->device_clock_time_ns = mp_time_ns();
+         p->device_clock_rate = isfinite(clock_rate) ? MPCLAMP(clock_rate, 0, 4) : 0;
+-        // After compressed input drains, only the device clock advances.
++        // After input drains, only the device clock advances.
+         // Wake the core to refresh playback PTS and observers, at most 20 Hz.
+         // Loader requests can publish more often than the driver's timer.
+-        if (!p->paused && p->device_clock_rate > 0 &&
++        if (!p->paused && (progressed || p->device_clock_rate > 0) &&
+             p->device_clock_time_ns - p->device_clock_wakeup_ns >= MP_TIME_MS_TO_NS(50))
+         {
+             p->device_clock_wakeup_ns = p->device_clock_time_ns;
+             wakeup = true;
+         }
+-        if (!playing) {
++        if (!playing && !p->paused) {
+             p->playing = false;
+             p->streaming = false;
+             p->device_delay_ns = 0;
+@@ -458,9 +459,10 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+     bool do_change_state = false;
+     bool is_hw_paused;
+ 
+-    // If we are going to pause on eof and ao is still playing,
+-    // be sure to drain the ao first for gapless.
+-    if (eof && paused && ao_is_playing(ao))
++    // Legacy AOs require a drain before pausing at gapless EOF. A
++    // device-clock AO retains its queue across pause and publishes its own
++    // drain. Draining an already paused AO would reset the entire queue.
++    if (!ao->device_clock && eof && paused && ao_is_playing(ao))
+         ao_drain(ao);
+ 
+     mp_mutex_lock(&p->lock);
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index b2750f6..b4bd565 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -66,6 +66,7 @@ struct ao {
+ 
+     // Internal events (use ao_request_reload(), ao_hotplug_event())
+     atomic_uint events_;
++    atomic_bool pcm_waiting;
+ 
+     // Float gain multiplicator
+     _Atomic float gain;
+diff --git a/player/audio.c b/player/audio.c
+index 682de9b..ad9ffbf 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -424,7 +424,7 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+     // Weak gapless: reuse AO when filter format matches. Strong gapless:
+     // always reuse. Finite native items must drain/reopen per file; reuse
+     // retains old EOF and decoder timeline.
+-    if (mpctx->ao && !ao_needs_drain_before_gapless(mpctx->ao) &&
++    if (mpctx->ao && !ao_needs_drain_before_gapless(mpctx->ao, true) &&
+         ((mpctx->ao_filter_fmt && opts->gapless_audio < 0 &&
+           keep_weak_gapless_format(mpctx->ao_filter_fmt, out_fmt)) ||
+          opts->gapless_audio > 0))
+@@ -819,18 +819,58 @@ static void ao_process(struct mp_filter *f)
+     }
+ }
+ 
++// A renderer that fails repeatedly at one position must report an error
++// instead of reloading and replaying that region indefinitely.
++static bool retry_pcm_output(struct ao_chain *chain, double pts)
++{
++    bool retry = !chain->pcm_recovery_attempted ||
++        (pts != MP_NOPTS_VALUE && chain->pcm_recovery_pts != MP_NOPTS_VALUE &&
++         fabs(pts - chain->pcm_recovery_pts) > 1.0);
++    chain->pcm_recovery_attempted = true;
++    chain->pcm_recovery_pts = pts;
++    return retry;
++}
++
++static bool has_timed_video(struct MPContext *mpctx)
++{
++    return mpctx->vo_chain && !mpctx->vo_chain->is_sparse &&
++           mpctx->video_status != STATUS_EOF;
++}
++
+ void reload_audio_output(struct MPContext *mpctx)
+ {
+     if (!mpctx->ao)
+         return;
+ 
+     bool pcm_fallback = ao_query_and_reset_events(mpctx->ao, AO_EVENT_PCM_FALLBACK);
+-    // Native compressed output may have already read several seconds ahead,
+-    // including demux EOF. Refill the new PCM decoder from the audible position,
+-    // not the demuxer's read head. Queue before retiring the old audio clock and
+-    // preserve any user seek that is already pending.
+-    if (pcm_fallback && mpctx->demuxer && mpctx->demuxer->seekable)
+-        issue_refresh_seek(mpctx, MPSEEK_EXACT);
++    bool pcm_recovery = ao_query_and_reset_events(mpctx->ao, AO_EVENT_PCM_RECOVERY);
++    double audible = playing_audio_pts(mpctx);
++    if (pcm_recovery && mpctx->ao_chain && !retry_pcm_output(mpctx->ao_chain, audible)) {
++        MP_ERR(mpctx, "PCM renderer failed again without playback progress.\n");
++        ao_reset(mpctx->ao);
++        mpctx->error_playing = MPV_ERROR_AO_INIT_FAILED;
++        mpctx->stop_play = PT_ERROR;
++        mp_wakeup_core(mpctx);
++        return;
++    }
++    // A route flush can discard several seconds, including the entire tail.
++    // Seek while the old renderer clock still identifies the audible sample.
++    if (mpctx->demuxer && mpctx->demuxer->seekable) {
++        // A failed compressed sink has already retired its device clock.
++        if (pcm_fallback) {
++            issue_refresh_seek(mpctx, MPSEEK_EXACT);
++        } else if (ao_uses_device_clock(mpctx->ao) && mpctx->ao_chain && mpctx->audio_status != STATUS_EOF) {
++            if (mpctx->seek.type || mpctx->current_seek.type || audible == MP_NOPTS_VALUE) {
++                issue_refresh_seek(mpctx, MPSEEK_EXACT);
++            } else {
++                // Invert get_sync_pts(): a video seek applies the audio delay again.
++                double target = audible;
++                if (mpctx->opts->initial_audio_sync && has_timed_video(mpctx))
++                    target += mpctx->opts->audio_delay;
++                queue_seek(mpctx, MPSEEK_ABSOLUTE, target * mpctx->play_dir, MPSEEK_EXACT, 0);
++            }
++        }
++    }
+     ao_reset(mpctx->ao);
+     uninit_audio_out(mpctx);
+     reinit_audio_filters(mpctx); // mostly to issue refresh seek
+@@ -844,14 +884,11 @@ void reload_audio_output(struct MPContext *mpctx)
+         mp_filter_wakeup(ao_c->filter->f);
+     }
+ 
+-    // Whether we can use spdif might have changed. If we failed to use spdif
+-    // in the previous initialization, try it with spdif again (we'll fallback
+-    // to PCM again if necessary).
++    // Reopening a failed PCM renderer keeps the selected decoder. Only a
++    // separate output reload should retry previously rejected passthrough.
+     if (ao_c && ao_c->track) {
+         struct mp_decoder_wrapper *dec = ao_c->track->dec;
+-        if (dec && (ao_c->spdif_failed || pcm_fallback)) {
+-            // Async compressed failure retries decoded PCM. Other explicit
+-            // reloads may retry passthrough.
++        if (dec && (pcm_fallback || (ao_c->spdif_failed && !pcm_recovery))) {
+             ao_c->spdif_passthrough = !pcm_fallback;
+             ao_c->spdif_failed = pcm_fallback;
+             mp_decoder_wrapper_set_spdif_flag(ao_c->track->dec, !pcm_fallback);
+@@ -878,10 +915,7 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+     if (!opts->initial_audio_sync)
+         return true;
+ 
+-    bool sync_to_video = mpctx->vo_chain && mpctx->video_status != STATUS_EOF &&
+-                         !mpctx->vo_chain->is_sparse;
+-
+-    if (sync_to_video) {
++    if (has_timed_video(mpctx)) {
+         if (mpctx->video_status < STATUS_READY)
+             return false; // wait until we know a video PTS
+         if (mpctx->video_pts != MP_NOPTS_VALUE)
+@@ -940,6 +974,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+ 
++    if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_PCM_WAIT_CHANGED))
++        mp_notify_property(mpctx, "audio-output-waiting");
+     if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD))
+         reload_audio_output(mpctx);
+ 
+@@ -1039,10 +1075,11 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+     }
+ 
+     if (mpctx->audio_status == STATUS_DRAINING) {
+-        // Wait for queued audio. Gapless signals EOF immediately and drains
+-        // asynchronously; finite epochs must finish before next file.
++        // Gapless PCM can overlap the next file during playback. While
++        // paused keep its source and queue in place until playback resumes.
+         if (!ao_c->ao || !ao_is_playing(ao_c->ao) ||
+-            (opts->gapless_audio && !ao_needs_drain_before_gapless(ao_c->ao)))
++            (opts->gapless_audio && !ao_needs_drain_before_gapless(
++                ao_c->ao, !get_internal_paused(mpctx) && mp_next_file(mpctx, 1, false, false))))
+         {
+             MP_VERBOSE(mpctx, "audio EOF reached\n");
+             mpctx->audio_status = STATUS_EOF;
+diff --git a/player/command.c b/player/command.c
+index 8b87588..2dbd0eb 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1884,6 +1884,13 @@ static void create_hotplug(struct MPContext *mpctx)
+     }
+ }
+ 
++static int mp_property_audio_output_waiting(void *ctx, struct m_property *prop,
++                                            int action, void *arg)
++{
++    struct MPContext *mpctx = ctx;
++    return m_property_bool_ro(action, arg, mpctx->ao && ao_pcm_waiting(mpctx->ao));
++}
++
+ static int mp_property_audio_device(void *ctx, struct m_property *prop,
+                                     int action, void *arg)
+ {
+@@ -4581,6 +4588,7 @@ static const struct m_property mp_properties_base[] = {
+     {"audio-params", mp_property_audio_params},
+     {"audio-out-params", mp_property_audio_out_params},
+     {"aid", mp_property_switch_track, .priv = (void *)(const int[]){0, STREAM_AUDIO}},
++    {"audio-output-waiting", mp_property_audio_output_waiting},
+     {"audio-device", mp_property_audio_device},
+     {"audio-device-list", mp_property_audio_devices},
+     {"current-ao", mp_property_ao},
+@@ -4745,7 +4753,7 @@ static const char *const *const mp_event_property_change[] = {
+       "width", "height", "container-fps", "aspect", "aspect-name", "vo-configured", "current-vo",
+       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
+       "window-id", "track-list", "current-tracks"),
+-    E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
++    E(MPV_EVENT_AUDIO_RECONFIG, "audio-output-waiting", "audio-format", "audio-codec", "audio-bitrate",
+       "samplerate", "channels", "audio", "volume", "volume-gain", "mute",
+       "current-ao", "audio-codec-name", "audio-params", "track-list", "current-tracks",
+       "audio-out-params", "volume-max", "volume-gain-min", "volume-gain-max", "mixer-active"),
+diff --git a/player/core.h b/player/core.h
+index eb7f508..a7987a0 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -182,6 +182,8 @@ struct ao_chain {
+     struct MPContext *mpctx;
+ 
+     bool spdif_passthrough, spdif_failed;
++    bool pcm_recovery_attempted;
++    double pcm_recovery_pts;
+ 
+     struct mp_output_chain *filter;
+ 

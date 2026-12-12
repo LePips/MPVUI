@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -19,17 +20,22 @@ SIMULATORS = {
 
 
 class XcodeTestRunnerTests(unittest.TestCase):
-    def run_main(self, root, arguments, events, team=None, environment=None, operating_system="iOS"):
+    def run_main(self, root, arguments, events, team=None, environment=None, operating_system="iOS", passed=1, skipped=0):
         device = arguments[arguments.index("--device") + 1]
         destination = operating_system.lower() + ("-simulator" if device in ("SIM-1", "TV-SIM-1") else "")
         output = root / ".build/device-tests" / destination
         if "--with-tls-test-root" in arguments:
             output = output / "TLSTrust"
 
-        def generate(repository, destination, selected, platform, *, tls_test_root=False):
-            expected_output = output
+        def assert_locked(directory):
+            with (directory / "run.lock").open("a") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def generate(repository, destination, selected, platform, *, airplay_output=None, tls_test_root=False):
+            expected_output = output / "RouteSelection" if airplay_output else output
             self.assertEqual((repository, destination, selected, platform), (root, expected_output, team, operating_system))
             self.assertEqual(tls_test_root, "--with-tls-test-root" in arguments)
+            assert_locked(destination)
             events.append("generate")
             return destination / "MPVUIRegressionTests.xcodeproj"
 
@@ -38,6 +44,7 @@ class XcodeTestRunnerTests(unittest.TestCase):
             events.append("prepare")
 
         def run(command):
+            assert_locked(Path(command[command.index("-project") + 1]).parent)
             events.append(command)
             Path(command[command.index("-resultBundlePath") + 1]).mkdir(parents=True)
             return SimpleNamespace(returncode=0)
@@ -55,11 +62,20 @@ class XcodeTestRunnerTests(unittest.TestCase):
             patch.object(
                 runner,
                 "result_summary",
-                return_value=dict(totalTestCount=1, passedTests=1, failedTests=0, skippedTests=0, result="Passed"),
+                return_value=dict(
+                    totalTestCount=passed + skipped, passedTests=passed, failedTests=0, skippedTests=skipped, result="Passed"
+                ),
             ),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             return runner.main(arguments)
+
+    def test_disabled_device_suite_cannot_report_success_without_running_a_test(self):
+        arguments = ["--device", "PHONE-1", "--only-testing", "MPVUITests/MPVAirPlayAudioTests"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(self.run_main(root, arguments, [], passed=0, skipped=2), 1)
+            self.assertEqual(self.run_main(root, arguments, [], passed=1, skipped=1), 0)
 
     def test_generates_the_project_and_prepares_media_before_simulator_or_device_tests(self):
         environment = {TEAM_ENVIRONMENT: "ENVTEAM001"}
@@ -93,6 +109,14 @@ class XcodeTestRunnerTests(unittest.TestCase):
         self.assertIn("iPhone (iOS): SIM-1", stdout.getvalue())
         self.assertEqual(run.call_args.args[0], ["xcrun", "devicectl", "list", "devices"])
         generate.assert_not_called()
+
+    def test_route_selection_runs_only_the_picker_on_a_physical_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = []
+            self.assertEqual(self.run_main(Path(directory), ["--device", "PHONE-1", "--select-airplay-output", "Living Room"], events), 0)
+            self.assertEqual(len(events), 2)
+            command = events[1]
+            self.assertEqual(command[command.index("-scheme") + 1], "AirPlayRouteTests")
 
     def test_tvos_destinations_are_inferred_for_simulators_and_explicit_for_devices(self):
         for device, flags, destination in (

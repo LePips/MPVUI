@@ -210,7 +210,25 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          } else if (update_rate) {
              CMTimebaseSetRate(p->timebase, servo);
              p->timebase_applied_rate = servo;
-@@ -3846,20 +3727,18 @@
+@@ -3715,9 +3596,14 @@
+     report_presentation_diagnostics(vo);
+ 
+     if (p->next_image) {
+-        if (p->playback_paused && !p->presentation_host) {
+-            // Retire future samples before readiness check: rate-zero queue
+-            // cannot drain. Replace equal-PTS image without blanking.
++        // A redraw after seek reset can requeue the retained pre-seek frame.
++        // On a backward jump it would block earlier samples until its old PTS.
++        // Keep the displayed image, but retire queued video and subtitles
++        // before checking readiness, just as for a paused replacement.
++        bool backwards = p->next_media_pts_valid && p->last_media_pts_valid &&
++                         p->next_media_pts_ns < p->last_media_pts_ns;
++        if (!p->presentation_host && (p->playback_paused || backwards)) {
++            p->timebase_anchor_valid = false;
+             sample_buffer_renderer_flush(p->displayLayer, false);
+             sample_buffer_renderer_flush(p->osdLayer, false);
+             p->osd_needs_enqueue = should_use_inline_osd_layer(p);
+@@ -3846,20 +3732,18 @@
      p->next_media_pts_ns = p->next_media_pts_valid
          ? media_pts_to_ns(pts)
          : current_media_time_ns(p);

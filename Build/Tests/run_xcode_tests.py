@@ -100,11 +100,16 @@ def tls_test_simulator(simulator, certificate):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For HomePod playback, select the receiver first, then set MPVUI_RUN_AIRPLAY_AUDIO_TESTS=1 "
+        "and pass --only-testing MPVUITests/MPVAirPlayAudioTests. Set MPVUI_DOLBY_AUDIO_REFERENCE to include JOC.",
+    )
     parser.add_argument("--device", help="Device or simulator identifier. Omit it to list both")
     parser.add_argument("--os", choices=("iOS", "tvOS"), help="Device platform. Inferred for simulators, otherwise defaults to iOS")
     add_team_argument(parser)
     parser.add_argument("--only-testing", action="append", help="Xcode test identifier to select. Repeat to select multiple suites")
+    parser.add_argument("--select-airplay-output", help="Select a named receiver using the physical iPhone's AirPlay picker")
     parser.add_argument(
         "--with-tls-test-root", action="store_true", help="Run on a disposable matching simulator with the fixture CA trusted"
     )
@@ -126,29 +131,38 @@ def main(argv=None):
     operating_system = simulator["os"] if simulator else args.os or "iOS"
     if simulator and args.os and args.os != operating_system:
         parser.error(f"Simulator runs {operating_system}, not {args.os}")
+    if args.select_airplay_output and (simulator or operating_system != "iOS" or args.only_testing):
+        parser.error("--select-airplay-output requires a physical iOS device and runs separately from playback tests")
     # A simultaneous device build regenerates the project and scheme with
     # different signing settings. Keep the simulator project and intermediates separate.
     destination_folder = operating_system.lower() + ("-simulator" if simulator else "")
     output = ROOT / ".build/device-tests" / destination_folder
     if args.with_tls_test_root:
         output = output / "TLSTrust"
-        output.mkdir(parents=True, exist_ok=True)
-        # Keep the installed root and the server identity bundled by Xcode from the same run.
-        with (output / "run.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            return run_tests(args, simulator, operating_system, output)
-    return run_tests(args, simulator, operating_system, output)
+    elif args.select_airplay_output:
+        output = output / "RouteSelection"
+
+    # Runs sharing a project must keep the same scheme, environment and fixtures
+    # from generation through launch, including the TLS identity or receiver name.
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run_tests(args, simulator, operating_system, output)
 
 
 def run_tests(args, simulator, operating_system, output):
     destination = nullcontext(args.device)
     scheme = SCHEME
-    project = generate(ROOT, output, args.team, operating_system, tls_test_root=args.with_tls_test_root)
-    media = output / "GeneratedMedia"
-    prepare(media)
-    if args.with_tls_test_root:
-        generate_simulator_identity(media)
-        destination = tls_test_simulator(simulator, media / "tls-simulator-root.cer")
+    if args.select_airplay_output:
+        scheme = "AirPlayRouteTests"
+        project = generate(ROOT, output, args.team, operating_system, airplay_output=args.select_airplay_output)
+    else:
+        project = generate(ROOT, output, args.team, operating_system, tls_test_root=args.with_tls_test_root)
+        media = output / "GeneratedMedia"
+        prepare(media)
+        if args.with_tls_test_root:
+            generate_simulator_identity(media)
+            destination = tls_test_simulator(simulator, media / "tls-simulator-root.cer")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     bundle = ROOT / ".build/device-tests/Results" / (stamp + ".xcresult")
     bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -176,7 +190,7 @@ def run_tests(args, simulator, operating_system, output):
     )
     publish_evidence(summary=dict(tests=tests), artifacts=dict(testResultBundle=bundle))
     print(f"Xcode tests: {tests['outcome']} ({tests['count']} total, {tests['failures']} failed, {tests['skippedCount']} skipped)")
-    return 0 if completed.returncode == 0 and summary["result"] == "Passed" and tests["count"] > 0 and not tests["failures"] else 1
+    return 0 if completed.returncode == 0 and summary["result"] == "Passed" and summary["passedTests"] > 0 and not tests["failures"] else 1
 
 
 if __name__ == "__main__":

@@ -10,6 +10,70 @@ from pathlib import Path
 import subprocess
 
 
+def generate_hdmi_sync(output):
+    # A single white frame and a tapered 24 ms tone coincide at seconds 1 through 11.
+    flash = "drawbox=x=iw/4:y=ih/4:w=iw/2:h=ih/2:color=white:t=fill:enable='gte(n,30)*eq(mod(n,30),0)'"
+    tone = (
+        "sine=frequency=880:sample_rate=48000:duration=0.024,"
+        "afade=t=in:d=0.002,afade=t=out:st=0.020:d=0.004,"
+        "apad=whole_len=48000,aloop=loop=10:size=48000,adelay=1000,"
+        "pan=stereo|FL=c0|FR=c0"
+    )
+    pcm = output / "video-hdmi-sync-pcm.mov"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x181818:size=960x540:rate=30:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            tone,
+            "-vf",
+            flash,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            "-movflags",
+            "+faststart",
+            str(pcm),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            str(pcm),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "eac3",
+            "-b:a",
+            "256k",
+            "-movflags",
+            "+faststart",
+            str(output / "video-hdmi-sync-eac3.mp4"),
+        ],
+        check=True,
+    )
+
+
 def generate(output):
     output.mkdir(parents=True, exist_ok=True)
     for filename, codec, pixel_format, rate, options in [
@@ -83,6 +147,8 @@ def generate(output):
             ],
             check=True,
         )
+
+    generate_hdmi_sync(output)
 
 
 if __name__ == "__main__":

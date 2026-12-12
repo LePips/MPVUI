@@ -1,0 +1,270 @@
+Subject: [PATCH] Preserve PCM underrun pacing and recover Dolby playback after seeks and starvation
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 81533cf..8aa6cb1 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -117,6 +117,9 @@ struct priv {
+     int64_t avp_eof_parked_position;
+     int64_t avp_eof_parked_end;
+     int64_t avp_start_deadline;  // mp_time_ns() deadline; -1 = healthy
++    int64_t avp_park_deadline;   // short startup grace while ready and playing
++    int64_t avp_observed_item, avp_observed_timebase; // raw clock high-water marks
++    int64_t avp_starved_end;     // write head before a possible underrun
+     int64_t avp_primed_pts;      // es_pts at last priming progress
+     int avp_last_item_status;    // last logged AVPlayerItemStatus
+     int avp_last_tcs;            // last logged AVPlayerTimeControlStatus
+@@ -197,6 +200,7 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ #define AVP_READY_GRACE_NS  MP_TIME_S_TO_NS(5)
+ // Playhead-movement deadline after rate applied.
+ #define AVP_START_GRACE_NS  MP_TIME_S_TO_NS(2)
++#define AVP_PARK_GRACE_NS   MP_TIME_MS_TO_NS(350)
+ // Read history for offset-zero restarts.
+ #define AVP_ES_HISTORY_BYTES (2 * 1024 * 1024)
+ // Huge resource lengths park Apple's raw Dolby parser. Use upstream ceiling;
+@@ -255,6 +259,18 @@ static void spdif_reload(struct ao *ao)
+     ao_request_pcm_fallback(ao);
+ }
+ 
++// Preserve numeric preroll below zero for transport supervision.
++static int64_t avp_raw_time_ns(CMTime time)
++{
++    return CMTIME_IS_NUMERIC(time) ? CMTimeGetNanoseconds(time) : INT64_MIN;
++}
++
++static int64_t avp_timebase_ns(struct priv *p)
++{
++    CMTimebaseRef timebase = p->item.timebase;
++    return timebase ? avp_raw_time_ns(CMTimebaseGetTime(timebase)) : INT64_MIN;
++}
++
+ // ES playhead: read AVPlayerItem timebase, avoiding chunked currentTime
+ // jitter from custom loading. Timebase follows device clock continuously.
+ // Clamp to written range; idle reports zero, playback cannot pass write head.
+@@ -264,15 +280,10 @@ static int64_t avp_current_time_ns(struct ao *ao)
+ 
+     if (!p->item)
+         return 0;
+-    CMTime t = kCMTimeInvalid;
+-    CMTimebaseRef timebase = p->item.timebase;
+-    if (timebase)
+-        t = CMTimebaseGetTime(timebase);
+-    if (!CMTIME_IS_NUMERIC(t))
+-        t = [p->item currentTime];
+-    if (!CMTIME_IS_NUMERIC(t))
+-        return 0;
+-    return MPCLAMP(CMTimeGetNanoseconds(t), 0, p->es_pts);
++    int64_t time = avp_timebase_ns(p);
++    if (time == INT64_MIN)
++        time = avp_raw_time_ns([p->item currentTime]);
++    return MPCLAMP(time, 0, p->es_pts);
+ }
+ 
+ // Use most-advanced playhead only for feed pacing. Some HDMI routes offset
+@@ -285,11 +296,9 @@ static int64_t avp_feed_position_ns(struct ao *ao)
+ 
+     if (!p->item)
+         return 0;
+-    int64_t pos = avp_current_time_ns(ao);
+-    CMTime t = [p->item currentTime];
+-    if (CMTIME_IS_NUMERIC(t))
+-        pos = MPMAX(pos, CMTimeGetNanoseconds(t));
+-    return MPCLAMP(pos, 0, p->es_pts);
++    int64_t timebase = avp_timebase_ns(p);
++    int64_t item = avp_raw_time_ns([p->item currentTime]);
++    return MPCLAMP(MPMAX(timebase, item), 0, p->es_pts);
+ }
+ 
+ // Byte-swap burst payload back to raw bitstream; append to ES window.
+@@ -518,9 +527,20 @@ static void avp_apply_volume(struct ao *ao)
+     [p->player setVolume:MPCLAMP(p->avp_volume * gain, 0, 1)];
+ }
+ 
++// A fixed offset between the two Apple clocks is not evidence of motion.
++// Track each independently, including negative preroll before presentation.
++static bool avp_clock_advanced(int64_t sample, int64_t written, int64_t *last)
++{
++    if (sample <= *last || sample > written)
++        return false;
++    bool advanced = *last != INT64_MIN;
++    *last = sample;
++    return advanced;
++}
++
+ // Apply transport state. Prime; if playhead stalls, seek to start once, then
+ // recover PCM.
+-static void avp_update_transport(struct ao *ao)
++static void avp_update_transport(struct ao *ao, int64_t previous_end)
+ {
+     struct priv *p = ao->priv;
+ 
+@@ -540,15 +560,40 @@ static void avp_update_transport(struct ao *ao)
+         // rejected probes. Seek-to-start breaks remaining park.
+         [p->player setRate:1];
+         p->avp_rate_applied = true;
++        p->avp_observed_timebase = avp_timebase_ns(p);
++        p->avp_observed_item = avp_raw_time_ns([p->item currentTime]);
++        p->avp_park_deadline = 0;
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+         return;
+     }
+-    int64_t position = avp_current_time_ns(ao);
++    int64_t timebase = avp_timebase_ns(p);
++    int64_t item = avp_raw_time_ns([p->item currentTime]);
++    bool timebase_advanced = avp_clock_advanced(timebase, p->es_pts, &p->avp_observed_timebase);
++    bool item_advanced = avp_clock_advanced(item, p->es_pts, &p->avp_observed_item);
++    bool advancing = timebase_advanced || item_advanced;
++    int64_t position = MPCLAMP(timebase == INT64_MIN ? item : timebase, 0, p->es_pts);
+     if (p->avp_start_deadline < 0) {
++        // The automatic pause can arrive after a refill. Remember the
++        // low write head until playback crosses it or we restart the item.
++        int64_t queued = p->es_pts - position;
++        if (position > p->avp_starved_end)
++            p->avp_starved_end = 0;
++        if (!p->avp_starved_end && position > 0 && previous_end > 0 &&
++            previous_end - position < AVP_START_MIN_NS)
++            p->avp_starved_end = previous_end;
++        if (p->avp_starved_end && p->es_pts > p->avp_starved_end &&
++            (queued >= AVP_START_MIN_NS || p->avp_eof) && position > 0 &&
++            p->item.status == AVPlayerItemStatusReadyToPlay &&
++            p->player.timeControlStatus == AVPlayerTimeControlStatusPaused) {
++            MP_VERBOSE(ao, "resuming compressed playback after source refill at %.6fs\n", position / 1e9);
++            p->avp_starved_end = 0;
++            [p->player setRate:1];
++            p->avp_last_progress = now;
++        }
+         // Bound decoder stalls with ample queued audio. Source
+         // underruns/pauses spend no budget.
+-        if (position > p->avp_last_position ||
+-            (!p->avp_eof && p->es_pts - position < AVP_START_MIN_NS)) {
++        if (advancing || position > p->avp_last_position ||
++            (!p->avp_eof && queued < AVP_START_MIN_NS)) {
+             p->avp_last_position = position;
+             p->avp_last_progress = now;
+         } else if (now - p->avp_last_progress >
+@@ -558,26 +603,37 @@ static void avp_update_transport(struct ao *ao)
+         }
+         return;
+     }
+-    if (position > 0) {
+-        MP_VERBOSE(ao, "native compressed clock started at %.6fs\n", position / 1e9);
++    if (position > 0 || (item_advanced && item > 0)) {
++        MP_VERBOSE(ao, "native compressed clock started at %.6fs\n", (position > 0 ? position : item) / 1e9);
+         p->avp_start_deadline = -1;
+         p->avp_last_position = position;
+         p->avp_last_progress = now;
+         return;
+     }
+-    // Slow realtime/CPU-bound transcodes may fill preroll late. Keep waiting
+-    // while priming advances. Startup gate bounds grace: parked player fills
+-    // it at full pull speed, progress stops, deadline resumes.
+-    if (p->es_pts > p->avp_primed_pts && p->es_pts < AVP_START_LEAD_NS(p)) {
++    // Slow transcodes and wireless routes can fill preroll while waiting.
++    // A ready player reporting playback at zero gets one early seek. Keep
++    // its shorter deadline separate in case the route returns to waiting.
++    bool parked = p->item.status == AVPlayerItemStatusReadyToPlay &&
++                  p->player.timeControlStatus == AVPlayerTimeControlStatusPlaying;
++    if (advancing || ((!parked || !p->avp_start_seeked) &&
++        p->es_pts > p->avp_primed_pts && p->es_pts < AVP_START_LEAD_NS(p))) {
+         p->avp_primed_pts = p->es_pts;
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+-        return;
+     }
+-    if (now < p->avp_start_deadline)
++    int64_t deadline = p->avp_start_deadline;
++    if (parked && !p->avp_start_seeked) {
++        if (!p->avp_park_deadline || advancing)
++            p->avp_park_deadline = now + AVP_PARK_GRACE_NS;
++        deadline = p->avp_park_deadline;
++    } else {
++        p->avp_park_deadline = 0;
++    }
++    if (now < deadline)
+         return;
+     if (!p->avp_start_seeked) {
+         MP_WARN(ao, "playback did not engage; seeking to the stream start\n");
+         p->avp_start_seeked = true;
++        p->avp_observed_item = p->avp_observed_timebase = INT64_MIN;
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+         [p->item seekToTime:kCMTimeZero completionHandler:nil];
+         [p->player setRate:1];
+@@ -702,6 +758,7 @@ static void feed_avp(struct ao *ao)
+         return;
+     }
+ 
++    int64_t previous_end = p->avp_eof ? 0 : p->es_pts;
+     for (int guard = 0; guard < 64 && p->avp_playing && !p->avp_eof; guard++) {
+         int64_t cur = avp_feed_position_ns(ao);
+         if (p->es_pts - cur >= (cur > 0 ? p->avp_lead_ns : AVP_START_LEAD_NS(p)))
+@@ -717,7 +774,7 @@ static void feed_avp(struct ao *ao)
+         return;
+     avp_serve_requests(ao);
+     if (avp_publish_clock(ao))
+-        avp_update_transport(ao);
++        avp_update_transport(ao, previous_end);
+ }
+ 
+ // ES cannot signal discontinuities. Seek/track restart creates fresh
+@@ -754,6 +811,7 @@ static void avp_create_item(struct ao *ao)
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
+     p->avp_primed_pts = 0;
++    p->avp_starved_end = 0;
+     p->avp_last_position = 0;
+     p->avp_last_progress = mp_time_ns();
+     p->avp_start_deadline = mp_time_ns() + AVP_READY_GRACE_NS;
+@@ -798,6 +856,7 @@ static void avp_teardown_item(struct ao *ao)
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
+     p->avp_primed_pts = 0;
++    p->avp_starved_end = 0;
+     p->avp_last_position = 0;
+     p->avp_last_progress = mp_time_ns();
+ }
+@@ -1176,22 +1235,22 @@ static void pcm_start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     void (^block)(void) = ^{
+-        CMTime time = [p->synchronizer currentTime];
+-        int64_t current = CMTIME_IS_NUMERIC(time) ? CMTimeGetNanoseconds(time) : p->pcm_observed_position;
+-        // A buffered output starts at the first queued sample. Keep its new
+-        // anchor beyond flushed samples so late readings cannot consume them.
+-        // A local mobile output can park if first started from inside enqueue.
+-        if (p->pcm_buffered_start)
+-            current = MPMAX(current, MPMAX(p->pcm_observed_position, p->end_time_av));
+-        p->pcm_observed_position = MPMAX(0, current);
+-        p->end_time_av = -1;
+-        if (p->pcm_history)
+-            CFArrayRemoveAllValues(p->pcm_history);
++        // init/reset marks the renderer empty. An underrun restarts the same
++        // timeline, with its queued samples and earned feed credit intact.
++        if (p->end_time_av < 0) {
++            CMTime time = [p->synchronizer currentTime];
++            int64_t current = CMTIME_IS_NUMERIC(time) ? CMTimeGetNanoseconds(time) : p->pcm_observed_position;
++            // A buffered route starts at the first queued sample, beyond the
++            // flushed write head. A local route can start before enqueue.
++            if (p->pcm_buffered_start)
++                current = MPMAX(current, p->pcm_observed_position);
++            p->pcm_observed_position = MPMAX(0, current);
++            p->pcm_resume_anchor = false;
++            p->pcm_credit_ns = p->pcm_lookahead_ns;
++            if (!p->pcm_buffered_start || p->synchronizer.rate != 0)
++                [p->synchronizer setRate:p->pcm_buffered_start ? 0 : 1];
++        }
+         p->pcm_source_eof = false;
+-        p->pcm_resume_anchor = false;
+-        p->pcm_credit_ns = p->pcm_lookahead_ns;
+-        if (!p->pcm_buffered_start || p->synchronizer.rate != 0)
+-            [p->synchronizer setRate:p->pcm_buffered_start ? 0 : 1];
+         pcm_set_feeding(ao, true);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+@@ -1361,6 +1420,8 @@ static bool set_pause(struct ao *ao, bool paused)
+             avp_apply_volume(ao);
+             p->avp_playing = !paused;
+             if (paused) {
++                p->avp_park_deadline = 0;
++                p->avp_starved_end = 0;
+                 avp_timer_idle(p);
+                 [p->player setRate:0];
+                 avp_publish_clock(ao);

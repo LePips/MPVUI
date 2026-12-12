@@ -36,8 +36,8 @@ package struct MPVMediaPackagingOptions: Equatable, Sendable {
 
     package init(mpv: [String: String] = [:], httpHeaders: [String]? = nil) {
         self.mpv = mpv
-        videoIndex = mpv["vid"] == "no" ? -2 : -1
-        audioIndex = mpv["aid"] == "no" ? -2 : -1
+        videoIndex = mpv["vid"] == "no" || mpv["vid"] == "-2" ? -2 : -1
+        audioIndex = mpv["aid"] == "no" || mpv["aid"] == "-2" ? -2 : -1
 
         // Use mpv's encoder when subtitles, timing, or input options require its renderer or input handling.
         if ["sid", "secondary-sid"].contains(where: {

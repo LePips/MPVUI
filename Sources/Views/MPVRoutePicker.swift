@@ -67,7 +67,6 @@ extension RoutePicker: UIViewRepresentable {
 
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
-        view.prioritizesVideoDevices = true
         view.tintColor = .label
         view.activeTintColor = .systemBlue
         view.delegate = context.coordinator
@@ -78,6 +77,7 @@ extension RoutePicker: UIViewRepresentable {
 
     func updateUIView(_ view: AVRoutePickerView, context: Context) {
         context.coordinator.player = player
+        view.prioritizesVideoDevices = !player.externalPlayback.isAudioOnly
         view.isUserInteractionEnabled = context.environment.isEnabled
         view.alpha = context.environment.isEnabled ? 1 : 0.4
     }

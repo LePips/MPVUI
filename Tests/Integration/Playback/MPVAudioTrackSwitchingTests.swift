@@ -9,7 +9,7 @@ struct MPVAudioTrackSwitchingTests {
 
     @Test(arguments: [1, 2])
     func `audio refresh retains buffered video while replacing the audio stream`(initialTrack: Int) async throws {
-        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let stream = try GatedMediaStream(TestPaths.multitrackMedia)
 
         let session = try NativePlaybackSession(options: [
             "audio": "\(initialTrack)",
@@ -30,7 +30,7 @@ struct MPVAudioTrackSwitchingTests {
         try session.registerStream(
             protocol: "gated",
             userData: Unmanaged.passUnretained(stream).toOpaque(),
-            open: SeekGatedMediaStream.open
+            open: GatedMediaStream.open
         )
 
         try session.command(["loadfile", "gated://multitrack.mkv"])
@@ -46,7 +46,7 @@ struct MPVAudioTrackSwitchingTests {
         let position = try #require(session.property("time-pos")?.doubleValue)
         let destination = 3 - initialTrack
 
-        stream.arm()
+        stream.hold(.seek)
         try session.command(["set", "aid", "\(destination)"])
         try await eventually("audio refresh reaches the delayed source") { stream.isBlocked }
 

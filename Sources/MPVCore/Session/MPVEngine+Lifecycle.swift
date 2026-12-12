@@ -287,6 +287,7 @@ package extension MPVSession {
         isFileLoaded = false
         isSeeking = false
         isPausedForCache = false
+        isWaitingForAudioOutput = false
         isIdle = true
         hasPlaybackStarted = false
         requestedPlaylistEntryID = nil

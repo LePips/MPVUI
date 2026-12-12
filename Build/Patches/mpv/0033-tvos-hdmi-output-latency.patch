@@ -1,0 +1,206 @@
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index ad4c631..e6c40e6 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -102,6 +102,8 @@ bool ao_needs_drain_before_gapless(struct ao *ao, bool has_next);
+ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg);
+ void ao_set_gain(struct ao *ao, float gain);
+ double ao_get_delay(struct ao *ao);
++// Queue delay used to schedule video on a shared output route.
++double ao_get_delay_for_video(struct ao *ao);
+ void ao_reset(struct ao *ao);
+ void ao_start(struct ao *ao);
+ void ao_set_paused(struct ao *ao, bool paused, bool eof);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 12b490f..81533cf 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -46,6 +46,10 @@
+ @interface AVObserver : NSObject {
+     struct ao *ao;
+ }
++- (instancetype)initWithAO:(struct ao*)_ao;
++#if TARGET_OS_TV
++- (void)updateDisplayLatency:(NSNotification*)notification;
++#endif
+ - (void)handleRestartNotification:(NSNotification*)notification;
+ - (void)invalidate;
+ @end
+@@ -1474,9 +1478,37 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+     self = [super init];
+     if (self) {
+         ao = _ao;
++#if TARGET_OS_TV
++        [[NSNotificationCenter defaultCenter] addObserver:self
++            selector:@selector(updateDisplayLatency:)
++            name:AVAudioSessionRouteChangeNotification object:AVAudioSession.sharedInstance];
++        [self updateDisplayLatency:nil];
++#endif
+     }
+     return self;
+ }
++#if TARGET_OS_TV
++- (void)updateDisplayLatency:(NSNotification*)notification {
++    @synchronized(self) {
++        if (!ao)
++            return;
++        // HDMI audio and video traverse the same display pipeline. Sample the
++        // route at setup and on change, outside mpv's playback and buffer locks.
++        AVAudioSession *session = AVAudioSession.sharedInstance;
++        int64_t latency_ns = 0;
++        for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
++            if ([port.portType isEqualToString:AVAudioSessionPortHDMI]) {
++                double latency = session.outputLatency;
++                if (isfinite(latency) && latency > 0)
++                    latency_ns = llrint(MPMIN(latency, 10.0) * 1e9);
++                break;
++            }
++        }
++        atomic_store_explicit(&ao->shared_display_latency_ns, latency_ns,
++                              memory_order_relaxed);
++    }
++}
++#endif
+ - (void)handleRestartNotification:(NSNotification*)notification {
+     @synchronized(self) {
+         if (!ao)
+@@ -1721,7 +1753,9 @@ static int init(struct ao *ao)
+         p->es_buf = talloc_size(ao, p->es_size);
+         // Lead bound paces stream.
+         ao->device_buffer = ao->samplerate * 2;
+-
++#if TARGET_OS_TV
++        p->observer = [[AVObserver alloc] initWithAO:ao];
++#endif
+         return CONTROL_OK;
+     }
+ 
+@@ -1843,6 +1877,7 @@ static void uninit(struct ao *ao)
+     if (p->observer) {
+         [p->observer invalidate];
+         [[NSNotificationCenter defaultCenter] removeObserver:p->observer];
++        [p->observer release];
+     }
+     stop(ao);
+ 
+@@ -1863,8 +1898,6 @@ static void uninit(struct ao *ao)
+         [p->synchronizer release];
+         dispatch_release(p->queue);
+         CFRelease(p->format_description);
+-
+-        [p->observer release];
+     }
+ 
+ }
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index c71d998..3545681 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -356,7 +356,7 @@ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
+     return r;
+ }
+ 
+-double ao_get_delay(struct ao *ao)
++static double get_delay(struct ao *ao, bool for_video)
+ {
+     struct buffer_state *p = ao->buffer_state;
+ 
+@@ -368,7 +368,13 @@ double ao_get_delay(struct ao *ao)
+         get_dev_state(ao, &state);
+         driver_delay = state.delay;
+     } else if (ao->device_clock) {
+-        driver_delay = MP_TIME_NS_TO_S(device_clock_delay(p, mp_time_ns()));
++        int64_t delay = device_clock_delay(p, mp_time_ns());
++        if (for_video) {
++            int64_t shared = atomic_load_explicit(&ao->shared_display_latency_ns,
++                                                  memory_order_relaxed);
++            delay = MPMAX(delay - shared, 0);
++        }
++        driver_delay = MP_TIME_NS_TO_S(delay);
+     } else {
+         int64_t delay = p->paused && p->hw_paused
+             ? p->paused_delay_ns : p->end_time_ns - mp_time_ns();
+@@ -383,6 +389,16 @@ double ao_get_delay(struct ao *ao)
+     return driver_delay + pending / (double)ao->samplerate;
+ }
+ 
++double ao_get_delay(struct ao *ao)
++{
++    return get_delay(ao, false);
++}
++
++double ao_get_delay_for_video(struct ao *ao)
++{
++    return get_delay(ao, true);
++}
++
+ // Fully stop playback; clear buffers, including queue.
+ void ao_reset(struct ao *ao)
+ {
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index b4bd565..9ed7c38 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -35,6 +35,8 @@ struct ao {
+     bool probing;               // true: quiet init failure
+     // Pull AO publishes actual device clock and drain state; set during init.
+     bool device_clock;
++    // Device-clock latency shared with the display, in output nanoseconds.
++    _Atomic int64_t shared_display_latency_ns;
+     bool drain_before_gapless;  // finite epochs cannot overlap files
+     bool untimed;               // don't assume realtime playback
+     int device_buffer;          // device buffer in samples (guessed by
+diff --git a/player/video.c b/player/video.c
+index b47d083..f130f2e 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -584,6 +584,15 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
+     return forced_eof;
+ }
+ 
++// A device clock remains authoritative while queued samples play after
++// decoder EOF. A drain with no live output must not hold back video.
++static bool has_audio_clock(struct MPContext *mpctx)
++{
++    return mpctx->audio_status == STATUS_PLAYING ||
++           (mpctx->audio_status == STATUS_DRAINING && mpctx->ao &&
++            ao_uses_device_clock(mpctx->ao) && ao_is_playing(mpctx->ao));
++}
++
+ /* Update avsync before a new video frame is displayed. Actually, this can be
+  * called arbitrarily often before the actual display.
+  * This adjusts the time of the next video frame */
+@@ -596,11 +605,11 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+         mpctx->time_frame = 0;
+     } else if (mpctx->display_sync_active || vo->opts->video_sync == VS_NONE) {
+         // don't touch the timing
+-    } else if (mpctx->audio_status == STATUS_PLAYING &&
++    } else if (has_audio_clock(mpctx) &&
+                mpctx->video_status == STATUS_PLAYING &&
+                !ao_untimed(mpctx->ao))
+     {
+-        double buffered_audio = ao_get_delay(mpctx->ao);
++        double buffered_audio = ao_get_delay_for_video(mpctx->ao);
+ 
+         double predicted = mpctx->delay / mpctx->video_speed +
+                            mpctx->time_frame;
+@@ -640,15 +649,16 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
+ 
+     mpctx->last_av_difference = 0;
+ 
+-    if (mpctx->audio_status != STATUS_PLAYING ||
+-        mpctx->video_status != STATUS_PLAYING)
++    if (!has_audio_clock(mpctx) || mpctx->video_status != STATUS_PLAYING)
+         return;
+ 
+     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
+         return;
+ 
+-    double a_pos = playing_audio_pts(mpctx);
++    double a_pos = written_audio_pts(mpctx);
+     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
++        if (mpctx->ao)
++            a_pos -= mpctx->audio_speed * ao_get_delay_for_video(mpctx->ao);
+         mpctx->last_av_difference = a_pos - mpctx->video_pts
+                                   + opts->audio_delay + offset;
+     }

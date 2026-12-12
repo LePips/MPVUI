@@ -238,6 +238,10 @@ COMMANDS = {
                     "Prepare synchronization probe resources",
                     fixed(python("benchmark", "Build/Benchmarks/prepare_sync_probe.py")),
                 ),
+                "airplay-audio": (
+                    "Measure an AirPlay acoustic probe from a microphone WAV and the device command trace",
+                    fixed(python("benchmark", "Build/Benchmarks/analyze_airplay_audio.py")),
+                ),
                 "sync": (
                     "Run the synchronization probe on --device",
                     fixed(python("benchmark", "Build/Benchmarks/run_device_sync_probe.py", device="flag")),

@@ -1,13 +1,13 @@
-/// A snapshot of mpv's network and demuxer buffering state.
+/// Playback buffering state and statistics from the demuxer cache.
 public struct MPVBufferStatus: Equatable, Sendable {
 
     /// A snapshot representing an unbuffered player.
     public static let empty = Self()
 
-    /// Whether playback is waiting for buffered media.
+    /// Whether playback is waiting for media data or for queued audio to begin advancing.
     public let isBuffering: Bool
 
-    /// Progress toward resuming playback, from `0...1`, rather than total download progress.
+    /// Demuxer-cache progress toward resuming playback, from `0...1`.
     public let progress: Double
 
     /// The amount of playable media buffered after the current position.

@@ -3,9 +3,11 @@
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
+import wave
 from xml.etree import ElementTree
 
 from generate_codecs import (
@@ -816,6 +818,24 @@ class GeneratedMediaContractTests(unittest.TestCase):
         self.assertEqual(len(keyframes), 2)
         self.assertAlmostEqual(keyframes[1] - keyframes[0], 10, delta=0.01)
 
+    def test_hdmi_flash_and_click_markers_coincide_once_per_second(self):
+        expected = list(range(30, 360, 30))
+        for filename, codec in (("video-hdmi-sync-pcm.mov", "pcm_s16le"), ("video-hdmi-sync-eac3.mp4", "eac3")):
+            with self.subTest(filename=filename):
+                info = self.probe(filename)
+                video, audio = info["streams"]
+                self.assertEqual((video["codec_name"], video["width"], video["height"], video["r_frame_rate"]), ("h264", 960, 540, "30/1"))
+                self.assertEqual((audio["codec_name"], audio["channels"], audio["sample_rate"]), (codec, 2, "48000"))
+                self.assertAlmostEqual(float(info["format"]["duration"]), 12, delta=0.05)
+
+                # Sample the center of each frame and group the decoded clicks into the same 30 fps intervals.
+                decode = ["ffmpeg", "-v", "error", "-i", self.output / filename]
+                center = subprocess.check_output([*decode, "-vf", "crop=2:2", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+                self.assertEqual([index for index, luma in enumerate(center[::4]) if luma > 128], expected)
+                pcm = subprocess.check_output([*decode, "-ac", "1", "-ar", "6000", "-f", "s16le", "-"])
+                clicks = {index // 200 for index, (sample,) in enumerate(struct.iter_unpack("<h", pcm)) if abs(sample) > 1024}
+                self.assertEqual(sorted(clicks), expected)
+
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:
             with self.subTest(name=name):
@@ -1133,11 +1153,44 @@ class GeneratedMediaContractTests(unittest.TestCase):
         )
         self.assertEqual(info["format"]["tags"]["artist"], "Test ensemble")
 
+    def test_airplay_pcm_sources_exercise_rate_and_format_conversion(self):
+        for filename, codec, rate in (("audio-pcm-float-44100.wav", "pcm_f32le", 44100), ("audio-pcm-24bit-96000.wav", "pcm_s24le", 96000)):
+            stream = self.probe(filename)["streams"][0]
+            self.assertEqual((stream["codec_name"], stream["sample_rate"], stream["channels"]), (codec, str(rate), 2))
+            self.assertEqual(stream["duration_ts"], 4 * rate)
+        self.assertEqual(self.probe("audio-pcm-short.wav")["streams"][0]["duration_ts"], 36000)
+        self.assertEqual(self.probe("audio-airplay-probe.wav")["streams"][0]["duration_ts"], 288000)
+        with wave.open(str(self.output / "audio-airplay-probe.wav"), "rb") as wav:
+            for frequency in (500, 750, 750, 750, 750, 1000):
+                samples = [value for (value,) in struct.iter_unpack("<h", wav.readframes(wav.getframerate()))]
+                self.assertEqual(sum(a <= 0 < b for a, b in zip(samples, samples[1:])), frequency)
+
     def test_eac3_bitrate_controls_are_six_channel_without_atmos(self):
         for bitrate in (256, 768):
             stream = self.probe(f"audio-eac3-{bitrate}k-5.1.mka")["streams"][0]
             self.assertEqual((stream["codec_name"], stream["channels"], stream["sample_rate"]), ("eac3", 6, "48000"))
             self.assertNotIn("Atmos", stream.get("profile", ""))
+
+    def test_m4a_music_tracks_have_distinct_languages_layouts_and_default(self):
+        tracks = self.probe("audio-multitrack.m4a")["streams"]
+        self.assertEqual(
+            [(track["codec_name"], track["channels"], track["tags"]["language"], track["disposition"]["default"]) for track in tracks],
+            [("alac", 2, "eng", 1), ("aac", 1, "fra", 0)],
+        )
+
+    def test_stereo_aac_video_fixture(self):
+        info = self.probe("audio-aac-stereo-video.mkv")
+        video, audio = info["streams"]
+        self.assertEqual((video["codec_name"], video["width"], video["height"], video["r_frame_rate"]), ("h264", 1920, 1080, "24000/1001"))
+        self.assertEqual((audio["codec_name"], audio["profile"], audio["channels"], audio["sample_rate"]), ("aac", "LC", 2, "44100"))
+        self.assertAlmostEqual(float(info["format"]["duration"]), 32, delta=0.1)
+
+    def test_eac3_underrun_fixture_has_4k_video_and_surround_audio(self):
+        info = self.probe("audio-eac3-4k-video.mkv")
+        video, audio = info["streams"]
+        self.assertEqual((video["codec_name"], video["width"], video["height"], video["r_frame_rate"]), ("h264", 3840, 2160, "24/1"))
+        self.assertEqual((audio["codec_name"], audio["channels"], audio["sample_rate"]), ("eac3", 6, "48000"))
+        self.assertAlmostEqual(float(info["format"]["duration"]), 24, delta=0.1)
 
     def test_dts_track_switch_fixture(self):
         info = self.probe("audio-dts-multitrack.mkv")

@@ -769,6 +769,78 @@ struct MPVEngineEventTests {
         #expect(engine.queue.sync { engine.subtitleQueries.isEmpty })
     }
 
+    #if canImport(Darwin)
+    @Test
+    func `PCM output waiting follows the renderer across pause, seek, cache and EOF`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+
+        try engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
+            engine.isIdle = false
+
+            func sendFlag(_ name: String, _ flag: Bool) throws {
+                let index = try #require(MPVSession.observedProperties.firstIndex(of: name))
+                var value: Int32 = flag ? 1 : 0
+                withUnsafeMutablePointer(to: &value) { pointer in
+                    var property = mpv_event_property()
+                    property.format = MPV_FORMAT_FLAG
+                    property.data = UnsafeMutableRawPointer(pointer)
+                    withUnsafeMutablePointer(to: &property) { property in
+                        var event = mpv_event()
+                        event.event_id = MPV_EVENT_PROPERTY_CHANGE
+                        event.reply_userdata = UInt64(index + 1)
+                        event.data = UnsafeMutableRawPointer(property)
+                        engine.handleEvent(event)
+                    }
+                }
+            }
+
+            try sendFlag("audio-output-waiting", true)
+            #expect(engine.lastState == .buffering && engine.latestSnapshot.buffer.isBuffering)
+            #expect(!engine.isPausedForCache)
+            let snapshots = engine.lifecycleDiagnostics.engineActivity.bufferSnapshots
+            try sendFlag("audio-output-waiting", true)
+            #expect(engine.lifecycleDiagnostics.engineActivity.bufferSnapshots == snapshots)
+            engine.isPaused = true
+            engine.refreshState()
+            #expect(engine.lastState == .paused && !engine.latestSnapshot.buffer.isBuffering)
+            engine.isPaused = false
+            var event = mpv_event()
+            event.event_id = MPV_EVENT_SEEK
+            engine.handleEvent(event)
+            #expect(engine.lastState == .seeking && !engine.latestSnapshot.buffer.isBuffering)
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.lastState == .playing && !engine.latestSnapshot.buffer.isBuffering)
+
+            try sendFlag("audio-output-waiting", true)
+            try sendFlag("paused-for-cache", true)
+            try sendFlag("audio-output-waiting", false)
+            #expect(engine.lastState == .buffering && engine.latestSnapshot.buffer.isBuffering)
+            try sendFlag("paused-for-cache", false)
+            #expect(engine.lastState == .playing && !engine.latestSnapshot.buffer.isBuffering)
+
+            try sendFlag("audio-output-waiting", true)
+            event.event_id = MPV_EVENT_QUEUE_OVERFLOW
+            engine.handleEvent(event)
+            #expect(engine.lastState == .playing && !engine.latestSnapshot.buffer.isBuffering)
+            try sendFlag("audio-output-waiting", true)
+            var end = mpv_event_end_file()
+            end.reason = MPV_END_FILE_REASON_EOF
+            withUnsafeMutablePointer(to: &end) { pointer in
+                event.event_id = MPV_EVENT_END_FILE
+                event.data = UnsafeMutableRawPointer(pointer)
+                engine.handleEvent(event)
+            }
+            try sendFlag("audio-output-waiting", true)
+            #expect(engine.lastState == .ended && !engine.latestSnapshot.buffer.isBuffering)
+        }
+    }
+    #endif
+
     @Test
     func `state precedence retains failures and terminal outcomes ahead of transient flags`() {
         let engine = MPVSession(configuration: .init()) { _ in }

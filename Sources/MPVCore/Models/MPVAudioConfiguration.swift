@@ -9,11 +9,14 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
     /// Ownership of the shared audio session on iOS and tvOS. Has no effect on macOS.
     public enum AudioSession: String, CaseIterable, Sendable {
 
-        /// Activates the playback category, movie-playback mode, and multichannel
-        /// support when audio opens. The host handles interruptions and deactivation.
+        /// Activates playback and multichannel support when audio opens. Music and
+        /// decoded PCM on Apple TV use long-form audio routing to reach HomePods.
+        /// Video uses movie-playback mode.
+        /// The host handles interruptions and deactivation.
         case automatic
         /// The host configures, activates, and deactivates `AVAudioSession`.
-        /// Use `.playback`, `.moviePlayback`, and `setSupportsMultichannelContent(true)`.
+        /// Use the playback category and enable multichannel content. Use movie-playback mode
+        /// for video or the default mode with long-form audio routing for music.
         case hostManaged
     }
 

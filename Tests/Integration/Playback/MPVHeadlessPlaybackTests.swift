@@ -129,7 +129,13 @@ struct MPVHeadlessPlaybackTests {
         output: MPVPlayerConfiguration.VideoOutput,
         cache: MPVCacheConfiguration.Mode
     ) async throws {
-        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"], cache: .init(mode: cache), videoOutput: output))
+        // Measure decoder startup independently of a physical HDMI mode switch.
+        let player = MPVPlayer(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            cache: .init(mode: cache),
+            displayMatching: .disabled,
+            videoOutput: output
+        ))
         defer { player.stop() }
         player.setDiagnosticsEnabled(true)
         try player.load(TestPaths.testMedia("video-h264-long-gop.mkv"))

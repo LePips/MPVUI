@@ -21,20 +21,7 @@ struct MPVNativeAudioIntegrationTests {
         "Set MPVUI_DOLBY_AUDIO_REFERENCE to a verified E-AC-3/JOC file or URL."
     ), arguments: MPVAudioConfiguration.DolbyDecoding.allCases)
     func `reference Dolby audio initializes and recovers to PCM`(policy: MPVAudioConfiguration.DolbyDecoding) async throws {
-        let location = try #require(ProcessInfo.processInfo.environment["MPVUI_DOLBY_AUDIO_REFERENCE"])
-        let url: URL = if location.hasPrefix("https://") || location.hasPrefix("http://") {
-            try #require(URL(string: location))
-        } else if location.hasPrefix("/") {
-            URL(fileURLWithPath: location)
-        } else {
-            try TestPaths.testMedia(location)
-        }
-        if url.isFileURL {
-            try #require(
-                FileManager.default.fileExists(atPath: url.path),
-                "Reference audio must be accessible to the test process: \(location)"
-            )
-        }
+        let url = try TestPaths.dolbyAudioReference()
         let audio = try Session(options: MPVAudioConfiguration(dolbyDecoding: policy).mpvOptions)
         defer { audio.close() }
         try await audio.load(url)

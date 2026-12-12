@@ -49,6 +49,9 @@ class DeviceTestProjectTests(unittest.TestCase):
     def test_playback_system_opt_in_reaches_the_test_process(self):
         for key in (
             "MPVUI_RUN_NATIVE_AUDIO_TESTS",
+            "MPVUI_RUN_DOLBY_UNDERRUN_TESTS",
+            "MPVUI_RUN_HDMI_SYNC_TESTS",
+            "MPVUI_RUN_AIRPLAY_AUDIO_TESTS",
             "MPVUI_RUN_AIRPLAY_VIDEO_TESTS",
         ):
             for enabled in ("0", "1"):
@@ -69,6 +72,23 @@ class DeviceTestProjectTests(unittest.TestCase):
         bundled = spec["schemes"][project.SCHEME]["test"]["environmentVariables"]["MPVUI_DOLBY_AUDIO_REFERENCE"]
         self.assertFalse(Path(bundled).is_absolute())
         self.assertEqual((self.output / "GeneratedMedia" / bundled).read_bytes(), reference.read_bytes())
+
+    def test_named_airplay_receiver_enables_only_the_ios_picker_target(self):
+        with (
+            patch.object(project.shutil, "which", return_value="/bin/xcodegen"),
+            patch.object(project.subprocess, "run"),
+        ):
+            for platform in ("iOS", "tvOS"):
+                project.generate(self.repository, self.output, "ABC123DE45", platform=platform, airplay_output="Test speaker")
+                spec = json.loads((self.output / "project.json").read_text())
+                self.assertEqual("AirPlayRouteTests" in spec["schemes"], platform == "iOS")
+                if platform == "iOS":
+                    test = spec["schemes"]["AirPlayRouteTests"]["test"]
+                    self.assertEqual(test["targets"], ["AirPlayRouteTests"])
+                    self.assertEqual(test["environmentVariables"]["MPVUI_AIRPLAY_OUTPUT"], "Test speaker")
+                    settings = spec["targets"]["AirPlayRouteTests"]["settings"]["base"]
+                    self.assertEqual(settings["TEST_TARGET_NAME"], project.HOST_TARGET)
+                    self.assertEqual(settings["DEVELOPMENT_TEAM"], "ABC123DE45")
 
     def test_device_test_bundle_has_an_application_host_and_matching_signing(self):
         with patch.object(project.shutil, "which", return_value="/bin/xcodegen"), patch.object(project.subprocess, "run"):

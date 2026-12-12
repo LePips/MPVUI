@@ -73,6 +73,7 @@ public final class MPVSession: @unchecked Sendable {
     package var isPaused = false
     package var isSeeking = false
     package var isPausedForCache = false
+    package var isWaitingForAudioOutput = false
     package var isIdle = true
     package var didReachEnd = false
     package var hasPlaybackStarted = false

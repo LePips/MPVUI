@@ -3,15 +3,19 @@
 #include <assert.h>
 #include <math.h>
 #include <stdatomic.h>
+#import "TestAudioSession.h"
 #include "audio/out/ao_avfoundation_iec.h"
 
 #define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000LL)
 #define MP_TIME_S_TO_NS(x) ((int64_t)(x) * 1000000000LL)
 #define MPMAX(a, b) ((a) > (b) ? (a) : (b))
+#define MPMIN(a, b) ((a) < (b) ? (a) : (b))
 #define MPCLAMP(x, low, high) ((x) < (low) ? (low) : (x) > (high) ? (high) : (x))
 #define MP_WARN(...) ((void)0)
 #define MP_VERBOSE(...) ((void)0)
 #define MP_ERR(...) ((void)0)
+#undef TARGET_OS_TV
+#define TARGET_OS_TV TEST_TV
 
 // Only platform observations and AO event delivery are simulated. policy.h
 // contains the current patched production functions, extracted by run.py.
@@ -59,9 +63,11 @@ struct priv {
     bool spdif_reload_requested, timer_idle, avp_gain_warned, avp_muted;
     float avp_volume;
     bool avp_playing, avp_eof, avp_rate_applied, avp_start_seeked;
-    int64_t es_pts, avp_start_deadline, avp_last_position, avp_last_progress;
+    int64_t es_pts, avp_start_deadline, avp_park_deadline, avp_last_position, avp_last_progress;
+    int64_t avp_observed_timebase, avp_observed_item, avp_starved_end;
     int64_t avp_primed_pts, avp_lead_ns;
     int spdif_rate, stash_len, es_len;
+    int64_t pulled_samples, es_dropped_ns;
     bool avp_bounded_length, avp_eof_response;
     int64_t es_served_until, es_head;
     int64_t avp_eof_parked_since, avp_eof_parked_position, avp_eof_parked_end;
@@ -70,14 +76,21 @@ struct ao {
     struct priv *priv;
     _Atomic float gain;
     int fallback_requests, stopped_clocks;
+    int samplerate;
+    int64_t last_delay;
+    bool last_playing;
+    bool device_clock, drain_before_gapless;
 };
 static int64_t now;
 static int64_t mp_time_ns(void) { return now; }
 static void avp_timer_idle(struct priv *p) { p->timer_idle = true; }
 static void ao_request_pcm_fallback(struct ao *ao) { ao->fallback_requests++; }
 static void ao_update_streaming_clock(struct ao *ao, int64_t delay, double rate, bool playing) {
-    assert(delay == 0 && rate == 0 && !playing);
-    ao->stopped_clocks++;
+    assert(delay >= 0 && rate >= 0);
+    ao->last_delay = delay;
+    ao->last_playing = playing;
+    if (!playing)
+        ao->stopped_clocks++;
 }
 #include "policy.h"
 
@@ -88,6 +101,18 @@ static struct priv state(void) {
     TestPlayer *player = [[[TestPlayer alloc] init] autorelease];
     player.timeControlStatus = AVPlayerTimeControlStatusPaused;
     return (struct priv){.item = item, .player = player, .avp_volume = 1, .spdif_rate = 48000, .avp_lead_ns = MP_TIME_S_TO_NS(5)};
+}
+
+static void test_gapless_drain(void) {
+    struct ao a = {0};
+    assert(!ao_needs_drain_before_gapless(&a, true));
+    assert(!ao_needs_drain_before_gapless(&a, false));
+    a.device_clock = true;
+    assert(!ao_needs_drain_before_gapless(&a, true));
+    assert(ao_needs_drain_before_gapless(&a, false));
+    a.drain_before_gapless = true;
+    assert(ao_needs_drain_before_gapless(&a, true));
+    assert(ao_needs_drain_before_gapless(&a, false));
 }
 
 static void test_iec(void) {
@@ -152,34 +177,143 @@ static void test_startup(void) {
     struct priv p = state();
     struct ao a = {.priv = &p, .gain = 1};
     now = MP_TIME_S_TO_NS(1);
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(!p.avp_rate_applied);
     p.avp_playing = true;
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(!p.avp_rate_applied);
     p.es_pts = MP_TIME_S_TO_NS(10);
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(p.avp_rate_applied && p.player.rate == 1);
     now += AVP_START_GRACE_NS + 1;
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(p.item.seeks == 1 && !a.fallback_requests);
     now += AVP_START_GRACE_NS + 1;
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(a.fallback_requests == 1 && a.stopped_clocks == 1 && p.timer_idle && p.player.rate == 0);
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(a.fallback_requests == 1);
     struct priv slow = state();
     struct ao b = {.priv = &slow, .gain = 1};
     slow.avp_playing = true;
     slow.es_pts = AVP_START_MIN_NS;
-    avp_update_transport(&b);
+    avp_update_transport(&b, slow.es_pts);
     now += AVP_START_GRACE_NS + 1;
     slow.es_pts += AVP_START_MIN_NS;
-    avp_update_transport(&b);
+    avp_update_transport(&b, slow.es_pts);
     assert(!b.fallback_requests && slow.item.seeks == 0);
     slow.item.observedTime = CMTimeMake(1, 2);
-    avp_update_transport(&b);
+    avp_update_transport(&b, slow.es_pts);
     assert(slow.avp_start_deadline < 0 && slow.avp_last_position == 500000000);
+}
+
+static void test_parked_start(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    now = MP_TIME_S_TO_NS(1);
+    p.avp_playing = true;
+    p.es_pts = AVP_START_MIN_NS;
+    avp_update_transport(&a, p.es_pts);
+
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    avp_update_transport(&a, p.es_pts);
+    now += AVP_PARK_GRACE_NS - 1;
+    p.player.timeControlStatus = AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate;
+    avp_update_transport(&a, p.es_pts);
+    now += AVP_PARK_GRACE_NS;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.item.seeks && !a.fallback_requests);
+
+    // Even with the player reporting playback, an unready item is still priming.
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    p.item.status = AVPlayerItemStatusUnknown;
+    p.es_pts += AVP_START_MIN_NS;
+    avp_update_transport(&a, p.es_pts);
+    now += AVP_PARK_GRACE_NS;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.item.seeks);
+
+    p.item.status = AVPlayerItemStatusReadyToPlay;
+    avp_update_transport(&a, p.es_pts);
+    now += AVP_PARK_GRACE_NS - 1;
+    p.es_pts += AVP_START_MIN_NS;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.item.seeks);
+    now++;
+    p.es_pts += AVP_START_MIN_NS;
+    avp_update_transport(&a, p.es_pts);
+    assert(p.item.seeks == 1 && !a.fallback_requests);
+
+    now += AVP_START_GRACE_NS - 1;
+    avp_update_transport(&a, p.es_pts);
+    assert(p.item.seeks == 1 && !a.fallback_requests);
+    now++;
+    p.es_pts += AVP_START_MIN_NS;
+    avp_update_transport(&a, p.es_pts);
+    assert(p.item.seeks == 1 && a.fallback_requests == 1);
+}
+
+static void test_independent_start_clocks(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    CMTimebaseRef timebase = NULL;
+    assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &timebase) == noErr);
+    p.item.timebase = timebase;
+    assert(CMTimebaseSetTime(timebase, kCMTimeZero) == noErr);
+    p.avp_playing = true;
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    p.es_pts = MP_TIME_S_TO_NS(30);
+    now = MP_TIME_S_TO_NS(1);
+    avp_update_transport(&a, p.es_pts);
+
+    // HDMI can expose an advancing item clock while its presentation clock
+    // still reads zero. Exercise both the early retry and normal stall budget.
+    for (int tick = 1; tick <= 240; tick++) {
+        now += MP_TIME_MS_TO_NS(50);
+        p.item.observedTime = CMTimeMake(tick, 20);
+        avp_update_transport(&a, p.es_pts);
+    }
+    assert(!p.item.seeks && !a.fallback_requests && p.avp_start_deadline < 0);
+    assert(avp_current_time_ns(&a) == 0);
+    // A stale nonzero clock reading cannot count as continued playback.
+    now += MP_TIME_S_TO_NS(10) + 1;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.item.seeks && a.fallback_requests == 1);
+    p.item.timebase = NULL;
+    CFRelease(timebase);
+}
+
+static void test_negative_preroll(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    CMTimebaseRef timebase = NULL;
+    assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &timebase) == noErr);
+    p.item.timebase = timebase;
+    assert(CMTimebaseSetTime(timebase, CMTimeMake(-3, 1)) == noErr);
+    p.item.observedTime = CMTimeMake(1, 20);
+    p.avp_playing = true;
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    p.es_pts = AVP_START_MIN_NS;
+    now = MP_TIME_S_TO_NS(1);
+    avp_update_transport(&a, p.es_pts);
+
+    // The displayed PTS clamps to zero for the entire preroll, even as the
+    // underlying timebase advances beyond both startup grace periods.
+    for (int tick = 1; tick <= 50; tick++) {
+        now += MP_TIME_MS_TO_NS(50);
+        assert(CMTimebaseSetTime(timebase, CMTimeMake(-60 + tick, 20)) == noErr);
+        avp_update_transport(&a, p.es_pts);
+    }
+    assert(avp_current_time_ns(&a) == 0 && !p.item.seeks && !a.fallback_requests);
+    // A fixed positive item time cannot mask the presentation clock stopping.
+    now += AVP_PARK_GRACE_NS - 1;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.item.seeks);
+    now++;
+    avp_update_transport(&a, p.es_pts);
+    assert(p.item.seeks == 1 && !a.fallback_requests);
+    p.item.timebase = NULL;
+    CFRelease(timebase);
 }
 
 static void test_stalls(void) {
@@ -192,12 +326,12 @@ static void test_stalls(void) {
         p.es_pts = MP_TIME_S_TO_NS(4200);
         p.item.observedTime = CMTimeMake(4190, 1);
         now = MP_TIME_S_TO_NS(5000);
-        avp_update_transport(&a);
+        avp_update_transport(&a, p.es_pts);
         now += MP_TIME_S_TO_NS(eof ? 2 : 10);
-        avp_update_transport(&a);
+        avp_update_transport(&a, p.es_pts);
         assert(!a.fallback_requests);
         now++;
-        avp_update_transport(&a);
+        avp_update_transport(&a, p.es_pts);
         assert(a.fallback_requests == 1);
     }
     struct priv p = state();
@@ -207,8 +341,100 @@ static void test_stalls(void) {
     p.es_pts = MP_TIME_S_TO_NS(1);
     p.item.observedTime = CMTimeMake(1, 1);
     now += MP_TIME_S_TO_NS(100);
-    avp_update_transport(&a);
+    avp_update_transport(&a, p.es_pts);
     assert(!a.fallback_requests); // Source underrun is not a decoder stall.
+}
+
+static void test_paused_item_refill(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    p.avp_playing = p.avp_rate_applied = true;
+    p.avp_start_deadline = -1;
+    p.item.observedTime = CMTimeMake(6302, 1000);
+    p.avp_last_position = p.avp_observed_item = MP_TIME_MS_TO_NS(6302);
+    p.es_pts = MP_TIME_MS_TO_NS(6400);
+    now = MP_TIME_S_TO_NS(20);
+    // A ready AVPlayer auto-paused 98 ms before the final submitted packet.
+    // Nothing is lost, even if the source stays empty past the stall deadline.
+    avp_update_transport(&a, p.es_pts);
+    assert(p.avp_starved_end == p.es_pts && !p.player.rate);
+    now += MP_TIME_S_TO_NS(20);
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.player.rate && !a.fallback_requests);
+    int64_t previous_end = p.es_pts;
+    p.es_pts += MP_TIME_MS_TO_NS(64);
+    avp_update_transport(&a, previous_end);
+    assert(!p.player.rate);
+    previous_end = p.es_pts;
+    p.es_pts += MP_TIME_S_TO_NS(2);
+    avp_update_transport(&a, previous_end);
+    assert(p.player.rate == 1 && !p.item.seeks && !p.avp_starved_end);
+    // If even a refilled item refuses to move, the ordinary decoder fallback
+    // must remain armed. Reissuing play every tick could conceal that failure.
+    p.player.rate = 0;
+    avp_update_transport(&a, p.es_pts);
+    assert(!p.player.rate);
+    now += MP_TIME_S_TO_NS(10) + 1;
+    avp_update_transport(&a, p.es_pts);
+    assert(a.fallback_requests == 1);
+}
+
+static void test_paused_item_immediate_refill(void) {
+    enum { BEFORE_PAUSE, DURING_PAUSE, AFTER_PAUSE };
+    for (int refill = BEFORE_PAUSE; refill <= AFTER_PAUSE; refill++) {
+        struct priv p = state();
+        struct ao a = {.priv = &p, .gain = 1};
+        p.avp_playing = p.avp_rate_applied = true;
+        p.avp_start_deadline = -1;
+        p.avp_last_position = p.avp_observed_item = MP_TIME_MS_TO_NS(6250);
+        p.es_pts = MP_TIME_MS_TO_NS(6400);
+        now = p.avp_last_progress = MP_TIME_S_TO_NS(20);
+        // AVPlayer's pause notification can trail the last clock movement.
+        // A single refill must restart playback in every ordering.
+        p.item.observedTime = CMTimeMake(6302, 1000);
+        if (refill == AFTER_PAUSE) {
+            avp_update_transport(&a, p.es_pts);
+            assert(p.avp_starved_end == p.es_pts && !p.player.rate);
+            now += AVP_TICK_NS;
+        }
+        if (refill == BEFORE_PAUSE)
+            p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+        int64_t previous_end = p.es_pts;
+        p.es_pts += MP_TIME_S_TO_NS(2);
+        avp_update_transport(&a, previous_end);
+        if (refill == BEFORE_PAUSE) {
+            assert(!p.player.rate);
+            p.player.timeControlStatus = AVPlayerTimeControlStatusPaused;
+            now += AVP_TICK_NS;
+            avp_update_transport(&a, p.es_pts);
+        }
+        assert(p.player.rate == 1 && !p.avp_starved_end && !a.fallback_requests);
+        p.player.rate = 0;
+        now += AVP_TICK_NS;
+        avp_update_transport(&a, p.es_pts);
+        assert(!p.player.rate && !a.fallback_requests);
+    }
+}
+
+static void test_refill_clears_after_playback_progress(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    p.avp_playing = p.avp_rate_applied = true;
+    p.avp_start_deadline = -1;
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    p.es_pts = MP_TIME_MS_TO_NS(8400);
+    p.item.observedTime = CMTimeMake(6302, 1000);
+    now = MP_TIME_S_TO_NS(20);
+    avp_update_transport(&a, MP_TIME_MS_TO_NS(6400));
+
+    // Playback consumed the refill. A normal pause at the end of the
+    // final packet must not retry it as if this were still the underrun.
+    p.avp_eof = true;
+    p.item.observedTime = CMTimeMake(8302, 1000);
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPaused;
+    now += MP_TIME_S_TO_NS(2);
+    avp_update_transport(&a, 0);
+    assert(!p.player.rate && !p.avp_starved_end && !a.fallback_requests);
 }
 
 static void test_tail(void) {
@@ -253,6 +479,28 @@ static void test_tail(void) {
     assert(!avp_stream_tail_drained(&a, position + 1, 0, true)); // Movement rearms settlement.
 }
 
+static void test_hdmi_compressed_clock(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .samplerate = 48000};
+    p.avp_playing = true;
+    p.avp_start_deadline = -1;
+    p.pulled_samples = 2 * a.samplerate;
+    p.es_pts = MP_TIME_S_TO_NS(2);
+    p.item.observedTime = CMTimeMake(1, 1);
+    TestAudioSession.sharedInstance.portType = AVAudioSessionPortHDMI;
+    TestAudioSession.sharedInstance.outputLatency = 0.29;
+    assert(avp_publish_clock(&a) && a.last_playing);
+    assert(a.last_delay == MP_TIME_MS_TO_NS(1000));
+
+    p.item.observedTime = CMTimeMake(19, 10);
+    assert(avp_publish_clock(&a) && a.last_playing);
+    assert(a.last_delay == MP_TIME_MS_TO_NS(100));
+    TestAudioSession.sharedInstance.portType = @"AirPlay";
+    assert(avp_publish_clock(&a) && a.last_delay == MP_TIME_MS_TO_NS(100));
+
+    TestAudioSession.sharedInstance.portType = nil;
+}
+
 static void test_volume(void) {
     struct priv p = state(), q = state();
     struct ao a = {.priv = &p, .gain = 0.5}, b = {.priv = &q, .gain = 1};
@@ -276,15 +524,28 @@ static void test_volume(void) {
 }
 
 int main(void) {
+    void (*const checks[])(void) = {
+        test_iec,
+        test_ranges,
+        test_clock,
+        test_startup,
+        test_parked_start,
+        test_independent_start_clocks,
+        test_negative_preroll,
+        test_stalls,
+        test_paused_item_refill,
+        test_paused_item_immediate_refill,
+        test_refill_clears_after_playback_progress,
+        test_tail,
+        test_gapless_drain,
+        test_volume,
+        test_hdmi_compressed_clock,
+    };
+    size_t count = sizeof(checks) / sizeof(checks[0]);
     @autoreleasepool {
-        test_iec();
-        test_ranges();
-        test_clock();
-        test_startup();
-        test_stalls();
-        test_tail();
-        test_volume();
+        for (size_t i = 0; i < count; i++)
+            checks[i]();
     }
-    puts("Native audio: 7 production-policy checks passed with ASan/UBSan");
+    printf("{\"checksPassed\":%zu}\n", count);
     return 0;
 }
