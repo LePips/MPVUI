@@ -8,6 +8,42 @@ import Testing
 @MainActor
 struct MPVHeadlessPlaybackTests {
 
+    @Test
+    func `audio startup measures one advance and ignores pausing and late opt in`() async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        defer { session.shutdownSynchronously() }
+        let media = try TestPaths.testMedia("audio-pcm-stereo.mka")
+        session.setDiagnosticsEnabled(true)
+        session.load(media, playAutomatically: true, startTime: nil, generation: 1)
+        try await eventually("autoplay observes audio clock progression") {
+            session.snapshot.diagnostics.firstAudioClockAdvanceSeconds != nil
+        }
+        let first = try #require(session.snapshot.diagnostics.firstAudioClockAdvanceSeconds)
+        #expect(first > 0 && first.isFinite)
+        #expect(session.snapshot.diagnostics.firstVideoEnqueueSeconds == nil)
+        #expect(session.queue.sync { session.audioStartupLoadTime == nil && session.initialAudioPTS == nil })
+        try await eventually("audio continues to advance") { session.snapshot.position > .milliseconds(250) }
+        #expect(session.snapshot.diagnostics.firstAudioClockAdvanceSeconds == first)
+
+        session.load(media, playAutomatically: false, startTime: nil, generation: 2)
+        try await eventually("paused replacement is ready") {
+            session.snapshot.generation == 2 && session.snapshot.isPlaybackReady
+        }
+        session.play()
+        try await eventually("manually resumed audio is playing") { session.snapshot.position > .milliseconds(250) }
+        #expect(session.snapshot.diagnostics.firstAudioClockAdvanceSeconds == nil)
+
+        session.setDiagnosticsEnabled(false)
+        session.load(media, playAutomatically: true, startTime: nil, generation: 3)
+        try await eventually("replacement starts without diagnostics") {
+            session.snapshot.generation == 3 && session.snapshot.isPlaybackReady
+        }
+        session.setDiagnosticsEnabled(true)
+        try await eventually("late diagnostics cannot reconstruct startup") { session.snapshot.position > .milliseconds(250) }
+        #expect(session.snapshot.diagnostics.firstAudioClockAdvanceSeconds == nil)
+        #expect(session.queue.sync { session.audioStartupLoadTime == nil })
+    }
+
     @Test(arguments: [false, true], [false, true])
     func `controls issued while waiting for video preserve the latest seek and playback intent`(playing: Bool, toggles: Bool) async throws {
         let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))

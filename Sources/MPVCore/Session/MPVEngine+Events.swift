@@ -228,6 +228,7 @@ package extension MPVSession {
 
             if deferredPlaylistEndStatus != nil {
                 deferredPlaylistEndStatus = nil
+                nativeLoadStart = nil
                 seeks.reset(throwing: MPVPlayerError.seekUnavailable)
                 cancelExternalTrackRequests()
             }
@@ -276,6 +277,10 @@ package extension MPVSession {
 
             clearTextSubtitleSnapshot()
             isWaitingForAudioOutput = false
+            if hasPlaybackStarted {
+                nativeLoadStart = nil
+                cancelAudioStartupObservation()
+            }
             seeks.didSeek()
             seekUptime = DispatchTime.now().uptimeNanoseconds
             isSeeking = true
@@ -287,6 +292,7 @@ package extension MPVSession {
             }
 
             let now = DispatchTime.now().uptimeNanoseconds
+            let isFirstRestart = requestedLoadUptime != nil
 
             if let requestedLoadUptime {
                 playbackDiagnostics.startLatencySeconds = Double(now - requestedLoadUptime) / 1_000_000_000
@@ -315,7 +321,11 @@ package extension MPVSession {
 
             if isDiagnosticsEnabled {
                 refreshPlaybackDiagnostics()
+                if isFirstRestart {
+                    observeAudioStartup()
+                }
             } else {
+                nativeLoadStart = nil
                 publish(.diagnostics(playbackDiagnostics))
             }
 
@@ -356,6 +366,13 @@ package extension MPVSession {
 
             if event.event_id == MPV_EVENT_AUDIO_RECONFIG {
                 refreshAudioDiagnostics()
+                if hasPlaybackStarted {
+                    cancelAudioStartupObservation()
+                }
+            } else if hasPlaybackStarted {
+                // A new video configuration resets native submission counters.
+                // Its first sample cannot stand in for the startup sample.
+                nativeLoadStart = nil
             }
 
         case MPV_EVENT_PROPERTY_CHANGE:
@@ -364,6 +381,10 @@ package extension MPVSession {
             }
 
             let property = data.assumingMemoryBound(to: mpv_event_property.self).pointee
+            if event.reply_userdata == Self.audioStartupObservationID {
+                observeAudioClock(MPVNodeValue(copying: property)?.doubleValue)
+                return
+            }
             let propertyName: String
 
             if event.reply_userdata > 0, event.reply_userdata <= UInt64(Self.observedProperties.count) {
@@ -402,6 +423,8 @@ package extension MPVSession {
             handleLogMessage(event)
 
         case MPV_EVENT_QUEUE_OVERFLOW:
+            cancelAudioStartupObservation()
+            nativeLoadStart = nil
             cancelSubtitleQueries()
             seeks.reset(throwing: MPVPlayerError.eventQueueOverflow)
             // Native command replies have reserved queue slots even during overflow.
@@ -429,9 +452,11 @@ package extension MPVSession {
     }
 
     func resetMediaObservations() {
+        cancelAudioStartupObservation()
         isWaitingForAudioOutput = false
         isPausedForCache = false
         seeks.retireNative()
+        seekUptime = nil
         videoToolboxSessionUsesHardware = nil
         lastContainerFramesPerSecond = nil
         lastEstimatedFramesPerSecond = nil

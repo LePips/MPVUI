@@ -117,6 +117,9 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+    var nativeLoadStart: Int64?
+    var audioStartupLoadTime: Int64?
+    var initialAudioPTS: Double?
 
     var submittedGeneration: UInt64 = 0
 

@@ -568,7 +568,7 @@ public final class MPVPlayer {
             }
 
             if subtitleUsesNativeComposition(codec: track.codec) {
-                requestVideoFeatures([.nativeSubtitles])
+                requestVideoFeatures([.inlineSubtitles])
             }
         }
 
@@ -922,7 +922,7 @@ extension MPVPlayer {
         if mediaInformation.tracks.contains(where: {
             $0.type == .subtitle && $0.isSelected && subtitleUsesNativeComposition(codec: $0.codec)
         }) {
-            requestedVideoFeatures.insert(.nativeSubtitles)
+            requestedVideoFeatures.insert(.inlineSubtitles)
         }
 
         if !requestedVideoFeatures.isEmpty {

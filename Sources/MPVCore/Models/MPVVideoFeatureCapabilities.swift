@@ -15,6 +15,9 @@ public enum MPVVideoFeature: String, CaseIterable, Hashable, Sendable {
     /// App-provided subtitle overlays carried into PiP. Native ASS/bitmap
     /// composition remains separately described by `nativeSubtitles`.
     case pictureInPictureSubtitles
+    /// Styled text and bitmap subtitles rendered by mpv during inline playback.
+    /// Native Apple output uses a separate layer to preserve original video frames.
+    case inlineSubtitles
 }
 
 /// Capabilities for composing video features on the current renderer.
@@ -63,6 +66,8 @@ public struct MPVVideoFeatureCapabilities: Equatable, Sendable {
     public let backend: MPVVideoOutput
     /// Support for subtitles composed by mpv into video frames.
     public let nativeSubtitles: Capability
+    /// Support for inline ASS/SSA and bitmap subtitles without requiring baked samples.
+    public let inlineSubtitles: Capability
     /// Support for graphics rasterized into video samples.
     public let bakedOverlays: Capability
     /// Support for scaling and repositioning video content.
@@ -94,6 +99,7 @@ public struct MPVVideoFeatureCapabilities: Equatable, Sendable {
             .available
         }
         nativeSubtitles = videoCapability
+        inlineSubtitles = backend == .sampleBuffer && modifiesNativeDolbyVision ? .available : videoCapability
         bakedOverlays = videoCapability
         zoomAndPan = videoCapability
         inlineOverlays = .available
@@ -115,6 +121,7 @@ public struct MPVVideoFeatureCapabilities: Equatable, Sendable {
     public subscript(feature: MPVVideoFeature) -> Capability {
         switch feature {
         case .nativeSubtitles: nativeSubtitles
+        case .inlineSubtitles: inlineSubtitles
         case .bakedOverlays: bakedOverlays
         case .zoomAndPan: zoomAndPan
         case .inlineOverlays: inlineOverlays

@@ -78,9 +78,31 @@ public struct MPVPlaybackDiagnostics: Equatable, Sendable {
         public init() {}
     }
 
+    /// HDR10+ metadata on the last sample submitted to AVFoundation.
+    /// Attachment does not establish how a display processed the sample.
+    public enum HDR10PlusDelivery: Int64, Equatable, Sendable {
+
+        /// The frame carried no dynamic metadata.
+        case absent = 0
+        /// The sample carried dynamic metadata.
+        case attached = 1
+        /// The source metadata could not be encoded.
+        case invalid = 2
+        /// Geometry or compositing changed the pixels described by the metadata.
+        case pixelsTransformed = 3
+        /// The runtime lacks the HDR10+ sample attachment API.
+        case unavailable = 4
+    }
+
     /// Native sample-buffer output counters and build timings.
     public struct NativeOutputStatistics: Equatable, Sendable {
 
+        /// Samples submitted to the video renderer since the last reset.
+        public var enqueuedSamples: Int64?
+        /// Nonempty subtitle or OSD buffers submitted to the separate inline layer.
+        public var inlineOverlaySamples: Int64?
+        /// Dynamic metadata delivery on the last submitted video sample.
+        public var hdr10PlusDelivery: HDR10PlusDelivery?
         /// Pixel-buffer copies for native output uploads, composition, and geometry changes.
         /// Excludes copies within the decoder, Core Image, or GPU, and copies
         /// made by the compositor or for presentation.
@@ -129,6 +151,13 @@ public struct MPVPlaybackDiagnostics: Equatable, Sendable {
     public var redrawRenderPasses: [RenderPass]?
     /// Monotonic elapsed time from requested load to the first playback-restart event.
     public var startLatencySeconds: Double?
+    /// Time from native load submission to the first video sample queued with AVFoundation.
+    /// This measures submission, before compositor or display latency.
+    public package(set) var firstVideoEnqueueSeconds: Double?
+    /// Time from native load submission until mpv's audio clock first advances
+    /// between observations. Requires diagnostics during unpaused startup.
+    /// This includes event delivery and cannot measure acoustic latency.
+    public package(set) var firstAudioClockAdvanceSeconds: Double?
     /// Monotonic elapsed time from seek event to playback-restart, not HDMI-visible latency.
     public var seekLatencySeconds: Double?
     /// The current decoder observations.

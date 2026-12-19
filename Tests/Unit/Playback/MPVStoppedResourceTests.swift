@@ -131,6 +131,8 @@ struct MPVStoppedResourceTests {
             engine.playbackRequestIsActive = true
             engine.isLoading = true
             engine.needsSourceLoad = true
+            engine.requestedLoadUptime = 10
+            engine.seekUptime = 11
             engine.seeks.reset(startTime: .seconds(7))
             engine.seeks.enqueue(.init(position: .seconds(8), precision: .exact))
             engine.lastPosition = .seconds(6)
@@ -152,6 +154,7 @@ struct MPVStoppedResourceTests {
             #expect(engine.isStoppedForResourceRelease)
             #expect(engine.handle == nil && engine.diagnosticsTimer == nil)
             #expect(!engine.playbackRequestIsActive && !engine.needsSourceLoad && !engine.isLoading)
+            #expect(engine.requestedLoadUptime == nil && engine.seekUptime == nil)
             #expect(engine.seeks.startTime == nil && engine.seeks.queued == nil)
             #expect(engine.lastPosition == .zero && engine.isPaused)
             #expect(engine.securityScopedURL == nil && engine.externalSecurityScopedURLs.isEmpty)
@@ -164,9 +167,30 @@ struct MPVStoppedResourceTests {
         engine.queue.sync {
             #expect(!engine.isStoppedForResourceRelease)
             #expect(engine.playbackRequestIsActive && !engine.needsSourceLoad && engine.isLoading)
+            #expect(engine.requestedLoadUptime == nil && engine.seekUptime == nil)
             #expect(engine.seeks.startTime == nil && engine.lastPosition == .zero)
             #expect(engine.sourceURL == TestPaths.baselineMedia)
             #expect(engine.handle != nil) // Replay works without a view.
+        }
+    }
+
+    @Test
+    func `replacing the native client preserves only the active load clock until failure`() throws {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        defer { engine.close() }
+
+        try engine.queue.sync {
+            engine.createHandle()
+            try #require(engine.handle != nil)
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
+            engine.isLoading = true
+            engine.requestedLoadUptime = 10
+            engine.seekUptime = 11
+            engine.destroyHandle(preservePlayback: true)
+            #expect(engine.requestedLoadUptime == 10 && engine.seekUptime == nil)
+
+            engine.publishFatalError(.clientCreationFailed, globally: true)
+            #expect(engine.requestedLoadUptime == nil && engine.seekUptime == nil)
         }
     }
 

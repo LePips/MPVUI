@@ -61,8 +61,16 @@ package extension MPVSession {
                     }
 
                     let mode = self.getInt64("avfoundation-video-statistics/osd-mode")
-                    if mode == 3 {
+                    // During rollback the rejected frame can still be the latest
+                    // one until the VO has processed the option change.
+                    if enabled, mode == 3 {
                         continuation.resume(returning: nil)
+                        return
+                    }
+                    // Preserved Dolby Vision overrides forced composition when
+                    // inline. Trust the acknowledged mode of the submitted frame.
+                    if !enabled, mode == 1, self.renderTarget?.osdLayerAddress != nil {
+                        continuation.resume(returning: true)
                         return
                     }
                     let composite = enabled || self.getFlag("avfoundation-composite-osd") == true

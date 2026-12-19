@@ -157,9 +157,10 @@ struct MPVNativeSubtitleLayerTests {
 
     @Test(
         .disabled(if: subtitleLayerReadbackUnavailable, "Displayed subtitle pixels require macOS or a physical Apple device."),
-        .enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC), "Requires a hardware Dolby Vision HEVC decoder.")
+        .enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC), "Requires a hardware Dolby Vision HEVC decoder."),
+        arguments: ["srt", "ass", "sup"]
     )
-    func `refused Dolby Vision PiP restores inline subtitles without modifying pixels`() async throws {
+    func `refused Dolby Vision PiP restores inline subtitles without modifying pixels`(format: String) async throws {
         let fixture = PlaybackFixture(configuration: .init(
             additionalOptions: ["ao": "null", "osd-level": "0"],
             automaticallyPlays: false,
@@ -168,10 +169,20 @@ struct MPVNativeSubtitleLayerTests {
             videoOutput: .sampleBuffer
         ))
         defer { fixture.close() }
-        let subtitle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
-        try "1\n00:00:00,000 --> 00:00:05,000\nPreserved Dolby Vision subtitle\n".write(to: subtitle, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: subtitle) }
-        try await fixture.loadPaused(TestPaths.testMedia("dolby-vision-p5.mp4"))
+        let subtitle: URL
+        switch format {
+        case "ass": subtitle = try TestPaths.testMedia("text-subtitles-ass.ass")
+        case "sup": subtitle = try TestPaths.testMedia("subtitles-external.sup")
+        default:
+            subtitle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
+            try "1\n00:00:00,000 --> 00:00:05,000\nPreserved Dolby Vision subtitle\n".write(to: subtitle, atomically: true, encoding: .utf8)
+        }
+        defer {
+            if format == "srt" {
+                try? FileManager.default.removeItem(at: subtitle)
+            }
+        }
+        try await fixture.loadPaused(TestPaths.testMedia("dolby-vision-p5.mp4"), at: .seconds(1.25))
         let player = fixture.player
         let video = player.sampleBufferDisplayLayer
         let overlay = player.sampleBufferOSDLayer
@@ -179,6 +190,8 @@ struct MPVNativeSubtitleLayerTests {
             player.dolbyVisionStatus.nativeValidation == .validated && video.sampleBufferRenderer.displayedPixelBuffer() != nil
         }
         let original = try dolbyVisionPixels(video)
+        #expect(player.videoFeatureCapabilities.inlineSubtitles.availability == .available)
+        #expect(player.videoFeatureCapabilities.nativeSubtitles.availability == .unavailable)
         player.loadExternalTrack(subtitle, type: .subtitle, select: true)
         try await eventually("Dolby Vision inline subtitle") { ((try? alpha(overlay).visible) ?? 0) > 0 }
         #expect(try dolbyVisionPixels(video) == original)

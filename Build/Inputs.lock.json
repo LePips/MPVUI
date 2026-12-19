@@ -1374,6 +1374,22 @@
           "sha256": "9a6a326495c52bd312bc31b1573adc0ca36219864da8c06937dcd30bd7819e47"
         },
         {
+          "id": "0041-native-video-delivery-statistics",
+          "path": "Build/Patches/mpv/0041-native-video-delivery-statistics.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "05b266479db639c8fe0e245d7b6da1b0d980fac66d3a338bef4e52aa0dba9224"
+        },
+        {
+          "id": "0042-preserve-inline-dolby-vision-subtitles",
+          "path": "Build/Patches/mpv/0042-preserve-inline-dolby-vision-subtitles.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "2a293214ded7c294a527bc9c13dfe056c20d55a8aec68b709cfcef30b9a415ef"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

@@ -272,6 +272,7 @@ internal object CoreWire {
             effectiveOptions = r.strings("effectiveOptions"),
             renderPasses = r.list("renderPasses").map { renderPass(it) },
             startLatencySeconds = r.number("startLatencySeconds")?.toDouble(),
+            firstAudioClockAdvanceSeconds = r.number("firstAudioClockAdvanceSeconds")?.toDouble(),
             seekLatencySeconds = r.number("seekLatencySeconds")?.toDouble(),
             fallbackReasons = r.list("fallbackReasons").map { it as String },
             spatialAudioAvailable = r.flag("spatialAudioAvailable"),

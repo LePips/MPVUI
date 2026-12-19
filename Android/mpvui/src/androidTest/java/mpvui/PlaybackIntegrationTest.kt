@@ -933,6 +933,9 @@ class PlaybackIntegrationTest {
     private fun verifyAv1FilmGrain(gpuLog: File) {
         val name = "codecs-av1-main10-film-grain.mkv"
         val samples = mutableMapOf<String, List<List<Int>>>()
+        fun difference(first: List<Int>, second: List<Int>) =
+            first.indices.sumOf { abs(first[it] - second[it]) }.toDouble() / first.size
+
         val modes = mapOf(
             "off" to mapOf("vd-lavc-film-grain" to "cpu", "vd-lavc-o" to "filmgrain=0"),
             "cpu" to mapOf("vd-lavc-film-grain" to "cpu", "vd-lavc-o" to "filmgrain=1"),
@@ -950,20 +953,31 @@ class PlaybackIntegrationTest {
                 assertContainer(name, "mkv", state)
                 assertEquals("av1", state.videoTracks.single { it.isSelected }.codec)
                 assertEquals("gpu-next", state.diagnostics.videoOutput)
+                fun sample(): List<Int> {
+                    val pixels = renderedPixels(activity, name)
+                    return (32 until 58).flatMap { y -> (45 until 115).map { x -> Color.red(pixels[y * 160 + x]) } }
+                }
+
+                var frame = sample()
                 samples[mode] = listOf(.25, 1.25, .5).map { time ->
+                    val previous = frame
                     player.seekTo(time)
                     await("$mode AV1 film grain seeks to $time", details = { player.state.value.position }) {
-                        player.state.value.let { it.paused && abs(it.position - time) < .07 }
+                        player.state.value.let { it.state == PlaybackState.PAUSED && it.hasVideoFrame && abs(it.position - time) < .07 }
                     }
-                    val pixels = renderedPixels(activity, name)
-                    (32 until 58).flatMap { y -> (45 until 115).map { x -> Color.red(pixels[y * 160 + x]) } }
+                    // The fixture changes noise on each frame. PixelCopy can still return the pre-seek buffer.
+                    await("$mode AV1 presents a new frame at $time") {
+                        frame = sample()
+                        difference(previous, frame) > 2
+                    }
+                    frame
                 }
             }
         }
         val off = samples.getValue("off")
         for (mode in listOf("cpu", "gpu")) {
             val on = samples.getValue(mode)
-            val differences = off.zip(on).map { (base, decoded) -> base.zip(decoded).map { (a, b) -> abs(a - b) }.average() }
+            val differences = off.zip(on, ::difference)
             val shaderRejected = mode == "gpu" && Build.HARDWARE in setOf("ranchu", "goldfish") &&
                 gpuLog.readText().contains("Failed applying film grain.. disabling!")
             if (shaderRejected) {

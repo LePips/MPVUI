@@ -7,6 +7,43 @@ import Testing
 @Suite(.tags(.unit), .serialized)
 struct MPVEngineEventTests {
 
+    @Test(arguments: ["fatal", "pause", "seek", "overflow", "replace", "reconfigure"])
+    func `interrupted startup discards clock evidence`(_ action: String) {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.hasPlaybackStarted = true
+            engine.isPaused = false
+            engine.initialAudioPTS = 0.1
+            engine.audioStartupLoadTime = 1
+            engine.nativeLoadStart = 1
+            switch action {
+            case "fatal": engine.publishFatalError(.clientUnavailable)
+
+            case "pause":
+                engine.isPaused = true
+                engine.publishState(.buffering)
+
+            case "replace": engine.resetMediaObservations()
+
+            default:
+                var event = mpv_event()
+                event.event_id = switch action {
+                case "seek": MPV_EVENT_SEEK
+                case "overflow": MPV_EVENT_QUEUE_OVERFLOW
+                default: MPV_EVENT_AUDIO_RECONFIG
+                }
+                engine.handleEvent(event)
+            }
+            #expect(engine.audioStartupLoadTime == nil)
+            #expect(engine.initialAudioPTS == nil)
+            if ["fatal", "seek", "overflow"].contains(action) {
+                #expect(engine.nativeLoadStart == nil)
+            }
+        }
+    }
+
     @Test
     func `accepted start clears Dolby Vision evidence from the previous item`() {
         let engine = MPVSession(configuration: .init(videoOutput: .sampleBuffer)) { _ in }

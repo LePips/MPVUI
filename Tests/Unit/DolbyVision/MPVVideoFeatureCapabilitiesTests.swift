@@ -16,6 +16,7 @@ struct MPVVideoFeatureCapabilitiesTests {
         }
 
         #expect(capabilities.inlineOverlays.availability == .available)
+        #expect(capabilities[.inlineSubtitles].availability == .available)
     }
 
     @Test

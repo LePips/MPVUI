@@ -215,6 +215,17 @@ package extension MPVSession {
     }
 
     func publishState(_ state: MPVPlaybackState) {
+        if state.isTerminal {
+            nativeLoadStart = nil
+        }
+        if state.isTerminal || isPaused || state == .seeking {
+            cancelAudioStartupObservation()
+        }
+        if state.isTerminal {
+            requestedLoadUptime = nil
+            seekUptime = nil
+        }
+
         if latestSnapshot.buffer.isBuffering != isBuffering {
             refreshBuffer()
         }
@@ -444,7 +455,11 @@ package extension MPVSession {
     }
 
     func publishFatalError(_ error: MPVPlayerError, globally: Bool = false) {
+        nativeLoadStart = nil
+        cancelAudioStartupObservation()
         seeks.reset(throwing: error)
+        requestedLoadUptime = nil
+        seekUptime = nil
         cancelExternalTrackRequests()
         fatalPlaybackError = error
         lastState = .failed(error)

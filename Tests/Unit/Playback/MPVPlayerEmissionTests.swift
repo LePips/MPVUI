@@ -120,7 +120,7 @@ struct MPVPlayerEmissionTests {
 
         player.selectSubtitle(subtitle.id)
 
-        #expect(player.videoFeatureRequestResult?.requestedFeatures == [.nativeSubtitles])
+        #expect(player.videoFeatureRequestResult?.requestedFeatures == [.inlineSubtitles])
         #expect(player.videoFeatureRequestResult?.outcome == .awaitingVideoMetadata)
         #expect(player.lastError == nil)
     }
@@ -150,8 +150,8 @@ struct MPVPlayerEmissionTests {
         player.updateDolbyVisionStatus(.init(sourceProfile: 5))
 
         #expect(player.videoOutput == .sampleBuffer)
-        #expect(player.videoFeatureRequestResult?.outcome == .unavailable)
-        #expect(player.videoFeatureRequestResult?.requestedFeatures == [.nativeSubtitles])
+        #expect(player.videoFeatureRequestResult?.outcome == .available)
+        #expect(player.videoFeatureRequestResult?.requestedFeatures == [.inlineSubtitles])
         #expect(player.lastError == nil)
     }
 }

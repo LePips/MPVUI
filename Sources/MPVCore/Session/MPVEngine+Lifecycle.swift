@@ -268,6 +268,7 @@ package extension MPVSession {
             }
 
             handle = nil
+            cancelAudioStartupObservation()
             mpv_set_wakeup_callback(oldHandle, nil, nil)
             mpv_wakeup(oldHandle)
 
@@ -283,6 +284,7 @@ package extension MPVSession {
         }
         renderingResolution = nil
         seeks.retireNative()
+        seekUptime = nil
 
         // Canceled async readers may hold security-scoped resources until the
         // native handle has joined its command workers above.
@@ -320,8 +322,6 @@ package extension MPVSession {
             lastPosition = .zero
             lastDuration = .zero
             lastSeekable = false
-            requestedLoadUptime = nil
-            seekUptime = nil
             stopSecurityScopedAccess()
             stopExternalSecurityScopedAccess()
             externalTracks.removeAll()

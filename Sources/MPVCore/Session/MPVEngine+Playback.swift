@@ -147,7 +147,6 @@ package extension MPVSession {
             self.latestSnapshot.playbackRate = previousSnapshot.playbackRate
             self.playbackDiagnostics = MPVPlaybackDiagnostics()
             self.requestedLoadUptime = DispatchTime.now().uptimeNanoseconds
-            self.seekUptime = nil
             self.dolbyVisionResolver.reset()
             self.videoToolboxSessionUsesHardware = nil
             self.seeks.reset(startTime: startTime?.clampPositiveOrZero ?? self.configuration.startTime)
@@ -392,6 +391,7 @@ package extension MPVSession {
         requestedPlaylistEntryID = nil
         resetPlaylistExpansion()
 
+        nativeLoadStart = requestedLoadUptime == nil ? nil : mpv_get_time_ns(handle)
         let (status, result) = runCommandReturningValue(arguments)
 
         guard status >= 0 else {

@@ -268,9 +268,13 @@ public final class MPVPictureInPictureController {
         if enabled {
             updateNativeOverlay()
         } else {
+            // The surface can own the last player reference. Its release can
+            // reenter invalidate() and read overlaySurface during this write.
+            let retiredSurface = overlaySurface
             removeNativeOverlay()
             overlaySurface = nil
             overlayLayoutWidth = nil
+            withExtendedLifetime(retiredSurface) {}
         }
     }
 

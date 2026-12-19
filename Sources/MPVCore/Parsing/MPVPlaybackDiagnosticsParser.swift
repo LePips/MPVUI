@@ -32,6 +32,9 @@ package enum MPVPlaybackDiagnosticsParser {
         guard let map = node?.mapValue else { return nil }
 
         return .init(
+            enqueuedSamples: nonnegative(map["enqueue-count"]?.integerValue),
+            inlineOverlaySamples: nonnegative(map["inline-osd-count"]?.integerValue),
+            hdr10PlusDelivery: map["hdr10plus-state"]?.integerValue.flatMap(MPVPlaybackDiagnostics.HDR10PlusDelivery.init(rawValue:)),
             pixelBufferCopies: nonnegative(map["pixel-buffer-copies"]?.integerValue),
             sampleBuildCount: nonnegative(map["sample-build-count"]?.integerValue),
             lastSampleBuildNanoseconds: nonnegative(map["last-sample-build-ns"]?.integerValue),

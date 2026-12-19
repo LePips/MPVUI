@@ -602,6 +602,8 @@ struct MPVPerformanceBenchmarkTests {
                 "windowPresentationEnd": presentationEnd,
                 "windowPresentationWaitSeconds": windowPresentationWaitSeconds,
                 "startLatencySeconds": after.startLatencySeconds.map { $0 as Any } ?? NSNull(),
+                "firstVideoEnqueueSeconds": after.firstVideoEnqueueSeconds.map { $0 as Any } ?? NSNull(),
+                "firstAudioClockAdvanceSeconds": after.firstAudioClockAdvanceSeconds.map { $0 as Any } ?? NSNull(),
             ]
         )
 

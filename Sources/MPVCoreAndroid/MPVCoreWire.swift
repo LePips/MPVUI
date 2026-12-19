@@ -613,6 +613,7 @@ extension CoreValue {
                     }
                 ),
                 "startLatencySeconds": .value(diagnostics.startLatencySeconds),
+                "firstAudioClockAdvanceSeconds": .value(diagnostics.firstAudioClockAdvanceSeconds),
                 "seekLatencySeconds": .value(diagnostics.seekLatencySeconds),
                 "fallbackReasons": .list(diagnostics.fallbackReasons.map(Self.string)),
                 "renderingPreset": .string(

@@ -1,0 +1,56 @@
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -146,6 +146,12 @@
+     // Last enqueued frame: 0 = pending, 1 = separate, 2 = composited,
+     // 3 = preserved Dolby Vision cannot include the requested subtitle.
+     int osd_mode;
++    // Evidence from frames submitted to AVFoundation, separate from attempts
++    // to build samples and from actual display presentation.
++    int hdr10plus_state;
++    int64_t first_enqueue_ns;
++    int64_t enqueue_count;
++    int64_t inline_osd_count;
+     int64_t pixel_buffer_copies;
+     int64_t sample_build_count;
+     int64_t last_sample_build_ns;
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -453,6 +453,12 @@
+         return M_PROPERTY_UNAVAILABLE;
+     struct m_sub_property props[] = {
+         {"osd-mode", SUB_PROP_INT(stats.osd_mode)},
++        {"hdr10plus-state", SUB_PROP_INT(stats.hdr10plus_state),
++            .unavailable = !stats.enqueue_count},
++        {"first-enqueue-ns", SUB_PROP_INT64(stats.first_enqueue_ns),
++            .unavailable = !stats.enqueue_count},
++        {"enqueue-count", SUB_PROP_INT64(stats.enqueue_count)},
++        {"inline-osd-count", SUB_PROP_INT64(stats.inline_osd_count)},
+         {"pixel-buffer-copies", SUB_PROP_INT64(stats.pixel_buffer_copies)},
+         {"sample-build-count", SUB_PROP_INT64(stats.sample_build_count)},
+         {"last-sample-build-ns", SUB_PROP_INT64(stats.last_sample_build_ns)},
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -3549,6 +3549,10 @@
+ 
+     sample_buffer_renderer_enqueue(p->displayLayer, buf);
+     p->last_video_enqueue_ns = mp_time_ns();
++    if (!p->video_statistics.enqueue_count)
++        p->video_statistics.first_enqueue_ns = p->last_video_enqueue_ns;
++    p->video_statistics.enqueue_count++;
++    p->video_statistics.hdr10plus_state = p->hdr10plus_state;
+     return true;
+ }
+ 
+@@ -3644,6 +3648,9 @@
+                 osd_enqueued = enqueue_osd_sample(vo, osd_buf);
+                 p->perf.enqueue_ns += mp_time_ns() - t;
+                 if (osd_enqueued) {
++                    if (should_use_inline_osd_layer(p) && p->has_subtitle &&
++                        p->cachedSubtitleBuffer)
++                        p->video_statistics.inline_osd_count++;
+                     p->osd_needs_enqueue = false;
+                     p->osd_clear_pending = false;
+                     // Lead from OSD/video enqueue to intended presentation,

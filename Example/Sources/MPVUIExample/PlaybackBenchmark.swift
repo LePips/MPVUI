@@ -631,6 +631,14 @@ private final class PlaybackBenchmark {
         metrics["seekObservedLatencySeconds"] = (phases["seek"] as? [String: Any])?["wallSeconds"]
         metrics["startRestartLatencySeconds"] = (diagnostics["beforeStop"] as? [String: Any])?["startLatencySeconds"]
         metrics["seekRestartLatencySeconds"] = (diagnostics["beforeStop"] as? [String: Any])?["seekLatencySeconds"]
+        if let final = diagnostics["beforeStop"] as? [String: Any] {
+            for key in [
+                "firstVideoEnqueueSeconds",
+                "firstAudioClockAdvanceSeconds"
+            ] {
+                metrics[key] = final[key]
+            }
+        }
 
         let report: [String: Any] = [
             "schemaVersion": 4,
@@ -883,6 +891,10 @@ private final class PlaybackBenchmark {
                 "totalAudioVideoCorrectionSeconds": finite(d.totalAudioVideoCorrectionSeconds),
                 "nativePixelBufferCopies": nullable(d.nativeOutputStatistics?.pixelBufferCopies),
                 "nativeSampleBuildCount": nullable(d.nativeOutputStatistics?.sampleBuildCount),
+                "nativeSamplesEnqueued": nullable(d.nativeOutputStatistics?.enqueuedSamples),
+                "nativeInlineOverlaySamples": nullable(d.nativeOutputStatistics?.inlineOverlaySamples),
+                "firstVideoEnqueueSeconds": finite(d.firstVideoEnqueueSeconds),
+                "firstAudioClockAdvanceSeconds": finite(d.firstAudioClockAdvanceSeconds),
                 "nativeSampleBuildNanoseconds": nullable(d.nativeOutputStatistics?.totalSampleBuildNanoseconds),
                 "startLatencySeconds": finite(d.startLatencySeconds),
                 "seekLatencySeconds": finite(d.seekLatencySeconds),

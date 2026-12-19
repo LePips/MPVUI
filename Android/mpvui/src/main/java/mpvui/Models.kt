@@ -103,6 +103,8 @@ data class PlaybackDiagnostics(
     val spatialAudioAvailable: Boolean? = null, val spatialAudioEnabled: Boolean? = null,
     val renderingPreset: RenderingQuality.Preset? = null,
     val unsupportedFeatures: List<String> = emptyList(),
+    /** Time from native load submission to observed audio clock movement during autoplay. */
+    val firstAudioClockAdvanceSeconds: Double? = null,
 )
 /** Semantic caption text and placement; raw settings preserve unsupported authored extensions. */
 data class TextSubtitleRegion(

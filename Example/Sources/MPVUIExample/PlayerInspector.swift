@@ -102,6 +102,17 @@ struct PlayerInspector: View {
             .prefix(3))
     }
 
+    private var hdr10PlusDelivery: String {
+        switch diagnostics.nativeOutputStatistics?.hdr10PlusDelivery {
+        case .attached: "Attached"
+        case .absent: "Absent"
+        case .invalid: "Invalid"
+        case .pixelsTransformed: "Removed after pixel changes"
+        case .unavailable: "Unsupported by system"
+        case nil: "Unknown"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -499,7 +510,11 @@ struct PlayerInspector: View {
 
                 InspectorRow("Audio / Video Drift", value: milliseconds(diagnostics.audioVideoDriftSeconds))
 
-                InspectorRow("Start Latency", value: milliseconds(diagnostics.startLatencySeconds))
+                InspectorRow("Playback Restart", value: milliseconds(diagnostics.startLatencySeconds))
+
+                InspectorRow("First Video Submission", value: milliseconds(diagnostics.firstVideoEnqueueSeconds))
+
+                InspectorRow("First Audio Clock Advance", value: milliseconds(diagnostics.firstAudioClockAdvanceSeconds))
 
                 InspectorRow("Seek Latency", value: milliseconds(diagnostics.seekLatencySeconds))
 
@@ -515,8 +530,8 @@ struct PlayerInspector: View {
 
                 Text(
                     """
-                    These are player counters and timing estimates. Start and seek latency end at playback restart, not at a measured \
-                    HDMI-visible frame.
+                    Start and seek latency end at mpv playback restart. Video submission measures the handoff to AVFoundation. \
+                    Display presentation can occur later.
                     """
                 )
                 .font(.caption)
@@ -539,6 +554,9 @@ struct PlayerInspector: View {
                 InspectorRow("Native Buffer Copies", value: count(diagnostics.nativeOutputStatistics?.pixelBufferCopies))
 
                 InspectorRow("Native Samples Built", value: count(diagnostics.nativeOutputStatistics?.sampleBuildCount))
+                InspectorRow("Native Samples Submitted", value: count(diagnostics.nativeOutputStatistics?.enqueuedSamples))
+                InspectorRow("Inline Overlay Samples", value: count(diagnostics.nativeOutputStatistics?.inlineOverlaySamples))
+                InspectorRow("HDR10+ Sample Metadata", value: hdr10PlusDelivery)
 
                 InspectorRow(
                     "Last Sample Build",
@@ -656,7 +674,8 @@ struct PlayerInspector: View {
 
     private func featureName(_ feature: MPVVideoFeature) -> String {
         switch feature {
-        case .nativeSubtitles: "ASS / Bitmap Subtitles"
+        case .nativeSubtitles: "Baked Subtitles"
+        case .inlineSubtitles: "Inline ASS / Bitmap Subtitles"
         case .bakedOverlays: "Baked Video Overlays"
         case .zoomAndPan: "Zoom / Pan"
         case .inlineOverlays: "Inline App Overlays"

@@ -125,6 +125,7 @@ enum FFmpegFlags {
         "--enable-demuxer=rtsp",
         "--enable-demuxer=rtp",
         "--enable-demuxer=srt",
+        "--enable-demuxer=sup",
         "--enable-demuxer=webvtt",
         "--enable-demuxer=vc1",
         "--enable-demuxer=wav",

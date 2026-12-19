@@ -62,12 +62,19 @@ struct MPVPlaybackDiagnosticsParsingTests {
     @Test
     func `native statistics and session logs keep unknowns explicit`() {
         let native = MPVPlaybackDiagnosticsParser.nativeStatistics(.map([
+            "enqueue-count": .integer(2),
+            "inline-osd-count": .integer(1),
+            "hdr10plus-state": .integer(1),
             "pixel-buffer-copies": .integer(8),
             "sample-build-count": .integer(3),
             "last-sample-build-ns": .integer(4000),
             "total-sample-build-ns": .integer(19000),
         ]))
 
+        #expect(native?.enqueuedSamples == 2)
+        #expect(native?.inlineOverlaySamples == 1)
+        #expect(native?.hdr10PlusDelivery == .attached)
+        #expect(MPVPlaybackDiagnosticsParser.nativeStatistics(.map(["hdr10plus-state": .integer(99)]))?.hdr10PlusDelivery == nil)
         #expect(native?.pixelBufferCopies == 8)
         #expect(native?.sampleBuildCount == 3)
 

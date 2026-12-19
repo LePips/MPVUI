@@ -5,6 +5,8 @@ import Foundation
 // Collects lifecycle and playback diagnostics and processes native output logs.
 package extension MPVSession {
 
+    static let audioStartupObservationID = UInt64.max - 2
+
     static func nativeOutputRejectionReason(_ log: MPVLogMessage) -> String? {
         let reason = MPVNativeDiagnosticParser.payload(
             log,
@@ -127,6 +129,46 @@ package extension MPVSession {
         }
     }
 
+    // Observe only until the first advance. Querying PTS on every position
+    // change would add a synchronous libmpv round trip throughout playback.
+    func observeAudioStartup() {
+        guard let handle, let nativeLoadStart, !isPaused, audioStartupLoadTime == nil,
+              playbackDiagnostics.audio.output != nil, playbackDiagnostics.firstAudioClockAdvanceSeconds == nil
+        else { return }
+
+        if mpv_observe_property(handle, Self.audioStartupObservationID, "audio-pts", MPV_FORMAT_DOUBLE) >= 0 {
+            audioStartupLoadTime = nativeLoadStart
+        }
+    }
+
+    func cancelAudioStartupObservation() {
+        guard audioStartupLoadTime != nil else { return }
+
+        audioStartupLoadTime = nil
+        initialAudioPTS = nil
+        if let handle {
+            mpv_unobserve_property(handle, Self.audioStartupObservationID)
+        }
+    }
+
+    func observeAudioClock(_ pts: Double?) {
+        guard let audioStartupLoadTime, let handle, isRequestedPlaylistEntryActive,
+              isFileLoaded, !isSeeking, !isPaused, let pts, pts.isFinite
+        else { return }
+        guard let initialAudioPTS else {
+            self.initialAudioPTS = pts
+            return
+        }
+        guard pts > initialAudioPTS else { return }
+
+        let now = mpv_get_time_ns(handle)
+        cancelAudioStartupObservation()
+        guard now >= audioStartupLoadTime else { return }
+
+        playbackDiagnostics.firstAudioClockAdvanceSeconds = Double(now - audioStartupLoadTime) / 1_000_000_000
+        publish(.diagnostics(playbackDiagnostics))
+    }
+
     func setDiagnosticsEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
             guard let self, self.isDiagnosticsEnabled != enabled else { return }
@@ -136,6 +178,9 @@ package extension MPVSession {
 
             if enabled {
                 self.refreshPlaybackDiagnostics()
+            } else {
+                self.cancelAudioStartupObservation()
+                self.nativeLoadStart = nil
             }
 
             self.startDiagnosticsTimer()
@@ -196,8 +241,14 @@ package extension MPVSession {
         result.freshRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["fresh"])
         result.redrawRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["redraw"])
 
-        result.nativeOutputStatistics = videoOutput == .sampleBuffer
-            ? MPVPlaybackDiagnosticsParser.nativeStatistics(getNode("avfoundation-video-statistics")) : nil
+        let statistics = videoOutput == .sampleBuffer ? getNode("avfoundation-video-statistics") : nil
+        result.nativeOutputStatistics = MPVPlaybackDiagnosticsParser.nativeStatistics(statistics)
+        if result.firstVideoEnqueueSeconds == nil, let nativeLoadStart,
+           let enqueued = statistics?.mapValue?["first-enqueue-ns"]?.integerValue,
+           enqueued >= nativeLoadStart, isRequestedPlaylistEntryActive, isFileLoaded, hasPlaybackStarted
+        {
+            result.firstVideoEnqueueSeconds = Double(enqueued - nativeLoadStart) / 1_000_000_000
+        }
 
         let hardwareDecoder = getString("hwdec-current")
         result.decoder = decoderDiagnostics(hardwareDecoder: hardwareDecoder)

@@ -49,7 +49,7 @@ data class RenderingQuality(
 }
 
 /** Shared feature names; availability still reflects each renderer's actual capabilities. */
-enum class VideoFeature { NATIVE_SUBTITLES, BAKED_OVERLAYS, ZOOM_AND_PAN, INLINE_OVERLAYS, PICTURE_IN_PICTURE_SUBTITLES }
+enum class VideoFeature { NATIVE_SUBTITLES, BAKED_OVERLAYS, ZOOM_AND_PAN, INLINE_OVERLAYS, PICTURE_IN_PICTURE_SUBTITLES, INLINE_SUBTITLES }
 
 data class VideoFeatureCapabilities(val backend: VideoOutput? = null, val hasVideo: Boolean = false,
                                     val features: Map<VideoFeature, Capability> = emptyMap()) {

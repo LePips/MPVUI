@@ -1,3 +1,4 @@
+import Foundation
 @testable import MPVCore
 @testable import MPVUI
 import Testing
@@ -49,6 +50,38 @@ struct MPVPiPLifecycleTests {
 
         #expect(!pip.isActive)
     }
+
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    @Test
+    func `stopping PiP releases the last surface and player references safely`() throws {
+        weak var weakPlayer: MPVPlayer?
+        weak var weakSurface: MPVPlatformVideoPlayer?
+        let pip = autoreleasepool {
+            let player = MPVPlayer(configuration: .init(
+                additionalOptions: ["ao": "null"],
+                automaticallyPlays: false,
+                hardwareDecoding: .disabled,
+                videoOutput: .sampleBuffer
+            ))
+            let surface = MPVPlatformVideoPlayer(player: player)
+            weakPlayer = player
+            weakSurface = surface
+            let controller = player.pictureInPicture
+            controller.attach(to: surface)
+            controller.setNativeRendering(true)
+            controller.detach(from: surface)
+            return controller
+        }
+        try #require(weakPlayer != nil)
+        try #require(weakSurface != nil)
+        pip.setNativeRendering(false)
+        #expect(weakPlayer == nil)
+        #expect(weakSurface == nil)
+        #expect(!pip.isSupported)
+        #expect(!pip.isActive)
+        pip.invalidate()
+    }
+    #endif
 
     #if os(macOS)
     @Test

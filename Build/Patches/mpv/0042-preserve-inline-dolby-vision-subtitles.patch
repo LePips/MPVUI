@@ -1,0 +1,23 @@
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -300,6 +300,19 @@
+ 
+ static bool should_composite_into_video(struct priv *p)
+ {
++    // Compositing would invalidate the RPU. Keep the separate inline
++    // layer even with forced composition. PiP only consumes video and
++    // must still report an unsupported composition to the host.
++    if (p->osdLayer && !p->opts->pip_active && p->opts->composite_osd) {
++        // OSD rendering precedes validation of the first video sample.
++        mp_image_t *frame = p->next_image;
++        if (frame && frame->imgfmt == IMGFMT_VIDEOTOOLBOX && frame->planes[3] &&
++            CVBufferGetAttachment((CVPixelBufferRef)frame->planes[3],
++                                  CFSTR("DolbyVisionRPUData"), NULL))
++            return false;
++        if (!frame && p->dovi_validated_state > 0)
++            return false;
++    }
+     return !p->osdLayer || p->opts->composite_osd ||
+            (p->opts->pip_active && p->opts->pip_composite_osd);
+ }
