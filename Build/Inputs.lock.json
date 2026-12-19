@@ -1356,6 +1356,24 @@
           "sha256": "a93eb29d693f704a031a4888f64ca311a440479ca330dc953465bdbce9f34a29"
         },
         {
+          "id": "0039-resume-interrupted-hls",
+          "path": "Build/Patches/mpv/0039-resume-interrupted-hls.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "aab977f11ce30dc9ab1327960f802c049c0d45833ff99960bd1db31fc2f355e0"
+        },
+        {
+          "id": "0040-retry-transient-hls-opens",
+          "path": "Build/Patches/mpv/0040-retry-transient-hls-opens.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "9a6a326495c52bd312bc31b1573adc0ca36219864da8c06937dcd30bd7819e47"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
@@ -1523,6 +1541,15 @@
             "apple"
           ],
           "sha256": "b19db6dbb8bab60b55bd7b8d9f2045afdde958f589c3e5f57694c301d506626b"
+        },
+        {
+          "id": "0018-map-hls-timestamp-resets",
+          "path": "Build/Patches/ffmpeg/0018-map-hls-timestamp-resets.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "d9a794e14f933109027cc7276935219878e9830f3e1b36451adc49111751e9be"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

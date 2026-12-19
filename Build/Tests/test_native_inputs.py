@@ -80,6 +80,8 @@ class NativeInputTests(unittest.TestCase):
                 "0035-stream-callback-lifetime.patch",
                 "0036-refresh-gpu-next-shaders.patch",
                 "0038-audio-level-meter.patch",
+                "0039-resume-interrupted-hls.patch",
+                "0040-retry-transient-hls-opens.patch",
                 "0012-display-untimed-bitmap-subtitles.patch",
                 "0013-open-sap-announcements.patch",
             ],
@@ -98,6 +100,7 @@ class NativeInputTests(unittest.TestCase):
                 "Build/Patches/ffmpeg/0014-preserve-rtmpts-transport.patch",
                 "Build/Patches/ffmpeg/0015-preserve-dash-segment-list-sequence.patch",
                 "Build/Patches/ffmpeg/0016-pad-rtmpe-shared-secret.patch",
+                "Build/Patches/ffmpeg/0018-map-hls-timestamp-resets.patch",
             },
         )
         self.assertTrue(all(path.startswith("Build/Android/Patches/") for path in android_ffmpeg - apple_ffmpeg))

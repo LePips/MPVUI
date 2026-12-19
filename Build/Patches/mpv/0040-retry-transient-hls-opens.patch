@@ -1,0 +1,18 @@
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -193,6 +193,14 @@
+     if (!target_fmt || strcmp(target_fmt, "hls") == 0) {
+         av_dict_set(dict, "reconnect", "1", 0);
+         av_dict_set(dict, "reconnect_delay_max", "7", 0);
++    }
++    // HLS otherwise skips a segment on the first failed open. Let HTTP
++    // retry transient responses and honor Retry-After within the delay cap.
++    if (target_fmt && strcmp(target_fmt, "hls") == 0) {
++        av_dict_set(dict, "reconnect_on_http_error", "429,500,502,503,504", 0);
++        av_dict_set(dict, "reconnect_on_network_error", "1", 0);
++        av_dict_set(dict, "reconnect_max_retries", "2", 0);
++        av_dict_set(dict, "reconnect_delay_total_max", "7", 0);
+     }
+     if (opts->useragent)
+         av_dict_set(dict, "user_agent", opts->useragent, 0);

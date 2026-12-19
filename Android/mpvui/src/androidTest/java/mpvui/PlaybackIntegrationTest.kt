@@ -2255,7 +2255,7 @@ class PlaybackIntegrationTest {
         seekPoints = listOf(2.75 to 2, 3.25 to 0, 4.25 to 1, 5.75 to 2, 6.25 to 0, 8.25 to 2, 0.25 to 0),
     )
 
-    @Test fun hlsReportsEarlyEofWhenSeekingPastResetTimestampsAndRecoversOnReload() = session(
+    @Test fun hlsSeeksAcrossResetTimestampsAndReloadsAContinuousTimeline() = session(
         mapOf("vd" to "h264,-", "ad" to "aac,-", "audio" to "auto"),
     ) { player, activity ->
         val catalog = localMediaCatalog()
@@ -2270,16 +2270,15 @@ class PlaybackIntegrationTest {
             }
             assertContainer(name, "hls", player.state.value)
             assertEquals(9.0, player.state.value.duration, .1)
-            player.seekTo(2.75)
-            await("HLS seeks before the reset") { abs(player.state.value.position - 2.75) < .1 }
-            awaitPrimaryColor(activity, "HLS last picture before reset", 2)
-
-            // The current reader cannot map seeks into a segment whose clock restarted.
-            player.seekTo(3.25)
-            await("the reset timeline ends at the first discontinuity", details = { player.state.value }) {
-                player.state.value.let { it.state == PlaybackState.ENDED && it.position in 2.75..3.01 }
+            val seeks = listOf(7.25 to 1, 2.75 to 2, 3.25 to 0, 4.25 to 1, 5.75 to 2, 6.25 to 0, 8.25 to 2, 0.25 to 0)
+            for ((time, channel) in seeks) {
+                player.seekTo(time)
+                await("HLS maps restarted timestamps to $time", details = { player.state.value }) {
+                    player.state.value.let { it.state == PlaybackState.PAUSED && it.hasVideoFrame && abs(it.position - time) < .1 }
+                }
+                assertNull(player.state.value.error)
+                awaitPrimaryColor(activity, "HLS at $time", channel)
             }
-            assertNull(player.state.value.error)
 
             val previous = player.loadGeneration
             player.load(server.url(standard.getString("file")), autoPlay = false)
@@ -5431,12 +5430,18 @@ class PlaybackIntegrationTest {
             }
 
             open(fixture("$name.mp4"), "mov")
-            val expected = seekTimes.map { time ->
+            val expected = mutableListOf<IntArray>()
+            for (time in seekTimes) {
                 // The edit list trims two pictures that the HLS muxer restores.
                 seek(time - 2 * 1001.0 / 24000)
-                renderedPixels(activity, name)
+                // PixelCopy can still see the preceding buffer when the clock reaches the seek target.
+                lateinit var picture: IntArray
+                await("$name presents a distinct keyframe at $time") {
+                    picture = renderedPixels(activity, name)
+                    expected.isEmpty() || colorDifference(expected.last(), picture) > 2
+                }
+                expected.add(picture)
             }
-            assertTrue("$name has different pictures across its keyframes", expected.zipWithNext().all { (a, b) -> colorDifference(a, b) > 2 })
 
             val playlist = "$name.m3u8"
             val files = listOf(playlist, "$name-init.mp4") + (0..3).map { "$name-0$it.m4s" }

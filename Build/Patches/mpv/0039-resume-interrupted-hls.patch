@@ -1,0 +1,26 @@
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -188,6 +188,12 @@
+         mp_get_config_group(temp, global, &stream_lavf_conf);
+ 
+     // HTTP specific options (other protocols ignore them)
++    // HLS opens its own segments. Give those requests the same partial-read
++    // recovery as direct streams before applying user options.
++    if (!target_fmt || strcmp(target_fmt, "hls") == 0) {
++        av_dict_set(dict, "reconnect", "1", 0);
++        av_dict_set(dict, "reconnect_delay_max", "7", 0);
++    }
+     if (opts->useragent)
+         av_dict_set(dict, "user_agent", opts->useragent, 0);
+     if (opts->cookies_enabled) {
+@@ -411,9 +417,6 @@
+         filename = talloc_asprintf(temp, "https://%.*s", BSTR_P(b_filename));
+     }
+ 
+-    av_dict_set(&dict, "reconnect", "1", 0);
+-    av_dict_set(&dict, "reconnect_delay_max", "7", 0);
+-
+     mp_setup_av_network_options(&dict, NULL, stream->global, stream->log);
+ 
+     AVIOInterruptCB cb = {

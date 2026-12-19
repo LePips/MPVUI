@@ -41,12 +41,19 @@ final class LoopbackMediaServer: @unchecked Sendable {
     private let authorization: String?
     private let redirects: [String: String]
     private let cutoffs: [String: ResponseCutoff]
+    private let unavailableAttempts: [String: Set<Int>]
+    private var attempts: [String: Int] = [:]
     private let versions: [String: [ResourceVersion]]
     private let rawStream: Data?
     private let gopherSelector: String?
     private let socketPath: String?
     private var resources: [String: Data]
+    private var entityTag: String?
+    private var ignoresRanges = false
+    private let recordHeaders: Bool
+    private var requestHeaders: [String: [String]] = [:]
     private var heldFilename: String?
+    private var heldOffset: Int?
     private var heldResponses: [ObjectIdentifier: Data] = [:]
     private var requests: Set<String> = []
     private var rangedRequests: [String: Set<Int>] = [:]
@@ -59,13 +66,20 @@ final class LoopbackMediaServer: @unchecked Sendable {
         queue.sync { receivedConnection }
     }
 
+    var heldResponseCount: Int {
+        queue.sync { heldResponses.count }
+    }
+
     init(
         resources: [String: Data] = [:],
         hold: String? = nil,
+        entityTag: String? = nil,
+        recordHeaders: Bool = false,
         identity: sec_identity_t? = nil,
         authorization: String? = nil,
         redirects: [String: String] = [:],
         cutoffs: [String: ResponseCutoff] = [:],
+        unavailableAttempts: [String: Set<Int>] = [:],
         versions: [String: [ResourceVersion]] = [:],
         rawStream: Data? = nil,
         gopherSelector: String? = nil,
@@ -75,10 +89,13 @@ final class LoopbackMediaServer: @unchecked Sendable {
         self.authorization = authorization
         self.redirects = redirects
         self.cutoffs = cutoffs
+        self.unavailableAttempts = unavailableAttempts
         self.versions = versions
         self.rawStream = rawStream
         self.gopherSelector = gopherSelector
         self.socketPath = socketPath
+        self.entityTag = entityTag
+        self.recordHeaders = recordHeaders
         heldFilename = hold
         let parameters: NWParameters
         if let identity {
@@ -159,6 +176,10 @@ final class LoopbackMediaServer: @unchecked Sendable {
         requestedNames.withLock { requests.contains(filename) }
     }
 
+    func requestCount(_ filename: String) -> Int {
+        requestedNames.withLock { attempts[filename, default: 0] }
+    }
+
     func requestedNonzeroRange(_ filename: String) -> Bool {
         requestedNames.withLock { rangedRequests[filename]?.isEmpty == false }
     }
@@ -177,6 +198,31 @@ final class LoopbackMediaServer: @unchecked Sendable {
 
     func replace(_ filename: String, with bytes: Data) {
         queue.async { [self] in resources[filename] = bytes }
+    }
+
+    func setEntityTag(_ value: String) {
+        queue.sync { entityTag = value }
+    }
+
+    func ignoreRanges() {
+        queue.sync { ignoresRanges = true }
+    }
+
+    func headerValues(_ field: String, for filename: String) -> [String] {
+        queue.sync {
+            requestHeaders[filename, default: []].compactMap { line in
+                guard line.lowercased().hasPrefix(field.lowercased() + ":") else { return nil }
+
+                return line.dropFirst(field.count + 1).trimmingCharacters(in: .whitespaces)
+            }
+        }
+    }
+
+    func holdResponse(_ filename: String, startingAt offset: Int? = nil) {
+        queue.sync {
+            heldFilename = filename
+            heldOffset = offset
+        }
     }
 
     func releaseHeldResponse() {
@@ -202,8 +248,21 @@ final class LoopbackMediaServer: @unchecked Sendable {
             let delimiter = self.gopherSelector == nil ? "\r\n\r\n" : "\r\n"
             if collected.range(of: Data(delimiter.utf8)) != nil {
                 let (filename, data) = self.response(to: collected)
-                if let filename, filename == self.heldFilename {
-                    self.heldResponses[ObjectIdentifier(connection)] = data
+                if let filename, filename == self.heldFilename, let headers = data.range(of: Data(delimiter.utf8)),
+                   self.heldOffset.map({ data[..<headers.lowerBound].range(of: Data("Content-Range: bytes \($0)-".utf8)) != nil }) ?? true
+                {
+                    // Let HLS finish opening a prefetched request. Hold the body
+                    // or, for an interrupted response, the close after its prefix.
+                    let split = self.cutoffs[filename] == nil ? headers.upperBound : data.endIndex
+                    connection.send(content: data[..<split], completion: .idempotent)
+                    let id = ObjectIdentifier(connection)
+                    self.heldResponses[id] = data[split...]
+                    // A cancelled range closes its connection without waiting for the body.
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
+                        if self?.heldResponses.removeValue(forKey: id) != nil {
+                            self?.close(connection)
+                        }
+                    }
                 } else {
                     self.send(data, on: connection)
                 }
@@ -261,9 +320,20 @@ final class LoopbackMediaServer: @unchecked Sendable {
         }
 
         let name = String(path.dropFirst())
+        if recordHeaders {
+            requestHeaders[name, default: []].append(contentsOf: lines.dropFirst())
+        }
+        let count = requestedNames.withLock {
+            attempts[name, default: 0] += 1
+            return attempts[name, default: 0]
+        }
+        if unavailableAttempts[name]?.contains(count) == true {
+            return failure(503, "Service Unavailable")
+        }
         if let target = redirects[name] {
             _ = requestedNames.withLock { requests.insert(name) }
-            let response = "HTTP/1.1 302 Found\r\nLocation: /\(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let location = target.contains("://") || target.hasPrefix("/") ? target : "/" + target
+            let response = "HTTP/1.1 302 Found\r\nLocation: \(location)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             return (name, Data(response.utf8))
         }
         let version = requestedNames.withLock {
@@ -291,7 +361,7 @@ final class LoopbackMediaServer: @unchecked Sendable {
         case "wmsp": "application/x-mms-framed"
         default: "video/mp4"
         }
-        let rangeHeader = lines.first { $0.lowercased().hasPrefix("range:") }
+        let rangeHeader = ignoresRanges ? nil : lines.first { $0.lowercased().hasPrefix("range:") }
         let range = rangeHeader.flatMap {
             MPVHTTPMediaServer.byteRange($0.dropFirst(6).trimmingCharacters(in: .whitespaces), count: asset.count)
         }
@@ -314,7 +384,8 @@ final class LoopbackMediaServer: @unchecked Sendable {
             fields = ""
             body = asset
         }
-        let response = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nAccept-Ranges: bytes\r\n"
+        let tag = entityTag.map { "ETag: \($0)\r\n" } ?? ""
+        let response = "HTTP/1.1 \(status)\r\n\(tag)Content-Type: \(contentType)\r\nAccept-Ranges: bytes\r\n"
             + "Content-Length: \(body.count)\r\n\(fields)Connection: close\r\n\r\n"
         if request[0] == "HEAD" {
             return (name, Data(response.utf8))

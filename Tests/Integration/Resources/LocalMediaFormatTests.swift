@@ -2000,7 +2000,6 @@ struct LocalMediaFormatTests {
             "tls-ca-file": TestPaths.testMedia("tls-loopback.pem").path,
             "cache": "no",
             "network-timeout": "4",
-            "stream-lavf-o": "reconnect=1,reconnect_delay_max=0,reconnect_max_retries=2",
         ])
         defer {
             session.close()
@@ -2057,6 +2056,52 @@ struct LocalMediaFormatTests {
         #expect(server.requestedNonzeroRange(name))
     }
 
+    @Test(arguments: [false, true])
+    func `fragmented HLS resumes across a segment boundary after a pause`(interrupted: Bool) async throws {
+        let stream = try #require(Catalog.load().networkStreams.first { $0.file == "codecs-http-hls-fmp4.m3u8" })
+        let segment = "codecs-http-hls-01.m4s"
+        let resources = try httpResources([stream.file] + stream.parts)
+        let cutoff = try #require(resources[segment]).count / 2
+        let server = try LoopbackMediaServer(
+            resources: resources,
+            hold: segment,
+            identity: loopbackTLSIdentity(),
+            cutoffs: interrupted ? [segment: .init(offset: cutoff, resume: true)] : [:]
+        )
+        defer { server.stop() }
+        // Allow the first one-second fragment to play without probing or
+        // queuing frames from the withheld fragment.
+        let session = try NativePlaybackSession(options: liveStreamingOptions([
+            "vd": "h264,-",
+            "vd-lavc-threads": "1",
+            "ad": "aac,-",
+            "audio": "auto",
+            "demuxer-lavf-analyzeduration": "0.25",
+            "cache-pause-initial": "no",
+            "network-timeout": "10",
+        ], secure: true))
+        defer {
+            server.releaseHeldResponse()
+            session.close()
+        }
+
+        try await session.load(server.start().appendingPathComponent(stream.file))
+        expectFormat("hls", session)
+        try await expectPrimaryColor(0, session)
+        try await eventually("next segment requested while paused") { server.requested(segment) }
+        #expect(session.property("pause")?.boolValue == true)
+        #expect(!server.requestedNonzeroRange(segment))
+        server.releaseHeldResponse()
+        try session.command(["set", "pause", "no"])
+        try await expectPrimaryColor(1, session)
+        try await expectPrimaryColor(2, session)
+        #expect(server.requestedRange(segment, startingAt: cutoff) == interrupted)
+        try await eventually("HLS plays through the last fragment") {
+            session.property("eof-reached")?.boolValue == true
+                && (session.property("time-pos")?.doubleValue ?? 0) > 2.9
+        }
+    }
+
     @Test
     func `live HLS recovers when its next segment is delayed`() async throws {
         try await verifyLiveHLS(secure: false)
@@ -2078,47 +2123,68 @@ struct LocalMediaFormatTests {
     }
 
     @Test
-    func `HLS reports early EOF when seeking past reset timestamps and recovers on reload`()
-        async throws
-    {
-        let catalog = try Catalog.load()
-        let stream = catalog.hlsTimestampResets
-        let standard = catalog.hlsDiscontinuities
-        let server = try LoopbackMediaServer(
-            resources: httpResources([stream.file, standard.file] + stream.parts + standard.parts)
+    func `HLS maps restarted transport timestamps through forward and backward seeks`() async throws {
+        try await verifyNetworkStream(
+            Catalog.load().hlsTimestampResets,
+            secure: false,
+            cycles: 3,
+            seekPoints: [(7.25, 1), (2.75, 2), (3.25, 0), (4.25, 1), (5.75, 2), (6.25, 0), (8.25, 2), (0.25, 0)],
+            cache: false
         )
-        let session = try NativePlaybackSession(options: [
-            "vd": "h264,-",
-            "ad": "aac,-",
-            "audio": "auto",
-        ])
-        defer {
-            session.close()
-            server.stop()
-        }
+    }
 
-        let base = try await server.start()
-        try await session.load(base.appendingPathComponent(stream.file))
-        expectFormat("hls", session)
-        #expect(abs((session.property("duration")?.doubleValue ?? 0) - 9) < 0.1)
+    @Test
+    func `HLS audio and video clocks advance through both timestamp resets`() async throws {
+        let stream = try Catalog.load().hlsTimestampResets
+        let server = try LoopbackMediaServer(resources: httpResources([stream.file] + stream.parts))
+        defer { server.stop() }
+        let session = try NativePlaybackSession(options: ["audio": "auto", "cache": "no"])
+        defer { session.close() }
+        try await session.load(server.start().appendingPathComponent(stream.file))
         try await seek(session, to: 2.75)
-        try await expectPrimaryColor(2, session)
+        try session.command(["set", "pause", "no"])
 
-        // The current reader cannot map seeks into a segment whose clock restarted.
-        try session.command(["seek", "3.25", "absolute+exact"])
-        try await eventually("the reset timeline ends at the first discontinuity") {
+        for marker in [3.0, 6.0] {
+            try await eventually("both clocks cross the discontinuity at \(marker)") {
+                guard let video = session.property("time-pos")?.doubleValue,
+                      let audio = session.property("audio-pts")?.doubleValue
+                else { return false }
+
+                return (marker + 0.15 ... marker + 0.75).contains(video) && abs(video - audio) < 0.2
+            }
+            try await expectPrimaryColor(0, session)
+        }
+        try await eventually("playback reaches the end of the last period") {
             session.property("eof-reached")?.boolValue == true
+                && (session.property("time-pos")?.doubleValue ?? 0) > 8.9
         }
-        let position = try #require(session.property("time-pos")?.doubleValue)
-        #expect((2.75 ... 3.01).contains(position))
+    }
 
-        try session.command(["stop"])
-        try await eventually("the reset HLS item releases its frame") {
-            session.property("video-out-params/w") == nil
+    @Test(arguments: [0, 1, 2])
+    func `HLS retries transient segment opens within the configured budget`(retries: Int) async throws {
+        let stream = try #require(Catalog.load().networkStreams.first { $0.file == "codecs-http-hls-fmp4.m3u8" })
+        let segment = "codecs-http-hls-01.m4s"
+        let server = try LoopbackMediaServer(
+            resources: httpResources([stream.file] + stream.parts),
+            unavailableAttempts: [segment: [1, 2]]
+        )
+        defer { server.stop() }
+        // Disable speculative requests so one open exercises exactly one HTTP retry budget.
+        var options = ["vd": "h264,-", "demuxer-lavf-o": "http_multiple=0"]
+        if retries < 2 {
+            options["stream-lavf-o"] = "reconnect_max_retries=\(retries)"
         }
-        try await session.load(base.appendingPathComponent(standard.file))
-        try await seek(session, to: 4.25)
-        try await expectPrimaryColor(1, session)
+        let session = try NativePlaybackSession(options: options)
+        defer { session.close() }
+        try await session.load(server.start().appendingPathComponent(stream.file))
+        try session.command(["set", "pause", "no"])
+        if retries == 2 {
+            try await expectPrimaryColor(1, session)
+        }
+        try await expectPrimaryColor(2, session)
+        #expect(server.respondedWithError(503))
+        #expect(server.requestCount(segment) == retries + 1)
+        #expect(server.requested(segment) == (retries == 2))
     }
 
     @Test
@@ -3877,7 +3943,8 @@ struct LocalMediaFormatTests {
         _ stream: Stream,
         secure: Bool,
         cycles: Int = 1,
-        seekPoints: [(Double, Int)] = [(2.25, 2), (0.25, 0), (1.25, 1)]
+        seekPoints: [(Double, Int)] = [(2.25, 2), (0.25, 0), (1.25, 1)],
+        cache: Bool = true
     ) async throws {
         let filenames = [stream.file] + stream.parts
         let server = try LoopbackMediaServer(
@@ -3887,6 +3954,9 @@ struct LocalMediaFormatTests {
         defer { server.stop() }
         let url = try await server.start().appendingPathComponent(stream.file)
         var options = ["vd": "h264,-", "ad": "aac,-", "audio": "auto"]
+        if !cache {
+            options["cache"] = "no"
+        }
         if secure {
             options["tls-verify"] = "yes"
             options["tls-ca-file"] = try TestPaths.testMedia("tls-loopback.pem").path
@@ -3899,6 +3969,9 @@ struct LocalMediaFormatTests {
             expectFormat(stream.format, session)
             #expect(session.property("current-tracks/video/decoder")?.stringValue == "h264")
             #expect(session.property("seekable")?.boolValue == true)
+            if cycles > 1 {
+                #expect(abs((session.property("duration")?.doubleValue ?? 0) - Double(3 * cycles)) < 0.1)
+            }
             for (time, channel) in seekPoints {
                 try await seek(session, to: time)
                 try await expectPrimaryColor(channel, session)

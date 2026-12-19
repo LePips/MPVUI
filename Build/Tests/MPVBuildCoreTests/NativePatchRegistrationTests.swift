@@ -53,6 +53,7 @@ struct NativePatchRegistrationTests {
             "Build/Patches/ffmpeg/0014-preserve-rtmpts-transport.patch",
             "Build/Patches/ffmpeg/0015-preserve-dash-segment-list-sequence.patch",
             "Build/Patches/ffmpeg/0016-pad-rtmpe-shared-secret.patch",
+            "Build/Patches/ffmpeg/0018-map-hls-timestamp-resets.patch",
         ])
         #expect(androidPatches.subtracting(applePatches).allSatisfy { $0.hasPrefix("Build/Android/") })
     }

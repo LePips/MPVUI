@@ -1,0 +1,221 @@
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -76,6 +76,9 @@
+ 
+ struct segment {
+     int64_t duration;
++    int64_t playlist_start;
++    int64_t period_shift;
++    int period;
+     int64_t url_offset;
+     int64_t size;
+     char *url;
+@@ -84,6 +87,16 @@
+     uint8_t iv[16];
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
++};
++
++/* MPEG-TS demuxing can read ahead by several segments before delivering
++ * a packet. Index the byte positions seen by the subdemuxer, not the
++ * sequence number of whichever segment happens to be downloading. */
++struct hls_period {
++    int id;
++    int64_t pos;
++    int64_t start;
++    int64_t shift;
+ };
+ 
+ struct rendition;
+@@ -133,6 +146,11 @@
+     int64_t last_seq_no;
+     int m3u8_hold_counters;
+     int64_t cur_seg_offset;
++    int map_periods;
++    struct hls_period *periods;
++    int n_periods;
++    int *stream_period;
++    unsigned n_stream_periods;
+     int64_t last_load_time;
+ 
+     /* Currently active Media Initialization Section */
+@@ -277,6 +295,14 @@
+     pls->n_init_sections = 0;
+ }
+ 
++static void reset_periods(struct playlist *pls)
++{
++    av_freep(&pls->periods);
++    pls->n_periods = 0;
++    av_freep(&pls->stream_period);
++    pls->n_stream_periods = 0;
++}
++
+ static void free_playlist_list(HLSContext *c)
+ {
+     int i;
+@@ -284,6 +310,7 @@
+         struct playlist *pls = c->playlists[i];
+         free_segment_list(pls);
+         free_init_section_list(pls);
++        reset_periods(pls);
+         av_freep(&pls->main_streams);
+         av_freep(&pls->renditions);
+         av_freep(&pls->id3_buf);
+@@ -817,6 +844,8 @@
+                           struct playlist *pls, AVIOContext *in)
+ {
+     int ret = 0, is_segment = 0, is_variant = 0;
++    int period = 0;
++    int64_t playlist_start = 0;
+     int64_t duration = 0;
+     enum KeyType key_type = KEY_NONE;
+     uint8_t iv[16] = "";
+@@ -1011,6 +1040,8 @@
+                                                 "invalid, it will be ignored");
+                 continue;
+             }
++        } else if (!strcmp(line, "#EXT-X-DISCONTINUITY")) {
++            period = pls ? pls->n_segments : 0;
+         } else if (av_strstart(line, "#EXT-X-ENDLIST", &ptr)) {
+             if (pls)
+                 pls->finished = 1;
+@@ -1107,6 +1138,10 @@
+                     duration = 0.001 * AV_TIME_BASE;
+                 }
+                 seg->duration = duration;
++                seg->period = period;
++                seg->period_shift = AV_NOPTS_VALUE;
++                seg->playlist_start = playlist_start;
++                playlist_start = av_sat_add64(playlist_start, duration);
+                 seg->key_type = key_type;
+                 dynarray_add(&pls->segments, &pls->n_segments, seg);
+                 is_segment = 0;
+@@ -1845,6 +1880,20 @@
+             intercept_id3(v, buf, buf_size, &ret);
+         }
+ 
++        /* Keep the landing segment's own EXTINF time when a seek starts
++         * partway through a period. Do this during probing as well. */
++        if (ret > 0 && v->map_periods && seg->period &&
++            (!v->ctx->iformat || !strcmp(v->ctx->iformat->name, "mpegts")) &&
++            (!v->n_periods || v->periods[v->n_periods - 1].id != seg->period)) {
++            struct hls_period *p = av_dynarray2_add((void **)&v->periods,
++                &v->n_periods, sizeof(*p), NULL);
++            if (!p) {
++                reset_periods(v);
++                return AVERROR(ENOMEM);
++            }
++            *p = (struct hls_period){ seg->period, v->pb.pub.pos,
++                                     seg->playlist_start, AV_NOPTS_VALUE };
++        }
+         return ret;
+     }
+     if (ret == 0 && segment_reusable(v->input, seg, next_segment(v))) {
+@@ -2369,6 +2418,8 @@
+ 
+         pls->cur_seq_no = select_cur_seq_no(c, pls);
+         highest_cur_seq_no = FFMAX(highest_cur_seq_no, pls->cur_seq_no);
++        pls->map_periods = pls->finished && pls->type != PLS_TYPE_EVENT &&
++                           pls->segments[pls->n_segments - 1]->period != 0;
+     }
+ 
+     av_dict_set(&c->seg_format_opts, "prefer_hls_mpegts_pts", "1", 0);
+@@ -2450,6 +2501,7 @@
+             pls->pb.pub.buf_end = pls->pb.pub.buf_ptr = pls->pb.pub.buffer;
+             /* Reset the position */
+             pls->pb.pub.pos = 0;
++            reset_periods(pls);
+         }
+ 
+         /*
+@@ -2685,6 +2737,68 @@
+         if (!cur || strcmp(cur->value, e->value))
+             return 1;
+     }
++    return 0;
++}
++
++static int map_ts_period(HLSContext *c, struct playlist *pls)
++{
++    AVPacket *pkt = pls->pkt;
++    unsigned st = pkt->stream_index;
++    struct hls_period *p;
++    int index;
++
++    if (!pls->n_periods || pls->ts_offset == AV_NOPTS_VALUE ||
++        st >= pls->ctx->nb_streams || strcmp(pls->ctx->iformat->name, "mpegts") ||
++        av_cmp_q(get_timebase(pls), MPEG_TIME_BASE_Q))
++        return 0;
++
++    /* Frames split from a PES packet may have no byte position. Inherit
++     * that stream's last interval, even if another stream crossed first. */
++    if (st >= pls->n_stream_periods) {
++        int *streams = av_realloc_array(pls->stream_period, pls->ctx->nb_streams,
++                                        sizeof(*streams));
++        if (!streams)
++            return AVERROR(ENOMEM);
++        pls->stream_period = streams;
++        while (pls->n_stream_periods < pls->ctx->nb_streams)
++            streams[pls->n_stream_periods++] = pls->periods[0].pos == 0;
++    }
++    if (pkt->pos >= 0) {
++        int lo = 0, hi = pls->n_periods;
++        while (lo < hi) {
++            int mid = lo + (hi - lo) / 2;
++            if (pls->periods[mid].pos <= pkt->pos)
++                lo = mid + 1;
++            else
++                hi = mid;
++        }
++        pls->stream_period[st] = lo;
++    }
++
++    index = pls->stream_period[st];
++    if (!index)
++        return 0;
++    p = &pls->periods[index - 1];
++    if (p->shift == AV_NOPTS_VALUE) {
++        struct segment *first = pls->segments[p->id];
++        enum AVMediaType type = pls->ctx->streams[st]->codecpar->codec_type;
++        int64_t start, shift;
++        if (pkt->dts == AV_NOPTS_VALUE ||
++            (type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO))
++            return 0;
++        start = av_sat_add64(av_sat_add64(c->first_timestamp, pls->ts_offset), p->start);
++        start = av_rescale_q_rnd(start, AV_TIME_BASE_Q, MPEG_TIME_BASE_Q, AV_ROUND_UP);
++        shift = av_sat_sub64(start, pkt->dts);
++        /* Discontinuity tags do not imply a clock reset. Allow for normal
++         * decoder lead, rounded EXTINF values and 33-bit MPEG clock wrap. */
++        if (first->period_shift == AV_NOPTS_VALUE || first->playlist_start == p->start)
++            first->period_shift = shift > MPEG_TIME_BASE / 4 && shift < (1LL << 32) ? shift : 0;
++        p->shift = first->period_shift;
++    }
++    if (pkt->dts != AV_NOPTS_VALUE)
++        pkt->dts = av_sat_add64(pkt->dts, p->shift);
++    if (pkt->pts != AV_NOPTS_VALUE)
++        pkt->pts = av_sat_add64(pkt->pts, p->shift);
+     return 0;
+ }
+ 
+@@ -2745,6 +2859,11 @@
+                         }
+                         pls->ts_offset = ts - c->first_timestamp;
+                     }
++                    ret = map_ts_period(c, pls);
++                    if (ret < 0) {
++                        av_packet_unref(pls->pkt);
++                        return ret;
++                    }
+                 }
+ 
+                 seg = current_segment(pls);
+@@ -2948,6 +3067,7 @@
+         pb->buf_end = pb->buf_ptr = pb->buffer;
+         /* Reset the pos, to let the mpegts/mov demuxer know we've seeked. */
+         pb->pos = 0;
++        reset_periods(pls);
+         /* Flush the packet queue of the subdemuxer. */
+         if (pls->ctx) {
+             ff_read_frame_flush(pls->ctx);
