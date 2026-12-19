@@ -146,6 +146,7 @@ package extension MPVSession {
             self.latestSnapshot.isMuted = previousSnapshot.isMuted
             self.latestSnapshot.playbackRate = previousSnapshot.playbackRate
             self.playbackDiagnostics = MPVPlaybackDiagnostics()
+            self.stallTracker = MPVStallTracker()
             self.requestedLoadUptime = DispatchTime.now().uptimeNanoseconds
             self.dolbyVisionResolver.reset()
             self.videoToolboxSessionUsesHardware = nil
@@ -256,6 +257,9 @@ package extension MPVSession {
 
             self.isDisplaySwitchInProgress = switching
             self.applyDisplayPause()
+            if self.playbackRequestIsActive {
+                self.refreshState()
+            }
         }
     }
 
@@ -457,7 +461,9 @@ package extension MPVSession {
             return
         }
 
-        applyBufferingPolicy(initial: true)
+        adaptiveReadAhead = MPVAdaptiveReadAhead()
+        hlsAdaptation = MPVHLSAdaptation()
+        applyBufferingPolicy(.initial)
         if isWaitingForDisplayPreparation {
             if renderTarget != nil, Self.requiresVideoSurface(tracks: getNode("track-list"), selection: selection) {
                 // Continue decoding while the clock is held so Dolby Vision and

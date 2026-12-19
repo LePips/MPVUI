@@ -451,7 +451,13 @@ package extension MPVSession {
         if handle != nil, playbackRequestIsActive {
             // Release video while keeping audio playback running.
             if let selection = getString("vid") {
-                desiredProperties["vid"] = selection
+                if configuration.cache.adaptsHLSBitrate, latestSnapshot.mediaInformation.container == "hls",
+                   requestedVideoSelection == "auto"
+                {
+                    hlsAdaptation.detachedVideoID = selection
+                } else {
+                    desiredProperties["vid"] = selection
+                }
             }
 
             var status: Int32 = 0
@@ -523,7 +529,13 @@ package extension MPVSession {
                 context: "Enable video output"
             )
 
-            try check(setPropertyImmediately("vid", to: requestedVideoSelection), context: "Restore video selection")
+            let selection = requestedVideoSelection
+            if !needsSourceLoad, selection == "auto", let variant = hlsAdaptation.detachedVideoID {
+                try check(setPropertyImmediately("file-local-options/vid", to: variant), context: "Restore HLS video")
+            } else {
+                try check(setPropertyImmediately("vid", to: selection), context: "Restore video selection")
+            }
+            hlsAdaptation.detachedVideoID = nil
 
             if !needsSourceLoad,
                getInt64("current-tracks/video/id") != nil,

@@ -154,6 +154,7 @@ internal object CoreWire {
             isExternal = r.flag("isExternal") ?: false,
             subtitleRole = r.enumeration<SubtitleRole>("subtitleRole"),
             requiresSubtitleRenderer = r.flag("requiresSubtitleRenderer") ?: false,
+            hlsBitrate = r.number("hlsBitrate")?.toLong(),
         )
     }
     private fun chapter(value: Any?): Chapter {
@@ -227,6 +228,8 @@ internal object CoreWire {
         val r = Record(value)
         return BufferStatus(
             isBuffering = r.flag("isBuffering") ?: false,
+            waitingForCache = r.flag("waitingForCache") ?: false,
+            waitingForAudioOutput = r.flag("waitingForAudioOutput") ?: false,
             progress = r.number("progress")?.toDouble() ?: 0.0,
             secondsBufferedAhead = r.number("secondsBufferedAhead")?.toDouble() ?: 0.0,
             bufferedEnd = r.number("bufferedEnd")?.toDouble(),
@@ -245,7 +248,20 @@ internal object CoreWire {
     }
     private fun playbackDiagnostics(value: Any?): PlaybackDiagnostics {
         val r = Record(value)
+        val stalls = Record(r.value("stalls"))
+        fun intervals(key: String): StallIntervals {
+            val record = Record(stalls.value(key))
+            return StallIntervals(
+                count = record.number("count")?.toLong() ?: 0,
+                durationSeconds = record.number("durationSeconds")?.toDouble() ?: 0.0,
+            )
+        }
         return PlaybackDiagnostics(
+            stalls = PlaybackStalls(
+                intervals("total"), intervals("cache"), intervals("audioOutput"),
+                resumedCount = stalls.number("resumedCount")?.toLong() ?: 0,
+                failedCount = stalls.number("failedCount")?.toLong() ?: 0,
+            ),
             videoCodec = r.text("videoCodec"),
             audioCodec = r.text("audioCodec"),
             hardwareDecoder = r.text("hardwareDecoder"),

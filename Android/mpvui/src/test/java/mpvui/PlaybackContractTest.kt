@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackContractTest {
+    @Test fun snapshotsPreserveOverlappingWaitsAndIndependentStallTotals() {
+        val snapshot = CoreWire.snapshot(CoreWire.encode(mapOf(
+            "state" to "BUFFERING", "loadGeneration" to 7L,
+            "buffer" to mapOf("isBuffering" to true, "waitingForCache" to true, "waitingForAudioOutput" to true),
+            "diagnostics" to mapOf("firstAudioClockAdvanceSeconds" to 0.32, "stalls" to mapOf(
+                "resumedCount" to 1L,
+                "total" to mapOf("count" to 1L, "durationSeconds" to 5.0),
+                "cache" to mapOf("count" to 1L, "durationSeconds" to 4.5),
+                "audioOutput" to mapOf("count" to 2L, "durationSeconds" to 1.25),
+            )),
+        )))
+        assertTrue(snapshot.buffer.waitingForCache && snapshot.buffer.waitingForAudioOutput)
+        assertEquals(0.32, snapshot.diagnostics.firstAudioClockAdvanceSeconds!!, 0.0001)
+        assertEquals(PlaybackStalls(StallIntervals(1, 5.0), StallIntervals(1, 4.5), StallIntervals(2, 1.25), resumedCount = 1),
+            snapshot.diagnostics.stalls)
+    }
     @Test fun typedRecordPreservesUnicodeExactIntegersUnknownsAndNestedCollections() {
         val input = mapOf("text" to "日本語 🎬 \"quotes\"\nnext line", "integer" to 9007199254740993L,
             "nested" to listOf(null, false, 37.25, mapOf("empty" to "")))

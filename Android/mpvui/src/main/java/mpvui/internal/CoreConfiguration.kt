@@ -22,7 +22,12 @@ internal fun PlayerConfiguration.coreRecord(context: Context): ByteArray {
         "nativeVideoFeaturePolicy" to if (nativeVideoFeaturePolicy == NativeVideoFeaturePolicy.PREFER_FEATURES) "preferFeatures" else "preserveDolbyVision",
         "hdrPolicy" to hdrPolicy.name.lowercase(), "logLevel" to logLevel.mpvName,
         "additionalOptions" to options,
-        "cache" to mapOf("mode" to cache.mode.mpvName, "maximumBytes" to cache.maximumBytes, "maximumBackBytes" to cache.maximumBackBytes),
+        "rebufferSeconds" to rebufferSeconds,
+        "cache" to mapOf(
+            "mode" to cache.mode.mpvName, "maximumBytes" to cache.maximumBytes, "maximumBackBytes" to cache.maximumBackBytes,
+            "adaptsHLSBitrate" to cache.adaptsHLSBitrate,
+            "seekBufferSeconds" to cache.seekBufferSeconds, "maximumAdaptiveReadAheadSeconds" to cache.maximumAdaptiveReadAheadSeconds,
+        ),
         "deinterlace" to mapOf("mode" to deinterlace.mode.name.lowercase(), "algorithm" to deinterlace.algorithm.name.lowercase(),
             "fieldOrder" to deinterlace.fieldOrder.mpvName, "analyzeFieldOrder" to deinterlace.analyzeFieldOrder),
         "rendering" to mapOf(

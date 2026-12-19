@@ -6,8 +6,13 @@ package extension MPVSession {
     static let automaticPlaybackPolicyOptions: Set<String> = [
         "hr-seek-demuxer-offset",
         "cache-pause-wait",
+        "cache-secs",
+        "hls-bitrate",
+        "demuxer-readahead-secs",
         "cache-pause-initial",
     ]
+
+    static let fileLocalSelectionOptions: Set<String> = ["vid", "video", "aid", "audio"]
 
     func playbackPolicyOverride(for name: String) -> String? {
         if fileLocalPlaybackPolicyOverrides.contains(name) {
@@ -31,6 +36,15 @@ package extension MPVSession {
     /// A later file-local change must not replace the value restored on reload.
     func recordPlaybackPolicyMutation(_ property: String) {
         let name = MPVOptionOwnership.normalizedProperty(property)
+        if Self.fileLocalSelectionOptions.contains(name) {
+            let video = name == "vid" || name == "video"
+            let key = video ? "vid" : "aid"
+            fileLocalPlaybackPolicyOverrides.subtract(video ? ["vid", "video"] : ["aid", "audio"])
+            if property.hasPrefix("file-local-options/"), getString("options/\(key)") != "auto" {
+                fileLocalPlaybackPolicyOverrides.insert(key)
+            }
+            return
+        }
         guard Self.automaticPlaybackPolicyOptions.contains(name) else { return }
 
         if property.hasPrefix("file-local-options/") {
@@ -43,7 +57,7 @@ package extension MPVSession {
 
     func resetFileLocalPlaybackPolicyOverrides() {
         fileLocalPlaybackPolicyOverrides.removeAll()
-        for name in Self.automaticPlaybackPolicyOptions {
+        for name in Self.automaticPlaybackPolicyOptions.union(Self.fileLocalSelectionOptions) {
             desiredProperties.removeValue(forKey: "file-local-options/\(name)")
         }
     }

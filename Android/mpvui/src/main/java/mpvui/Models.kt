@@ -30,6 +30,8 @@ data class MediaTrack(
     val codec: String? = null, val isSelected: Boolean = false, val isDefault: Boolean = false,
     val isForced: Boolean = false, val isExternal: Boolean = false, val subtitleRole: SubtitleRole? = null,
     val requiresSubtitleRenderer: Boolean = id.type == TrackType.SUBTITLE,
+    /** Advertised HLS bandwidth in bits per second. */
+    val hlsBitrate: Long? = null,
 ) {
     /** The native identifier within this track's category. */
     val mpvId: Int get() = id.mpvId
@@ -85,6 +87,15 @@ data class BufferStatus(
     val isBuffering: Boolean = false, val progress: Double = 0.0, val secondsBufferedAhead: Double = 0.0,
     val bufferedEnd: Double? = null, val bytesAhead: Long = 0, val totalBytes: Long? = null,
     val inputRate: Long = 0, val seekableRanges: List<BufferRange> = emptyList(),
+    val waitingForCache: Boolean = false, val waitingForAudioOutput: Boolean = false,
+)
+/** Observed interruptions after playback starts, excluding pauses and seeks. */
+data class StallIntervals(val count: Long = 0, val durationSeconds: Double = 0.0)
+/** Concurrent waits count once in the total and once in each contributing category. */
+data class PlaybackStalls(
+    val total: StallIntervals = StallIntervals(), val cache: StallIntervals = StallIntervals(),
+    val audioOutput: StallIntervals = StallIntervals(),
+    val resumedCount: Long = 0, val failedCount: Long = 0,
 )
 data class RenderPass(val name: String, val averageNanoseconds: Long?)
 data class PlaybackDiagnostics(
@@ -103,6 +114,7 @@ data class PlaybackDiagnostics(
     val spatialAudioAvailable: Boolean? = null, val spatialAudioEnabled: Boolean? = null,
     val renderingPreset: RenderingQuality.Preset? = null,
     val unsupportedFeatures: List<String> = emptyList(),
+    val stalls: PlaybackStalls = PlaybackStalls(),
     /** Time from native load submission to observed audio clock movement during autoplay. */
     val firstAudioClockAdvanceSeconds: Double? = null,
 )
@@ -165,6 +177,8 @@ data class PlayerConfiguration(
      * Applies to native output with [HDRPolicy.AUTOMATIC]; GPU output is SDR.
      */
     val desiredHDRHeadroom: Float = 0f,
+    /** Recovery target after a cache stall. Null follows initialBufferSeconds. */
+    val rebufferSeconds: Double? = null,
 ) {
     init {
         require(desiredHDRHeadroom.isFinite() && (desiredHDRHeadroom == 0f || desiredHDRHeadroom in 1f..10000f)) {

@@ -70,7 +70,10 @@ public func coreSessionCreate(_ configuration: UnsafePointer<MPVCoreConfiguratio
         cache: .init(
             mode: setting(MPVCacheConfiguration.Mode.self, "mode", in: cache) ?? .automatic,
             maximumBytes: cache["maximumBytes"]?.int ?? 64 * 1024 * 1024,
-            maximumBackBytes: cache["maximumBackBytes"]?.int ?? 16 * 1024 * 1024
+            maximumBackBytes: cache["maximumBackBytes"]?.int ?? 16 * 1024 * 1024,
+            seekBufferDuration: cache["seekBufferSeconds"]?.double.flatMap(Duration.init(mpvSeconds:)),
+            maximumAdaptiveReadAhead: cache["maximumAdaptiveReadAheadSeconds"]?.double.flatMap(Duration.init(mpvSeconds:)),
+            adaptsHLSBitrate: cache["adaptsHLSBitrate"]?.bool ?? false
         ),
         deinterlace: .init(
             algorithm: setting(MPVDeinterlacePolicy.Algorithm.self, "algorithm", in: deinterlace) ??
@@ -96,8 +99,7 @@ public func coreSessionCreate(_ configuration: UnsafePointer<MPVCoreConfiguratio
             in: fields
         ) ?? .preserveDolbyVision,
         playbackRate: fields["playbackRate"]?.double ?? value.playback_rate,
-        // The Android API requests one buffering duration for both phases.
-        rebufferDuration: fields["initialBufferSeconds"]?.double
+        rebufferDuration: (fields["rebufferSeconds"]?.double ?? fields["initialBufferSeconds"]?.double)
             .flatMap(Duration.init(mpvSeconds:)) ?? initialBuffer,
         renderingQuality: .init(
             antiringing: render["antiringing"]?.double,

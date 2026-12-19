@@ -191,6 +191,11 @@ struct PlayerInspector: View {
     private var bufferSection: some View {
         Section("Buffer") {
             InspectorRow("Buffering", value: yesNo(player.bufferStatus.isBuffering))
+            InspectorRow("Waiting for Input", value: yesNo(player.bufferStatus.waitReasons.contains(.cache)))
+            InspectorRow("Waiting for Audio", value: yesNo(player.bufferStatus.waitReasons.contains(.audioOutput)))
+            InspectorRow("Playback Stalls", value: intervals(diagnostics.stalls.total))
+            InspectorRow("Input Stalls", value: intervals(diagnostics.stalls.cache))
+            InspectorRow("Audio Stalls", value: intervals(diagnostics.stalls.audioOutput))
 
             InspectorRow(
                 "Resume Progress",
@@ -670,6 +675,10 @@ struct PlayerInspector: View {
         }
 
         return String(profile) + (profile == 8 ? " · subtype unknown" : "")
+    }
+
+    private func intervals(_ value: MPVPlaybackStalls.Intervals) -> String {
+        "\(value.count) · \(ExampleDisplayFormat.decimal(value.duration, suffix: "s"))"
     }
 
     private func featureName(_ feature: MPVVideoFeature) -> String {

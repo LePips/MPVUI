@@ -8,6 +8,30 @@ import Testing
 @MainActor
 struct MPVBufferingPolicyTests {
 
+    @Test
+    func `global read ahead and bitrate survive local changes`() async throws {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null", "vid": "no"])) { _ in }
+        defer { engine.shutdownSynchronously() }
+        for generation in UInt64(1) ... 2 {
+            engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: generation)
+            try await eventually("the replacement applies explicit options") {
+                engine.queue.sync { engine.currentGeneration == generation && engine.hasPlaybackStarted }
+            }
+            engine.queue.sync {
+                if generation == 1 {
+                    engine.setPropertyImmediatelyOrDefer("file-local-options/demuxer-readahead-secs", to: "4")
+                    engine.setPropertyImmediatelyOrDefer("file-local-options/hls-bitrate", to: "300000")
+                    #expect(engine.getDouble("demuxer-readahead-secs") == 4)
+                    #expect(engine.getInt64("hls-bitrate") == 300_000)
+                    engine.setPropertyImmediatelyOrDefer("demuxer-readahead-secs", to: "17")
+                    engine.setPropertyImmediatelyOrDefer("hls-bitrate", to: "500000")
+                }
+                #expect(engine.getDouble("demuxer-readahead-secs") == 17)
+                #expect(engine.getInt64("hls-bitrate") == 500_000)
+            }
+        }
+    }
+
     @Test(arguments: [false, true], [Duration.zero, .seconds(1)])
     func `initial cache pause retains startup target until filled`(paused: Bool, initial: Duration) async throws {
         let bytesPerSecond: Int64 = 48000 * 2 * 2
@@ -21,7 +45,7 @@ struct MPVBufferingPolicyTests {
                 "demuxer-rawaudio-rate": "48000",
             ],
             automaticallyPlays: !paused,
-            cache: .init(mode: .enabled),
+            cache: .init(mode: .enabled, seekBufferDuration: .seconds(1.5)),
             initialBufferDuration: initial,
             rebufferDuration: .milliseconds(250)
         )) { _ in }
@@ -71,12 +95,64 @@ struct MPVBufferingPolicyTests {
             engine.queue.sync { #expect(engine.isPaused == paused) }
 
             engine.seek(to: .seconds(30))
-            try await eventually("uncached seek fills the independent recovery target") {
+            try await eventually("uncached seek starts with its own fill target", pollInterval: .milliseconds(5)) {
+                engine.queue.sync {
+                    engine.getDouble("cache-pause-wait") == 1.5 && engine.getFlag("paused-for-cache") == true
+                }
+            }
+            try await eventually("uncached seek restores the recovery target after filling") {
                 engine.queue.sync {
                     !engine.isSeeking && engine.getFlag("paused-for-cache") == false
                         && abs(engine.lastPosition.seconds - 30) < 0.2
                         && engine.getDouble("cache-pause-wait") == 0.25
                 }
+            }
+            let stalls = engine.snapshot.diagnostics.stalls.total.count
+            #expect(stalls == 0)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func `adaptive read ahead only responds to cache stalls and respects native overrides`(global: Bool) async throws {
+        let engine = MPVSession(configuration: .init(
+            additionalOptions: ["ao": "null", "vid": "no"],
+            automaticallyPlays: false,
+            cache: .init(mode: .enabled, maximumAdaptiveReadAhead: .seconds(30))
+        )) { _ in }
+        defer { engine.shutdownSynchronously() }
+        for generation in UInt64(1) ... 2 {
+            engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: generation)
+            try await eventually("adaptive source ready") {
+                engine.queue.sync { engine.currentGeneration == generation && engine.hasPlaybackStarted }
+            }
+            engine.queue.sync {
+                // Drive the observed native wait signals in a deterministic order.
+                engine.isPaused = false
+                engine.refreshState()
+                if global && generation == 2 {
+                    #expect(engine.getDouble("cache-secs") == 6)
+                    engine.isPaused = true
+                    return
+                }
+                #expect(engine.getDouble("cache-secs") == 10)
+                engine.isWaitingForAudioOutput = true
+                engine.refreshState()
+                #expect(engine.getDouble("cache-secs") == 10)
+                engine.isPausedForCache = true
+                engine.refreshState()
+                #expect(engine.getDouble("cache-secs") == 15)
+                engine.isWaitingForAudioOutput = false
+                engine.refreshState()
+                #expect(engine.getDouble("cache-secs") == 15)
+                engine.isPausedForCache = false
+                engine.refreshState()
+                engine.setPropertyImmediatelyOrDefer(global ? "cache-secs" : "file-local-options/cache-secs", to: "6")
+                engine.isPausedForCache = true
+                engine.refreshState()
+                #expect(engine.getDouble("cache-secs") == 6)
+                engine.isPaused = true
+                engine.isPausedForCache = false
+                engine.refreshState()
             }
         }
     }
@@ -198,8 +274,8 @@ struct MPVBufferingPolicyTests {
         }
 
         engine.queue.sync {
-            for initial in [true, false] {
-                engine.applyBufferingPolicy(initial: initial)
+            for phase in [MPVSession.BufferingPhase.initial, .seek, .playback] {
+                engine.applyBufferingPolicy(phase)
                 #expect(engine.getDouble("cache-pause-wait") == 4)
                 #expect(engine.getFlag("cache-pause-initial") == false)
             }

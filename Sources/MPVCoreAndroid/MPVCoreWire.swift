@@ -487,6 +487,7 @@ extension CoreValue {
                         "clientID": .value(track.clientID),
                         "sourceStreamIndex": .value(track.sourceStreamIndex),
                         "sourceID": .value(track.sourceID),
+                        "hlsBitrate": .value(track.hlsBitrate),
                         "isHearingImpaired": .flag(track.isHearingImpaired),
                         "isVisualImpaired": .flag(track.isVisualImpaired),
                         "isCommentary": .flag(track.isCommentary),
@@ -515,6 +516,8 @@ extension CoreValue {
         result["buffer"] = .record(
             [
                 "isBuffering": .flag(buffer.isBuffering),
+                "waitingForCache": .flag(buffer.waitReasons.contains(.cache)),
+                "waitingForAudioOutput": .flag(buffer.waitReasons.contains(.audioOutput)),
                 "progress": .number(buffer.progress),
                 "secondsBufferedAhead": .number(buffer.bufferedDurationAhead.seconds),
                 "bufferedEnd": .value(buffer.bufferedEnd?.seconds),
@@ -576,8 +579,19 @@ extension CoreValue {
             ]
         )
 
+        func intervals(_ value: MPVPlaybackStalls.Intervals) -> CoreValue {
+            .record(["count": .value(value.count), "durationSeconds": .number(value.duration.seconds)])
+        }
+
         result["diagnostics"] = .record(
             [
+                "stalls": .record([
+                    "resumedCount": .value(diagnostics.stalls.resumedCount),
+                    "failedCount": .value(diagnostics.stalls.failedCount),
+                    "total": intervals(diagnostics.stalls.total),
+                    "cache": intervals(diagnostics.stalls.cache),
+                    "audioOutput": intervals(diagnostics.stalls.audioOutput)
+                ]),
                 "videoCodec": .value(media.videoCodec),
                 "audioCodec": .value(media.audioCodec),
                 "hardwareDecoder": .value(media.hardwareDecoder),

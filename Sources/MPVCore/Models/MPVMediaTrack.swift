@@ -18,6 +18,9 @@ public struct MPVMediaTrack: Hashable, Sendable {
     /// The codec name reported by mpv, when present.
     public let codec: String?
 
+    /// Advertised HLS variant bandwidth in bits per second, when reported by mpv.
+    public let hlsBitrate: Int64?
+
     /// Whether mpv has selected this track.
     public let isSelected: Bool
 
@@ -89,13 +92,15 @@ public struct MPVMediaTrack: Hashable, Sendable {
         isHearingImpaired: Bool = false,
         isVisualImpaired: Bool = false,
         isCommentary: Bool = false,
-        isStillImage: Bool = false
+        isStillImage: Bool = false,
+        hlsBitrate: Int64? = nil
     ) {
         mpvID = id
         self.type = type
         self.title = title
         self.language = language
         self.codec = codec
+        self.hlsBitrate = hlsBitrate.flatMap { $0 > 0 ? $0 : nil }
         self.isSelected = isSelected
         self.subtitleRole = type == .subtitle && isSelected ? subtitleRole : nil
         self.isDefault = isDefault

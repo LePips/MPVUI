@@ -228,6 +228,8 @@ package extension MPVSession {
 
             if deferredPlaylistEndStatus != nil {
                 deferredPlaylistEndStatus = nil
+                // mpv advances between children without submitting a new loadfile.
+                resetFileLocalPlaybackPolicyOverrides()
                 nativeLoadStart = nil
                 seeks.reset(throwing: MPVPlayerError.seekUnavailable)
                 cancelExternalTrackRequests()
@@ -262,7 +264,7 @@ package extension MPVSession {
             isIdle = false
             refreshTiming()
             prepareSeeksAfterLoad()
-            refreshAudioOutputWait()
+            refreshBufferWaits()
             refreshBuffer()
             refreshAudioState()
             refreshMediaInformation()
@@ -308,8 +310,11 @@ package extension MPVSession {
             isSeeking = false
             isIdle = false
             hasPlaybackStarted = true
-            refreshAudioOutputWait()
-            completeInitialBufferingIfReady()
+            if bufferingPhase == .seek, seeks.inFlight?.sawSeek == true {
+                bufferingPhase = .seekRefill
+            }
+            refreshBufferWaits()
+            completeBufferingIfReady()
 
             if checkAndroidVideoPresentation() {
                 return
@@ -427,6 +432,7 @@ package extension MPVSession {
             nativeLoadStart = nil
             cancelSubtitleQueries()
             seeks.reset(throwing: MPVPlayerError.eventQueueOverflow)
+            retireSeekBuffering()
             // Native command replies have reserved queue slots even during overflow.
             cancelExternalTrackRequests()
 
@@ -542,7 +548,7 @@ package extension MPVSession {
 
         case "paused-for-cache":
             let pausedForCache = copiedNode?.boolValue ?? getFlag(name) ?? isPausedForCache
-            completeInitialBufferingIfReady()
+            completeBufferingIfReady()
             guard pausedForCache != isPausedForCache else { return }
 
             flushPropertySnapshots()

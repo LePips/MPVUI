@@ -278,8 +278,15 @@ package extension MPVSession {
         case .absolute: ["seek", Self.format(destination.position), destination.precision.absoluteFlag]
         case let .relative(offset): ["seek", Self.format(offset), destination.precision.relativeFlag]
         }
+        let previousPhase = bufferingPhase
+        if hasPlaybackStarted, configuration.cache.seekBufferDuration != nil {
+            applyBufferingPolicy(.seek)
+        }
         let status = runCommand(arguments)
         guard status >= 0 else {
+            if previousPhase != bufferingPhase {
+                applyBufferingPolicy(previousPhase)
+            }
             seeks.consumeQueued()
             if seeks.waiter != nil {
                 let error = MPVPlayerError.seekFailed(code: status, message: mpvErrorMessage(status))

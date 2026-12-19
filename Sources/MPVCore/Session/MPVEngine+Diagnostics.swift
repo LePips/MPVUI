@@ -216,6 +216,7 @@ package extension MPVSession {
         lifecycleDiagnostics.engineActivity.diagnosticsSnapshots &+= 1
 
         var result = playbackDiagnostics
+        result.stalls = stallTracker.snapshot()
 
         result.audio = MPVAudioStatusParser.parse(
             output: getString("current-ao"),

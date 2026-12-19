@@ -392,6 +392,7 @@ public final class MPVPlayer {
         isPaused = true
         position = .zero
         hasPlaybackFrame = false
+        bufferStatus = .empty
         playbackEvents.reset(makePlaybackSnapshot())
 
         if isTextSubtitleInterceptionEnabled {

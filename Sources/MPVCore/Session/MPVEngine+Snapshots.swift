@@ -3,11 +3,16 @@ import Foundation
 // Builds playback and media snapshots and publishes generation-tagged updates.
 package extension MPVSession {
 
-    private var isBuffering: Bool {
-        guard fatalPlaybackError == nil, !didReachEnd else { return false }
+    private var bufferWaitReasons: MPVBufferStatus.WaitReasons {
+        guard fatalPlaybackError == nil, !didReachEnd else { return [] }
 
-        return isPausedForCache || (isWaitingForAudioOutput && playbackRequestIsActive && isFileLoaded
-            && !isPaused && !isSeeking && !isLoading && !isWaitingForDisplayPreparation)
+        var reasons: MPVBufferStatus.WaitReasons = isPausedForCache ? .cache : []
+        if isWaitingForAudioOutput, playbackRequestIsActive, isFileLoaded,
+           !isPaused, !isSeeking, !isLoading, !isPlaybackHeldForDisplay
+        {
+            reasons.insert(.audioOutput)
+        }
+        return reasons
     }
 
     static func resolvedPresentationFallback(
@@ -118,7 +123,8 @@ package extension MPVSession {
                 isHearingImpaired: track["hearing-impaired"]?.boolValue ?? false,
                 isVisualImpaired: track["visual-impaired"]?.boolValue ?? false,
                 isCommentary: track["commentary"]?.boolValue ?? false,
-                isStillImage: track["albumart"]?.boolValue == true || track["image"]?.boolValue == true
+                isStillImage: track["albumart"]?.boolValue == true || track["image"]?.boolValue == true,
+                hlsBitrate: track["hls-bitrate"]?.integerValue
             )
         } ?? []
     }
@@ -171,14 +177,16 @@ package extension MPVSession {
         return (value * 1000).rounded() / 1000
     }
 
-    func refreshAudioOutputWait() {
+    func refreshBufferWaits() {
+        isPausedForCache = getFlag("paused-for-cache") ?? isPausedForCache
         #if canImport(Darwin)
         isWaitingForAudioOutput = getFlag("audio-output-waiting") ?? false
         #endif
     }
 
     func refreshAll() {
-        refreshAudioOutputWait()
+        refreshBufferWaits()
+        completeBufferingIfReady()
         refreshTiming()
         refreshBuffer()
         refreshAudioState()
@@ -197,7 +205,7 @@ package extension MPVSession {
                 .loading
             } else if isSeeking {
                 .seeking
-            } else if isBuffering {
+            } else if !bufferWaitReasons.isEmpty {
                 .buffering
             } else if isIdle, !isFileLoaded {
                 sourceURL == nil ? .idle : .stopped
@@ -226,9 +234,10 @@ package extension MPVSession {
             seekUptime = nil
         }
 
-        if latestSnapshot.buffer.isBuffering != isBuffering {
+        if latestSnapshot.buffer.waitReasons != bufferWaitReasons {
             refreshBuffer()
         }
+        updateStalls(state)
 
         if lastPublishedPaused != isPaused {
             lastPublishedPaused = isPaused
@@ -282,7 +291,7 @@ package extension MPVSession {
         publish(
             .buffer(
                 MPVBufferStatus(
-                    isBuffering: isBuffering,
+                    waitReasons: bufferWaitReasons,
                     progress: resumeProgress,
                     bufferedDurationAhead: (cache["cache-duration"]?.doubleValue
                         ?? getDouble("demuxer-cache-duration")).flatMap(Duration.init(mpvSeconds:))
@@ -297,6 +306,10 @@ package extension MPVSession {
                 )
             )
         )
+        if lastState == .playing, !isPaused, !isSeeking, !isPlaybackHeldForDisplay, bufferWaitReasons.isEmpty {
+            updateReadAhead(state: .playing, sample: latestSnapshot.buffer)
+            updateHLSRendition(state: .playing, newCacheStall: false)
+        }
     }
 
     func refreshAudioState() {
@@ -466,6 +479,7 @@ package extension MPVSession {
         if latestSnapshot.buffer.isBuffering {
             refreshBuffer()
         }
+        updateStalls(lastState)
 
         let update = MPVEngineUpdate.error(error, fatal: true)
 
@@ -498,5 +512,20 @@ package extension MPVSession {
                 )
             )
         )
+    }
+
+    private func updateStalls(_ state: MPVPlaybackState) {
+        let intentionalHold = !state.isTerminal && (isPaused || isPlaybackHeldForDisplay)
+        let effectiveState: MPVPlaybackState = intentionalHold ? .paused : state
+        let changed = stallTracker.update(state: effectiveState, reasons: bufferWaitReasons)
+        let newCacheStall = changed && stallTracker.snapshot().cache.count > playbackDiagnostics.stalls.cache.count
+        updateReadAhead(state: effectiveState, newCacheStall: newCacheStall)
+        if newCacheStall || effectiveState != .playing {
+            updateHLSRendition(state: effectiveState, newCacheStall: newCacheStall)
+        }
+        if changed {
+            playbackDiagnostics.stalls = stallTracker.snapshot()
+            publish(.diagnostics(playbackDiagnostics))
+        }
     }
 }

@@ -56,25 +56,27 @@ enum MPVCachePerformanceWorkloads {
     }
 
     private static func bufferingWorkloads(repetitions: Int) async throws -> [[String: Any]] {
-        let policies: [(String, Duration)] = [
-            ("buffering_coupled_reference", .seconds(3)),
-            ("buffering_independent_recovery", .milliseconds(250)),
+        let policies: [(String, Duration, Duration?)] = [
+            ("buffering_coupled_reference", .seconds(3), nil),
+            ("buffering_independent_recovery", .milliseconds(250), nil),
+            ("buffering_independent_seek", .seconds(3), .milliseconds(250)),
         ]
         var samples: [String: [[String: Double]]] = [:]
 
         for repetition in 0 ..< repetitions {
-            for (id, recovery) in repetition.isMultiple(of: 2) ? policies : Array(policies.reversed()) {
-                try await samples[id, default: []].append(bufferingSample(recovery: recovery))
+            for (id, recovery, seek) in repetition.isMultiple(of: 2) ? policies : Array(policies.reversed()) {
+                try await samples[id, default: []].append(bufferingSample(recovery: recovery, seekTarget: seek))
             }
         }
 
-        return policies.map { id, recovery in
+        return policies.map { id, recovery, seek in
             let collected = samples[id] ?? []
             return [
                 "id": id,
                 "parameters": [
                     "initialBufferSeconds": 3,
                     "rebufferSeconds": recovery.seconds,
+                    "seekBufferSeconds": (seek ?? recovery).seconds,
                     "requestedCacheSeconds": 10,
                     "media": "synthetic seekable 48 kHz stereo s16le PCM",
                     "deliverySpeed": "4x media rate",
@@ -97,7 +99,7 @@ enum MPVCachePerformanceWorkloads {
         }
     }
 
-    private static func bufferingSample(recovery: Duration) async throws -> [String: Double] {
+    private static func bufferingSample(recovery: Duration, seekTarget: Duration?) async throws -> [String: Double] {
         let pcmBytesPerSecond: Int64 = 48000 * 2 * 2
         let stream = SyntheticCacheStream(length: pcmBytesPerSecond * 60, deliveryBytesPerSecond: Double(pcmBytesPerSecond * 4))
         let engine = MPVSession(configuration: .init(
@@ -109,7 +111,7 @@ enum MPVCachePerformanceWorkloads {
                 "demuxer-rawaudio-rate": "48000",
             ],
             automaticallyPlays: true,
-            cache: .init(mode: .enabled),
+            cache: .init(mode: .enabled, seekBufferDuration: seekTarget),
             initialBufferDuration: .seconds(3),
             logLevel: .none,
             rebufferDuration: recovery
@@ -164,6 +166,7 @@ enum MPVCachePerformanceWorkloads {
         }
 
         let seekStart = ContinuousClock.now
+        let refill = (seekTarget ?? recovery).seconds
         var sawSeekCachePause = false
         engine.seek(to: .seconds(30))
         try await eventually("controlled stream completes uncached seek", timeout: .seconds(10), pollInterval: .milliseconds(5)) {
@@ -177,13 +180,16 @@ enum MPVCachePerformanceWorkloads {
             }
             if state.paused == true {
                 sawSeekCachePause = true
-                try #require(state.target == recovery.seconds)
+                try #require(state.target == refill)
             }
             return state.ready && state.paused == false
         }
         let seek = seekStart.duration(to: .now).seconds
         try #require(sawSeekCachePause)
-        try #require(seek >= recovery.seconds / 4)
+        try #require(seek >= refill / 4)
+        try await eventually("uncached seek restores steady-state recovery") {
+            engine.queue.sync { engine.getDouble("cache-pause-wait") == recovery.seconds }
+        }
 
         let seekDemuxSeconds = try engine.queue.sync {
             let cache = engine.getNode("demuxer-cache-state")?.mapValue

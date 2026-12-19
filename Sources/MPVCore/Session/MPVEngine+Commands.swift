@@ -217,6 +217,12 @@ package extension MPVSession {
                 continue
             }
 
+            if configuration.cache.adaptsHLSBitrate, latestSnapshot.mediaInformation.container == "hls",
+               ["vid", "aid"].contains(name), (desiredProperties[name] ?? "auto") == "auto"
+            {
+                // A selected variant is local to this playlist, not a user preference.
+                continue
+            }
             if let value {
                 desiredProperties[name] = value
             }
@@ -242,7 +248,8 @@ package extension MPVSession {
             // These values apply only to the current native file. A recreated
             // client receives the persistent override or its new source policy.
             if name.hasPrefix("file-local-options/"),
-               Self.automaticPlaybackPolicyOptions.contains(MPVOptionOwnership.normalizedProperty(name))
+               Self.automaticPlaybackPolicyOptions.contains(MPVOptionOwnership.normalizedProperty(name)) ||
+               Self.fileLocalSelectionOptions.contains(MPVOptionOwnership.normalizedProperty(name))
             {
                 continue
             }
@@ -295,6 +302,7 @@ package extension MPVSession {
 
         if ["seek", "sub-seek", "frame-step", "frame-back-step", "revert-seek"].contains(command.name) {
             seeks.reset()
+            retireSeekBuffering()
         } else if let property = command.property {
             didWriteProperty(Self.canonicalOptionName(property))
         }
@@ -474,6 +482,7 @@ package extension MPVSession {
     private func didWriteProperty(_ name: String) {
         if MPVOptionOwnership.timelineProperties.contains(name) {
             seeks.reset()
+            retireSeekBuffering()
         }
     }
 

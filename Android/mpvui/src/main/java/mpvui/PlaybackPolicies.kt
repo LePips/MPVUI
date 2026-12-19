@@ -10,6 +10,12 @@ data class CacheConfiguration(
     val mode: Mode = Mode.AUTOMATIC,
     val maximumBytes: Long = 64L * 1024 * 1024,
     val maximumBackBytes: Long = 16L * 1024 * 1024,
+    /** Target after explicit seeks. Null follows the recovery setting. */
+    val seekBufferSeconds: Double? = null,
+    /** Ceiling for increasing read-ahead after cache stalls. Null disables adaptation. */
+    val maximumAdaptiveReadAheadSeconds: Double? = null,
+    /** Allow HLS variant changes when the application hasn't selected a specific video track. */
+    val adaptsHLSBitrate: Boolean = false,
 ) {
     enum class Mode(val mpvName: String) { AUTOMATIC("auto"), ENABLED("yes"), DISABLED("no") }
 

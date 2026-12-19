@@ -625,6 +625,8 @@ struct MPVPerformanceBenchmarkTests {
         let startLatency = try #require(after.startLatencySeconds, "Playback startup latency is unavailable.")
         try #require(startLatency.isFinite && startLatency >= 0)
         sample.add("startLatencySeconds", startLatency, unit: "seconds", direction: "lower")
+        sample.add("stallCountSinceLoad", Double(after.stalls.total.count), unit: "count", direction: "lower")
+        sample.add("stallSecondsSinceLoad", after.stalls.total.duration.seconds, unit: "seconds", direction: "lower")
         sample.add("wallSeconds", elapsed.wallSeconds, unit: "seconds", direction: "neutral")
 
         sample

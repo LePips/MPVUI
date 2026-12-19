@@ -7,6 +7,29 @@ import Testing
 @Suite(.tags(.unit), .serialized)
 struct MPVEngineEventTests {
 
+    @Test
+    func `advancing playlist retires only file local policy`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.expandedPlaylistEntries = [12 ... 13]
+            engine.deferredPlaylistEndStatus = 0
+            engine.fileLocalPlaybackPolicyOverrides = ["vid", "cache-pause-wait"]
+            engine.desiredProperties = ["file-local-options/vid": "3", "file-local-options/cache-pause-wait": "7", "cache-secs": "18"]
+            var start = mpv_event_start_file()
+            start.playlist_entry_id = 13
+            withUnsafeMutablePointer(to: &start) { pointer in
+                var event = mpv_event()
+                event.event_id = MPV_EVENT_START_FILE
+                event.data = UnsafeMutableRawPointer(pointer)
+                engine.handleEvent(event)
+            }
+            #expect(engine.fileLocalPlaybackPolicyOverrides.isEmpty)
+            #expect(engine.desiredProperties == ["cache-secs": "18"])
+        }
+    }
+
     @Test(arguments: ["fatal", "pause", "seek", "overflow", "replace", "reconfigure"])
     func `interrupted startup discards clock evidence`(_ action: String) {
         let engine = MPVSession(configuration: .init()) { _ in }
@@ -678,6 +701,29 @@ struct MPVEngineEventTests {
     }
 
     @Test
+    func `stale restart does not retire seek buffer`() {
+        let engine = MPVSession(configuration: .init(cache: .init(seekBufferDuration: .seconds(2)))) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
+            engine.seeks.didSubmit(.init(position: .seconds(10), precision: .exact))
+            engine.bufferingPhase = .seek
+            var event = mpv_event()
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.bufferingPhase == .seek)
+            event.event_id = MPV_EVENT_SEEK
+            engine.handleEvent(event)
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            // With no native cache signal, the matching restart waits for a refill.
+            #expect(engine.bufferingPhase == .seekRefill)
+        }
+    }
+
+    @Test
     @MainActor
     func `overflow reports a recoverable error and refreshes the active snapshot`() async throws {
         var updates: [MPVEngineUpdate] = []
@@ -835,8 +881,11 @@ struct MPVEngineEventTests {
                 }
             }
 
+            engine.refreshState()
             try sendFlag("audio-output-waiting", true)
             #expect(engine.lastState == .buffering && engine.latestSnapshot.buffer.isBuffering)
+            #expect(engine.latestSnapshot.buffer.waitReasons == .audioOutput)
+            #expect(engine.latestSnapshot.diagnostics.stalls.audioOutput.count == 1)
             #expect(!engine.isPausedForCache)
             let snapshots = engine.lifecycleDiagnostics.engineActivity.bufferSnapshots
             try sendFlag("audio-output-waiting", true)
@@ -855,9 +904,19 @@ struct MPVEngineEventTests {
 
             try sendFlag("audio-output-waiting", true)
             try sendFlag("paused-for-cache", true)
+            #expect(engine.latestSnapshot.buffer.waitReasons == [.cache, .audioOutput])
+            try sendFlag("audio-output-waiting", false)
+            #expect(engine.latestSnapshot.buffer.waitReasons == .cache)
+            try sendFlag("audio-output-waiting", true)
+            #expect(engine.latestSnapshot.buffer.waitReasons == [.cache, .audioOutput])
             try sendFlag("audio-output-waiting", false)
             #expect(engine.lastState == .buffering && engine.latestSnapshot.buffer.isBuffering)
             try sendFlag("paused-for-cache", false)
+            #expect(engine.latestSnapshot.buffer.waitReasons.isEmpty)
+            let stalls = engine.latestSnapshot.diagnostics.stalls
+            #expect(stalls.total.count == 2)
+            #expect(stalls.cache.count == 1)
+            #expect(stalls.audioOutput.count == 3)
             #expect(engine.lastState == .playing && !engine.latestSnapshot.buffer.isBuffering)
 
             try sendFlag("audio-output-waiting", true)

@@ -74,7 +74,6 @@ public final class MPVSession: @unchecked Sendable {
     package var isIdle = true
     package var didReachEnd = false
     package var hasPlaybackStarted = false
-    package var isInitialBufferingPending = false
     package var playbackRequestIsActive = false
     package var requestedPlaylistEntryID: Int64?
     package var activePlaylistEntryID: Int64?
@@ -117,6 +116,10 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+    var bufferingPhase: BufferingPhase = .playback
+    var adaptiveReadAhead = MPVAdaptiveReadAhead()
+    var hlsAdaptation = MPVHLSAdaptation()
+    var stallTracker = MPVStallTracker()
     var nativeLoadStart: Int64?
     var audioStartupLoadTime: Int64?
     var initialAudioPTS: Double?
@@ -134,6 +137,10 @@ public final class MPVSession: @unchecked Sendable {
     var requestedRenderingQuality: MPVRenderingQuality
 
     private let updateDeliveryTask: Task<Void, Never>
+
+    package var isInitialBufferingPending: Bool {
+        bufferingPhase == .initial
+    }
 
     package var sourceURL: URL? {
         mediaSource?.url

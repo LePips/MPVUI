@@ -118,7 +118,10 @@ struct MPVPlaybackEventTests {
     func `stale emissions cannot change readiness or emit operation results after stop`() async {
         let player = MPVPlayer()
         let generation = player.generation
+        player.apply(.init(generation: generation, update: .buffer(.init(waitReasons: .cache)), snapshot: .init()))
+        #expect(player.bufferStatus.waitReasons == .cache)
         player.stop()
+        #expect(player.bufferStatus == .empty)
         var snapshot = MPVSessionSnapshot()
         snapshot.generation = generation
         snapshot.isPlaybackReady = true

@@ -634,7 +634,15 @@ private final class PlaybackBenchmark {
         if let final = diagnostics["beforeStop"] as? [String: Any] {
             for key in [
                 "firstVideoEnqueueSeconds",
-                "firstAudioClockAdvanceSeconds"
+                "firstAudioClockAdvanceSeconds",
+                "stallCount",
+                "stallSeconds",
+                "cacheStallCount",
+                "cacheStallSeconds",
+                "audioStallCount",
+                "audioStallSeconds",
+                "resumedStallCount",
+                "failedStallCount"
             ] {
                 metrics[key] = final[key]
             }
@@ -895,6 +903,14 @@ private final class PlaybackBenchmark {
                 "nativeInlineOverlaySamples": nullable(d.nativeOutputStatistics?.inlineOverlaySamples),
                 "firstVideoEnqueueSeconds": finite(d.firstVideoEnqueueSeconds),
                 "firstAudioClockAdvanceSeconds": finite(d.firstAudioClockAdvanceSeconds),
+                "stallCount": d.stalls.total.count,
+                "stallSeconds": seconds(d.stalls.total.duration),
+                "cacheStallCount": d.stalls.cache.count,
+                "cacheStallSeconds": seconds(d.stalls.cache.duration),
+                "audioStallCount": d.stalls.audioOutput.count,
+                "audioStallSeconds": seconds(d.stalls.audioOutput.duration),
+                "resumedStallCount": d.stalls.resumedCount,
+                "failedStallCount": d.stalls.failedCount,
                 "nativeSampleBuildNanoseconds": nullable(d.nativeOutputStatistics?.totalSampleBuildNanoseconds),
                 "startLatencySeconds": finite(d.startLatencySeconds),
                 "seekLatencySeconds": finite(d.seekLatencySeconds),

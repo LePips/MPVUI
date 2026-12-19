@@ -121,6 +121,9 @@ public struct MPVPlaybackDiagnostics: Equatable, Sendable {
     /// The current audio output, channel layouts, and Spatial Audio observations.
     public var audio: MPVAudioStatus = .init()
 
+    /// Interruptions observed since the current source was loaded.
+    public package(set) var stalls = MPVPlaybackStalls()
+
     /// Counters reset when the native video output resets or reconfigures.
     public var nativeOutputStatistics: NativeOutputStatistics?
     /// Frames dropped by the decoder, when reported.
