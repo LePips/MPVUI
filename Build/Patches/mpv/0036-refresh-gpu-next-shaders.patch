@@ -1,0 +1,85 @@
+Subject: [PATCH] Scope gpu-next user hooks to the active shader list
+
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -543,7 +543,8 @@
+             {"no", BLEND_SUBS_NO},
+             {"yes", BLEND_SUBS_YES},
+             {"video", BLEND_SUBS_VIDEO})},
+-        {"glsl-shaders", OPT_PATHLIST(user_shaders), .flags = M_OPT_FILE},
++        {"glsl-shaders", OPT_PATHLIST(user_shaders), .flags = M_OPT_FILE,
++            .force_update = true},
+         {"glsl-shader", OPT_CLI_ALIAS("glsl-shaders-append")},
+         {"glsl-shader-opts", OPT_KEYVALUELIST(user_shader_opts)},
+         {"deband", OPT_BOOL(deband)},
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -820,11 +820,29 @@
+     pl_dispatch_info_move(&frame->info[info->index], info->pass);
+ }
+ 
++static void clear_user_hooks(struct priv *p)
++{
++    for (int i = 0; i < p->num_user_hooks; i++) {
++        pl_mpv_user_shader_destroy(&p->user_hooks[i].hook);
++        talloc_free(p->user_hooks[i].path);
++    }
++    p->num_user_hooks = 0;
++}
++
+ static void update_options(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+     pl_options pars = p->pars;
+-    bool changed = m_config_cache_update(p->opts_cache);
++    struct gl_video_opts *gl_opts = p->opts_cache->opts;
++    bool changed = false;
++    void *opt;
++    while (m_config_cache_get_next_changed(p->opts_cache, &opt)) {
++        // Reapplying the same list can select edited files. Keep the cache
++        // across unrelated option changes, but never across list assignments.
++        if (opt == &gl_opts->user_shaders)
++            clear_user_hooks(p);
++        changed = true;
++    }
+     changed = m_config_cache_update(p->next_opts_cache) || changed;
+     if (changed)
+         update_render_options(vo);
+@@ -2170,8 +2188,7 @@
+         pl_tex_destroy(p->gpu, &p->osd_state.entries[i].tex);
+     for (int i = 0; i < p->num_sub_tex; i++)
+         pl_tex_destroy(p->gpu, &p->sub_tex[i]);
+-    for (int i = 0; i < p->num_user_hooks; i++)
+-        pl_mpv_user_shader_destroy(&p->user_hooks[i].hook);
++    clear_user_hooks(p);
+ 
+     if (vo->hwdec_devs) {
+         ra_hwdec_mapper_free(&p->hwdec_mapper);
+@@ -2361,7 +2378,13 @@
+     }
+ 
+-    char *fname = mp_get_user_path(NULL, p->global, path);
+-    bstr shader = stream_read_file(fname, p, p->global, 1000000000); // 1GB
+-    talloc_free(fname);
++    // Keep inline bytes in the cache key. Ordinary shader files still go
++    // through stream_read_file's local-filesystem-only restriction.
++    char *key = talloc_strdup(p, path);
++    bstr shader = bstr0(key);
++    if (!bstr_eatstart0(&shader, "memory://")) {
++        char *fname = mp_get_user_path(NULL, p->global, path);
++        shader = stream_read_file(fname, key, p->global, 1000000000); // 1GB
++        talloc_free(fname);
++    }
+ 
+     const struct pl_hook *hook = NULL;
+@@ -2369,7 +2392,7 @@
+         hook = pl_mpv_user_shader_parse(p->gpu, shader.start, shader.len);
+ 
+     MP_TARRAY_APPEND(p, p->user_hooks, p->num_user_hooks, (struct user_hook) {
+-        .path = talloc_strdup(p, path),
++        .path = key,
+         .hook = hook,
+     });
+ 

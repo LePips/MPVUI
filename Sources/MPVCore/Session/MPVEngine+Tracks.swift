@@ -43,9 +43,18 @@ package extension MPVSession {
 
     struct ExternalTrack {
 
+        enum PreviousSelection {
+
+            case disabled
+            case selected(MPVMediaTrackIdentifier)
+        }
+
         var descriptor: MPVExternalTrack
+        // All streams exposed by this demuxer are selectable, including siblings
+        // outside the category returned to the caller.
         var ids: [MPVMediaTrackIdentifier] = []
         var isLoaded = false
+        var previousSelections: [MPVTrackType: PreviousSelection] = [:]
 
         var url: URL {
             descriptor.url
@@ -70,18 +79,18 @@ package extension MPVSession {
 
     final class ExternalTrackRequest {
 
-        let id: UInt64
+        var id: UInt64 = 0
         let generation: UInt64
         let track: ExternalTrack
         let cancellation: MPVOperationCancellation
         let selections: [String: Int]
         let selectionRevisions: [String: UInt64]
         var continuation: CheckedContinuation<MPVExternalTrackLoadResult, any Error>?
-        var previousIDs: Set<MPVMediaTrackIdentifier> = []
+        var previousIDs: Set<MPVMediaTrackIdentifier>?
         var previousSelections: [String: String] = [:]
+        var retryAfterReload = false
 
         init(
-            id: UInt64,
             generation: UInt64,
             track: ExternalTrack,
             cancellation: MPVOperationCancellation,
@@ -89,7 +98,6 @@ package extension MPVSession {
             selectionRevisions: [String: UInt64],
             continuation: CheckedContinuation<MPVExternalTrackLoadResult, any Error>?
         ) {
-            self.id = id
             self.generation = generation
             self.track = track
             self.cancellation = cancellation
@@ -104,6 +112,15 @@ package extension MPVSession {
         case .video: "vid"
         case .audio: "aid"
         case .subtitle: "sid"
+        }
+    }
+
+    private static func selectionType(for name: String) -> MPVTrackType? {
+        switch name {
+        case "vid": .video
+        case "aid": .audio
+        case "sid", "secondary-sid": .subtitle
+        default: nil
         }
     }
 
@@ -245,11 +262,9 @@ package extension MPVSession {
             return
         }
 
-        let tracks = pendingExternalTracks
-
-        pendingExternalTracks.removeAll()
-
-        for track in tracks {
+        // Retained descriptors outlive a native file. Their loaded flag is
+        // cleared on teardown and reload, so replay needs no separate copy.
+        for track in externalTracks where !track.isLoaded {
             enqueueExternalTrack(track, restoring: true)
         }
         startNextExternalTrackRequest()
@@ -273,8 +288,11 @@ package extension MPVSession {
         dispatchPrecondition(condition: .onQueue(queue))
 
         let source = track.descriptor
-        let known = externalTracks.map(\.descriptor) + externalTrackRequests.map(\.track.descriptor)
-            + [activeExternalTrackRequest?.track.descriptor].compactMap(\.self)
+        let requests = externalTrackRequests + [activeExternalTrackRequest].compactMap(\.self)
+        let known = externalTracks.map(\.descriptor) + requests.filter {
+            $0.generation == currentGeneration && !$0.cancellation.isCancelled
+        }
+        .map(\.track.descriptor)
         let conflicts = known.contains { existing in
             guard existing.type == source.type else {
                 return false
@@ -303,14 +321,9 @@ package extension MPVSession {
         var selections: [String: Int] = [:]
         if restoring {
             for name in ["vid", "aid", "sid", "secondary-sid"] {
-                guard let value = desiredProperties[name],
-                      let id = Int(value),
-                      let index = track.ids
-                          .firstIndex(
-                              where: {
-                                  $0.mpvID == id && Self.selectionProperty(for: $0.type) == (name == "secondary-sid" ? "sid" : name)
-                              }
-                          )
+                guard let type = Self.selectionType(for: name),
+                      let id = desiredProperties[name].flatMap(Int.init),
+                      let index = track.ids.filter({ $0.type == type }).firstIndex(where: { $0.mpvID == id })
                 else {
                     continue
                 }
@@ -324,7 +337,6 @@ package extension MPVSession {
         }
 
         let request = ExternalTrackRequest(
-            id: nextNativeCommandID,
             generation: currentGeneration,
             track: track,
             cancellation: cancellation,
@@ -332,7 +344,6 @@ package extension MPVSession {
             selectionRevisions: trackSelectionRevisions,
             continuation: continuation
         )
-        nextNativeCommandID &+= 1
         externalTrackRequests.append(request)
         startNextExternalTrackRequest()
     }
@@ -344,6 +355,8 @@ package extension MPVSession {
         }
 
         let request = externalTrackRequests.removeFirst()
+        request.id = nextNativeCommandID
+        nextNativeCommandID &+= 1
         activeExternalTrackRequest = request
 
         guard request.generation == currentGeneration, !request.cancellation.isCancelled else {
@@ -353,17 +366,24 @@ package extension MPVSession {
 
         let track = request.track
         startExternalSecurityScopedAccessIfNeeded(for: track.url)
-        request.previousIDs = Set(Self.parseTracks(getNode("track-list")).map(\.id))
+        let nativeTracks = Self.parseTracks(getNode("track-list"))
+        request.previousIDs = Set(nativeTracks.map(\.id))
         for name in ["vid", "aid", "sid", "secondary-sid"] {
             request.previousSelections[name] = desiredProperties[name] ?? getString(name)
         }
 
-        let path = platform.mediaPath(track.url)
-        if !tracks(for: request).isEmpty {
+        if nativeTracks.contains(where: { $0.type == track.type && $0.isExternal && $0.externalURL == track.url }) {
             finishExternalTrackRequest(request, status: 0)
             return
         }
 
+        // The public playback URL can still resolve the owning session's factory.
+        // Bind a fresh external reader even when the caller supplied only that URL.
+        var source = track.descriptor.source
+        if source.open == nil, let mediaSource, mediaSource.url == source.url {
+            source = mediaSource
+        }
+        let path = platform.mediaPath(bindStream(source, as: .external))
         let commandName = track.type == .subtitle ? "sub-add" : "\(track.type.rawValue)-add"
         let arguments = [commandName, path, "auto", track.descriptor.title ?? "", track.descriptor.language ?? ""]
         let status = Self.withCommandArguments(arguments) { mpv_command_async(handle, request.id, $0) }
@@ -383,14 +403,8 @@ package extension MPVSession {
         }
 
         guard request.generation == currentGeneration, !request.cancellation.isCancelled else {
-            if request.generation == currentGeneration, isFileLoaded {
-                // Cancellation can race with a successful native reply. Remove only
-                // tracks introduced by this request, never an existing shared resource.
-                for track in tracks(for: request) where !request.previousIDs.contains(track.id) {
-                    _ = runCommand([track.type == .subtitle ? "sub-remove" : "\(track.type.rawValue)-remove", String(track.mpvID)])
-                }
-                restoreSelections(after: request)
-                refreshMediaInformation()
+            if request.generation == currentGeneration, isFileLoaded, !request.retryAfterReload {
+                discardTracksAdded(by: request, from: externalTracks(at: request.track.url))
             }
             request.continuation?.resume(throwing: CancellationError())
             request.continuation = nil
@@ -398,30 +412,71 @@ package extension MPVSession {
             return
         }
 
-        let added = tracks(for: request)
-        guard status >= 0, !added.isEmpty else {
-            let code = status < 0 ? status : MPV_ERROR_NOTHING_TO_PLAY.rawValue
-            let error = MPVPlayerError.externalTrackFailed(request.track.descriptor, code: code, message: mpvErrorMessage(code))
+        if request.retryAfterReload {
+            // The reply belongs to the old file. Retry in order, retaining the
+            // caller's cancellation token and the revisions from the original request.
+            request.retryAfterReload = false
+            request.previousIDs = nil
+            request.previousSelections.removeAll()
+            externalTrackRequests.insert(request, at: 0)
+            return
+        }
+
+        // mpv discovers every stream in a container, even when only one category was requested.
+        let resourceTracks = externalTracks(at: request.track.url)
+        let added = resourceTracks.filter { $0.type == request.track.type }
+        let streamFailure = streams.entry(for: request.track.url)?.failure
+        guard status >= 0, !added.isEmpty, streamFailure == nil else {
+            discardTracksAdded(by: request, from: resourceTracks)
+            if let index = externalTracks
+                .firstIndex(where: { !$0.isLoaded && $0.url == request.track.url && $0.type == request.track.type })
+            {
+                // A replay that cannot restore a resource keeps its available selection.
+                for name in request.selections.keys
+                    where trackSelectionRevisions[name, default: 0] == request.selectionRevisions[name, default: 0]
+                {
+                    if let desired = desiredProperties[name] {
+                        let fallback = selectionWhileRestoring(desired, for: name)
+                        desiredProperties[name] = fallback
+                        _ = setPropertyImmediately(name, to: fallback)
+                    }
+                }
+                externalTracks.remove(at: index)
+            }
+            let code = status < 0 ? status : (streamFailure == nil ? MPV_ERROR_NOTHING_TO_PLAY.rawValue : MPV_ERROR_GENERIC.rawValue)
+            let error = MPVPlayerError.externalTrackFailed(
+                request.track.descriptor,
+                code: code,
+                message: streamFailure ?? mpvErrorMessage(code)
+            )
             request.continuation?.resume(throwing: error)
             request.continuation = nil
             publish(.error(error, fatal: false))
+            if let streamFailure {
+                retireFailedExternalTracks(at: request.track.url, message: streamFailure)
+            }
             releaseUnusedExternalAccess(for: request.track.url)
             return
         }
 
         var registered = request.track
-        registered.ids = added.map(\.id)
+        // Multiple categories can be requested from the same resource. Keep
+        // a single owner for selection replay and fallback across descriptors.
+        let owner = externalTracks.first { $0.isLoaded && $0.url == registered.url }
+        registered.ids = owner == nil || owner?.type == registered.type ? resourceTracks.map(\.id) : []
         registered.isLoaded = true
         if let index = externalTracks.firstIndex(where: { $0.url == registered.url && $0.type == registered.type }) {
-            let previous = externalTracks[index].descriptor
-            let source = registered.descriptor
+            let existing = externalTracks[index]
+            registered.previousSelections = existing.previousSelections
+            let previous = existing.descriptor
+            let descriptor = registered.descriptor
             registered.descriptor = .init(
-                url: source.url,
-                type: source.type,
-                clientID: source.clientID ?? previous.clientID,
-                title: source.title ?? previous.title,
-                language: source.language ?? previous.language,
-                selection: source.selection
+                source: descriptor.source.open == nil ? previous.source : descriptor.source,
+                type: descriptor.type,
+                clientID: descriptor.clientID ?? previous.clientID,
+                title: descriptor.title ?? previous.title,
+                language: descriptor.language ?? previous.language,
+                selection: descriptor.selection
             )
             externalTracks[index] = registered
         } else {
@@ -431,16 +486,19 @@ package extension MPVSession {
         restoreSelections(after: request)
         for name in ["vid", "aid", "sid", "secondary-sid"] {
             guard let index = request.selections[name],
-                  added.indices.contains(index),
+                  let type = Self.selectionType(for: name),
                   trackSelectionRevisions[name, default: 0] == request.selectionRevisions[name, default: 0]
             else {
                 continue
             }
 
-            if name == "sid" || name == "secondary-sid" {
-                selectSubtitleImmediatelyOrDefer(added[index].id, for: name == "sid" ? .primary : .secondary)
+            let candidates = resourceTracks.filter { $0.type == type }
+            guard candidates.indices.contains(index) else { continue }
+
+            if type == .subtitle {
+                selectSubtitleImmediatelyOrDefer(candidates[index].id, for: name == "sid" ? .primary : .secondary)
             } else {
-                setPropertyImmediatelyOrDefer(name, to: String(added[index].mpvID))
+                setPropertyImmediatelyOrDefer(name, to: String(candidates[index].mpvID))
             }
         }
         refreshMediaInformation()
@@ -448,7 +506,7 @@ package extension MPVSession {
         let result = MPVExternalTrackLoadResult(
             source: request.track.descriptor,
             generation: currentGeneration,
-            tracks: latestSnapshot.mediaInformation.tracks.filter { registered.ids.contains($0.id) }
+            tracks: latestSnapshot.mediaInformation.tracks.filter { $0.type == registered.type && $0.externalURL == registered.url }
         )
         publish(.externalTrackLoaded(result))
         request.continuation?.resume(returning: result)
@@ -478,16 +536,150 @@ package extension MPVSession {
     }
 
     func releaseUnusedExternalAccess(for url: URL) {
-        guard externalSecurityScopedURLs.contains(url),
-              !externalTracks.contains(where: { $0.url == url }),
-              !externalTrackRequests.contains(where: { $0.track.url == url }),
-              activeExternalTrackRequest?.track.url != url
-        else {
-            return
-        }
+        guard activeExternalTrackRequest?.track.url != url else { return }
 
-        platform.endSourceAccess(url)
-        externalSecurityScopedURLs.remove(url)
+        if !externalTracks.contains(where: { $0.url == url && $0.isLoaded }) {
+            streams.remove(url)
+        }
+        if !externalTracks.contains(where: { $0.url == url }), !externalTrackRequests.contains(where: { $0.track.url == url }),
+           externalSecurityScopedURLs.remove(url) != nil
+        {
+            platform.endSourceAccess(url)
+        }
+    }
+
+    @discardableResult
+    func retireFailedExternalTracks(at url: URL, message: String) -> Bool {
+        let failed = externalTracks.filter { $0.url == url && $0.isLoaded }
+        guard !failed.isEmpty else { return false }
+
+        let live = Self.parseTracks(getNode("track-list"))
+        let tracks = live.isEmpty ? latestSnapshot.mediaInformation.tracks : live
+        let destination = seeks.pendingDestination()
+            ?? .init(position: getDouble("time-pos").flatMap(Duration.init(mpvSeconds:)) ?? lastPosition, precision: .exact)
+        let failedIDs = Set(failed.flatMap(\.ids)).union(tracks.filter { $0.isExternal && $0.externalURL == url }.map(\.id))
+        externalTracks.removeAll { $0.url == url && $0.isLoaded }
+        var reload = false
+        for type in [MPVTrackType.audio, .video] {
+            let previous = failed.first(where: { !$0.ids.isEmpty })?.previousSelections[type]
+            if switchFromFailedTrack(type, failedIDs: failedIDs, previous: previous, in: tracks) {
+                reload = lastSeekable
+            }
+        }
+        for id in failedIDs {
+            for name in id.type == .subtitle ? ["sid", "secondary-sid"] : [Self.selectionProperty(for: id.type)]
+                where desiredProperties[name] == String(id.mpvID)
+            {
+                desiredProperties.removeValue(forKey: name)
+            }
+            removeNativeTrack(id)
+        }
+        for track in failed {
+            publish(.error(.externalTrackFailed(track.descriptor, code: MPV_ERROR_GENERIC.rawValue, message: message), fatal: false))
+        }
+        releaseUnusedExternalAccess(for: url)
+        if reload {
+            // A failed selected demuxer can end all playback, even with playable embedded tracks.
+            // Reopen at the in-flight seek or playhead, preserving pause, selections and queued imports.
+            if let request = activeExternalTrackRequest, let handle {
+                if request.track.url == url {
+                    cancelExternalTrackRequests(matching: request.cancellation)
+                } else {
+                    request.retryAfterReload = true
+                    mpv_abort_async_command(handle, request.id)
+                }
+            }
+            reloadCurrentSource(at: destination)
+            return true
+        }
+        refreshMediaInformation()
+        refreshTextSubtitleSnapshot()
+        return false
+    }
+
+    // An imported track may sit unselected through several changes. Capture what
+    // it replaces at selection time, preserving the fallback within the same mix.
+    func withExternalTrackFallback(for property: String?, _ write: () -> Int32) -> Int32 {
+        guard let name = property, let type = Self.selectionType(for: name), type != .subtitle,
+              externalTracks.contains(where: \.isLoaded),
+              let current = getString(name) else { return write() }
+
+        // A raw cycle command resolves its destination only after the write.
+        let status = write()
+        guard status >= 0, let requested = getString(name).flatMap(Int.init),
+              let index = externalTracks.firstIndex(where: { track in
+                  track.isLoaded && track.ids.contains(.init(type: type, mpvID: requested))
+              }) else { return status }
+
+        if current == "no" || current == "-2" {
+            externalTracks[index].previousSelections[type] = .disabled
+        } else if let number = Int(current), number >= 0 {
+            let previous = MPVMediaTrackIdentifier(type: type, mpvID: number)
+            if !externalTracks[index].ids.contains(previous) {
+                externalTracks[index].previousSelections[type] = .selected(previous)
+            }
+        }
+        return status
+    }
+
+    func selectionWhileRestoring(_ value: String, for name: String) -> String {
+        guard let number = Int(value), let type = Self.selectionType(for: name),
+              let pending = externalTracks.first(where: { $0.ids.contains(.init(type: type, mpvID: number)) }),
+              !pending.isLoaded else { return value }
+        guard type != .subtitle else { return "no" }
+
+        switch pending.previousSelections[type] {
+        case .disabled:
+            return "no"
+        case let .selected(previous) where !externalTracks.contains(where: { !$0.isLoaded && $0.ids.contains(previous) }):
+            return String(previous.mpvID)
+        default:
+            return "auto"
+        }
+    }
+
+    private func switchFromFailedTrack(
+        _ type: MPVTrackType,
+        failedIDs: Set<MPVMediaTrackIdentifier>,
+        previous: ExternalTrack.PreviousSelection?,
+        in tracks: [MPVMediaTrack]
+    ) -> Bool {
+        let slot = Self.selectionProperty(for: type)
+        let selected = tracks.first { $0.type == type && $0.isSelected }?.mpvID ?? desiredProperties[slot].flatMap(Int.init)
+        guard let selected, failedIDs.contains(.init(type: type, mpvID: selected)) else { return false }
+
+        let alternatives = tracks.filter { $0.type == type && !failedIDs.contains($0.id) }
+        let value: String
+        switch previous {
+        case .disabled:
+            value = "no"
+        case let .selected(id) where alternatives.contains(where: { $0.id == id }):
+            value = String(id.mpvID)
+        default:
+            let fallback = alternatives.first(where: { !$0.isExternal && $0.isDefault }) ?? alternatives.first
+            value = fallback.map { String($0.mpvID) } ?? "auto"
+        }
+        desiredProperties[slot] = value
+        _ = setPropertyImmediately(slot, to: value)
+        return true
+    }
+
+    private func discardTracksAdded(by request: ExternalTrackRequest, from tracks: [MPVMediaTrack]) {
+        // Cancellation or a reader failure can race with native track discovery.
+        guard let previousIDs = request.previousIDs else { return }
+
+        let added = tracks.filter { !previousIDs.contains($0.id) }
+        guard !added.isEmpty else { return }
+
+        for track in added {
+            removeNativeTrack(track.id)
+        }
+        restoreSelections(after: request)
+        refreshMediaInformation()
+    }
+
+    private func removeNativeTrack(_ id: MPVMediaTrackIdentifier) {
+        _ = runCommand([id.type == .subtitle ? "sub-remove" : "\(id.type.rawValue)-remove", String(id.mpvID)])
     }
 
     private func selectSubtitleImmediatelyOrDefer(
@@ -513,11 +705,8 @@ package extension MPVSession {
         )
     }
 
-    private func tracks(for request: ExternalTrackRequest) -> [MPVMediaTrack] {
-        Self.parseTracks(getNode("track-list"))
-            .filter {
-                $0.type == request.track.type && $0.isExternal && $0.externalURL == request.track.url
-            }
+    private func externalTracks(at url: URL) -> [MPVMediaTrack] {
+        Self.parseTracks(getNode("track-list")).filter { $0.isExternal && $0.externalURL == url }
     }
 
     private func restoreSelections(after request: ExternalTrackRequest) {
@@ -532,19 +721,11 @@ package extension MPVSession {
             _ = setPropertyImmediately("secondary-sid", to: "no")
         }
         for name in ["vid", "aid", "sid", "secondary-sid"] {
-            guard var value = selections[name] else {
+            guard let value = selections[name] else {
                 continue
             }
 
-            if let id = Int(value), externalTracks.contains(
-                where: { track in
-                    !track.isLoaded && track.ids
-                        .contains { $0.mpvID == id && Self.selectionProperty(for: $0.type) == (name == "secondary-sid" ? "sid" : name) }
-                }
-            ) {
-                value = "no"
-            }
-            _ = setPropertyImmediately(name, to: value)
+            _ = setPropertyImmediately(name, to: selectionWhileRestoring(value, for: name))
         }
     }
 

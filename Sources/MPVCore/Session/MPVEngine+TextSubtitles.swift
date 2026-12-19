@@ -64,6 +64,7 @@ extension MPVSession {
 
                     nextNativeCommandID &+= 1
 
+                    streams.beginQuery(id)
                     subtitleQueries[id] = SubtitleQuery(
                         cancellation: cancellation,
                         continuation: continuation
@@ -73,7 +74,7 @@ extension MPVSession {
                         mpv_command_async(handle, id, $0)
                     }
                     if status < 0 {
-                        subtitleQueries.removeValue(forKey: id)
+                        removeSubtitleQuery(id)
                         continuation.resume(throwing: subtitleQueryError(status))
                     }
                 }
@@ -115,11 +116,11 @@ extension MPVSession {
         }
     }
 
-    package func subtitleQueryError(_ status: Int32) -> MPVPlayerError {
+    package func subtitleQueryError(_ status: Int32, message: String? = nil) -> MPVPlayerError {
         .commandFailed(
             context: "Read text subtitles",
             code: status,
-            message: String(cString: mpv_error_string(status))
+            message: message ?? String(cString: mpv_error_string(status))
         )
     }
 
@@ -129,7 +130,7 @@ extension MPVSession {
                 mpv_abort_async_command(handle, id)
             }
 
-            subtitleQueries.removeValue(forKey: id)
+            removeSubtitleQuery(id)
             query.continuation.resume(throwing: CancellationError())
         }
     }
@@ -180,5 +181,12 @@ extension MPVSession {
 
         lastTextSubtitleSnapshot = TextSubtitleSnapshot()
         publish(.textSubtitles(TextSubtitleSnapshot()))
+    }
+
+    @discardableResult
+    func removeSubtitleQuery(_ id: UInt64) -> (query: SubtitleQuery, failure: String?)? {
+        guard let query = subtitleQueries.removeValue(forKey: id) else { return nil }
+
+        return (query, streams.finishQuery(id))
     }
 }

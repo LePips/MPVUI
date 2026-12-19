@@ -1,39 +1,18 @@
 import Foundation
-import Libmpv
+import MPVCore
 
 /// Holds a native subtitle read until released or canceled by libmpv.
-final class GatedSubtitleStream: @unchecked Sendable {
-
-    static let open: mpv_stream_cb_open_ro_fn = { context, _, info in
-        guard let context, let info else {
-            return -1
-        }
-
-        info.pointee.cookie = context
-        info.pointee.read_fn = { context, buffer, count in
-            guard let context, let buffer else {
-                return -1
-            }
-
-            return Unmanaged<GatedSubtitleStream>.fromOpaque(context).takeUnretainedValue().read(buffer, count: count)
-        }
-        info.pointee.close_fn = { _ in }
-        info.pointee.cancel_fn = { context in
-            guard let context else {
-                return
-            }
-
-            Unmanaged<GatedSubtitleStream>.fromOpaque(context).takeUnretainedValue().release(cancel: true)
-        }
-        return 0
-    }
+final class GatedSubtitleStream: MPVSeekableStream, @unchecked Sendable {
 
     private let condition = NSCondition()
-    private let bytes = Array("1\n00:00:00,000 --> 00:00:10,000\nGated caption\n".utf8)
-    private var offset = 0
+    private let bytes = Data("1\n00:00:00,000 --> 00:00:10,000\nGated caption\n".utf8)
     private var waiting = false
     private var released = false
     private var canceled = false
+
+    var byteCount: Int64 {
+        Int64(bytes.count)
+    }
 
     var isWaiting: Bool {
         condition.lock()
@@ -51,7 +30,11 @@ final class GatedSubtitleStream: @unchecked Sendable {
         condition.unlock()
     }
 
-    private func read(_ buffer: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {
+    func cancel() {
+        release(cancel: true)
+    }
+
+    func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
         condition.lock()
         defer {
             condition.unlock()
@@ -66,14 +49,10 @@ final class GatedSubtitleStream: @unchecked Sendable {
         }
         waiting = false
         guard !canceled else {
-            return -1
+            throw CancellationError()
         }
 
-        let length = min(bytes.count - offset, Int(min(count, UInt64(Int.max))))
-        for index in 0 ..< length {
-            buffer[index] = CChar(bitPattern: bytes[offset + index])
-        }
-        offset += length
-        return Int64(length)
+        let start = Int(offset)
+        return bytes.copyBytes(to: buffer, from: start ..< start + buffer.count)
     }
 }

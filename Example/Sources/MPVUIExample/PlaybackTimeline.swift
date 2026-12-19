@@ -5,6 +5,7 @@ import SwiftUI
 struct PlaybackTimeline: View {
 
     let model: PlayerModel
+    let showsWaveform: Bool
 
     @State
     var scrubPosition = 0.0
@@ -77,6 +78,12 @@ struct PlaybackTimeline: View {
                 Text(time(model.duration))
                     .accessibilityLabel("Duration \(time(model.duration))")
             }
+            .overlay {
+                if showsWaveform, let track = model.player.mediaInformation.tracks.first(where: { $0.type == .audio && $0.isSelected }) {
+                    PlaybackWaveform(player: model.player)
+                        .id(track.mpvID)
+                }
+            }
             .font(.caption.weight(.medium))
             .monospaced()
             .foregroundStyle(.white.opacity(0.85))
@@ -114,6 +121,56 @@ struct PlaybackTimeline: View {
     func time(_ value: Double) -> String {
         let seconds = Int(value.isFinite ? max(0, value) : 0)
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+@MainActor
+struct PlaybackWaveform: View {
+
+    let player: MPVPlayer
+
+    @State
+    var levels = PlaybackWaveformSampler.silence
+
+    var body: some View {
+        let playing = player.state == .playing && !player.isPaused && !player.isMuted && player.volume > 0
+
+        PlaybackWaveformBars(levels: levels)
+            .task(id: playing) {
+                levels = PlaybackWaveformSampler.silence
+                guard playing else { return }
+
+                var sampler = PlaybackWaveformSampler()
+                while !Task.isCancelled {
+                    let deadline = ContinuousClock.now + PlaybackWaveformSampler.interval
+                    let bands = await player.audioBandLevels()
+                    guard !Task.isCancelled else { return }
+
+                    levels = sampler.sample(bands)
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                }
+            }
+    }
+}
+
+struct PlaybackWaveformBars: View {
+
+    let levels: [Double]
+
+    @Environment(\.accessibilityReduceMotion)
+    var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(levels.indices, id: \.self) { index in
+                Capsule()
+                    .frame(width: 3, height: 3 + 15 * levels[index])
+            }
+        }
+        .frame(height: 18)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.06), value: levels)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 }
 

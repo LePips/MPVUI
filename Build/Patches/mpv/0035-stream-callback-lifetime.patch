@@ -1,0 +1,37 @@
+Subject: [PATCH] Isolate subtitle query readers and detach cancellation before stream close
+
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -6494,6 +6494,10 @@
+ 
+     codec = talloc_strdup(cmd, codec);
+     char *url = talloc_strdup(cmd, track->demuxer->filename);
++    // The session gives this independent open its own error and cancellation
++    // lifetime. Leave filesystem paths and network URLs exactly as supplied.
++    if (cmd->abort->client_work_type && strncmp(url, "mpvui://", 8) == 0)
++        url = talloc_asprintf_append(url, "#%" PRIu64, cmd->abort->client_work_id);
+     int stream_index = track->stream->index;
+     bool rebase = !track->is_external && mpctx->opts->rebase_start_time;
+     struct demuxer_params params = {
+diff --git a/stream/stream_cb.c b/stream/stream_cb.c
+--- a/stream/stream_cb.c
++++ b/stream/stream_cb.c
+@@ -48,12 +48,16 @@
+ static void s_close(stream_t *s)
+ {
+     struct priv *p = s->priv;
++    // Unlink under the parent lock and wait for an in-flight cancel_fn
++    // before close_fn releases the client's cookie.
++    if (p->cancel)
++        mp_cancel_set_parent(p->cancel, NULL);
+     p->info.close_fn(p->info.cookie);
+ }
+ 
+ static int open_cb(stream_t *stream)
+ {
+-    struct priv *p = talloc_ptrtype(stream, p);
++    struct priv *p = talloc_zero(stream, struct priv);
+     stream->priv = p;
+ 
+     bstr bproto = mp_split_proto(bstr0(stream->url), NULL);

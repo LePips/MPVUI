@@ -71,7 +71,7 @@ struct MPVEngineEventTests {
             // The idle native client will reject the next seek when it is dispatched.
             engine.createHandle()
             engine.drainEvents()
-            engine.sourceURL = TestPaths.baselineMedia
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
             engine.playbackRequestIsActive = true
             engine.isFileLoaded = true
             engine.hasPlaybackStarted = true
@@ -122,7 +122,7 @@ struct MPVEngineEventTests {
         defer { session.close() }
         let first = MPVSeekCoordinator.Destination(position: .seconds(1), precision: .exact)
         session.queue.sync {
-            session.sourceURL = TestPaths.baselineMedia
+            session.mediaSource = .init(url: TestPaths.baselineMedia)
             session.playbackRequestIsActive = true
             session.isFileLoaded = true
             session.hasPlaybackStarted = true
@@ -311,7 +311,7 @@ struct MPVEngineEventTests {
         }
 
         engine.queue.sync {
-            engine.sourceURL = TestPaths.baselineMedia
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
             engine.lastPosition = .seconds(3)
             engine.isPaused = true
             engine.playbackRequestIsActive = true

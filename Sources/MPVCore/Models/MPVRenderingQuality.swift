@@ -1,10 +1,20 @@
 import Foundation
 
 /// GPU rendering settings. Presets control rendering workload but do not guarantee battery life.
-/// Configure before creating the player. Changes require a new player.
+/// Configure the initial quality before creating the player. Use ``MPVSessionCommand/setVideoShaders(_:)`` to replace shaders during
+/// playback.
 public struct MPVRenderingQuality: Equatable, Sendable {
 
     // MARK: - Types
+
+    /// A gpu-next shader in mpv's GLSL hook format.
+    public enum ShaderSource: Equatable, Sendable {
+
+        /// A readable local shader file. Keep it available while the player uses it.
+        case file(URL)
+        /// UTF-8 shader source, including mpv directives such as `//!HOOK MAIN`.
+        case glsl(String)
+    }
 
     /// A method for reducing output quantization artifacts.
     public enum Dithering: String, CaseIterable, Sendable {
@@ -179,11 +189,22 @@ public struct MPVRenderingQuality: Equatable, Sendable {
     /// - Note: Has no effect with sample-buffer output.
     public let lut: LUT?
 
-    /// Local mpv shader files, applied in order.
-    /// - Note: Has no effect with sample-buffer output.
-    public let shaders: [URL]
+    /// The ordered shader chain for GPU output. The renderer applies each hook at its declared stage.
+    public internal(set) var shaderSources: [ShaderSource]
+
+    /// The local file entries in the shader chain, in application order.
+    public var shaders: [URL] {
+        shaderSources.compactMap {
+            if case let .file(url) = $0 {
+                url
+            } else {
+                nil
+            }
+        }
+    }
 
     /// Creates rendering settings with optional preset overrides.
+    /// Local files in `shaders` precede entries in `shaderSources`. Use `shaderSources` to interleave files and GLSL.
     public init(
         antiringing: Double? = nil,
         chromaAntiringing: Double? = nil,
@@ -196,6 +217,7 @@ public struct MPVRenderingQuality: Equatable, Sendable {
         preset: Preset = .automatic,
         scaling: Scaling? = nil,
         shaders: [URL] = [],
+        shaderSources: [ShaderSource] = [],
         toneMapping: ToneMapping? = nil
     ) {
         self.antiringing = antiringing
@@ -208,7 +230,7 @@ public struct MPVRenderingQuality: Equatable, Sendable {
         self.peakDetection = peakDetection
         self.preset = preset
         self.scaling = scaling
-        self.shaders = shaders
+        self.shaderSources = shaders.map(ShaderSource.file) + shaderSources
         self.toneMapping = toneMapping
     }
 }
@@ -227,8 +249,8 @@ public struct MPVRenderingQualityStatus: Equatable, Sendable {
     /// Requested features that the renderer cannot apply.
     public var unsupportedFeatures: [String]
 
-    /// Whether applying new settings requires recreating the renderer and reloading media.
-    /// Always `true`. Automatic preset selection checks Low Power Mode at renderer creation.
+    /// Whether changing the quality configuration requires recreating the renderer and reloading media.
+    /// Always `true`. Replace just the shader chain during playback with ``MPVSessionCommand/setVideoShaders(_:)``.
     public var requiresReload: Bool {
         true
     }

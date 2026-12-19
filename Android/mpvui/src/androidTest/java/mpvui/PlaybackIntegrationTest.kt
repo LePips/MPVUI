@@ -24,9 +24,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.Ignore
 import org.junit.Assume.assumeTrue
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.junit.runners.model.MultipleFailureException
 import org.json.JSONArray
@@ -56,16 +58,20 @@ import kotlin.math.sqrt
 @RunWith(AndroidJUnit4::class)
 class PlaybackIntegrationTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    // mpv discovers sibling files automatically. Keep each test's sidecars with its own media.
+    @get:Rule val fixtures = TemporaryFolder(instrumentation.targetContext.cacheDir)
     private fun fixture(name: String): String {
-        val file = File(instrumentation.targetContext.cacheDir, name)
+        val file = File(fixtures.root, name)
         file.parentFile?.mkdirs()
         instrumentation.context.assets.open(name).use { input -> file.outputStream().use { input.copyTo(it) } }
         return file.absolutePath
     }
     private fun await(message: String, timeout: Long = 20000, details: (() -> Any?)? = null, predicate: () -> Boolean) {
         val deadline = System.nanoTime() + timeout * 1_000_000
-        while (!predicate() && System.nanoTime() < deadline) Thread.sleep(40)
-        assertTrue("$message: ${details?.invoke() ?: ""}", predicate())
+        while (!predicate()) {
+            if (System.nanoTime() >= deadline) fail("$message: ${details?.invoke() ?: ""}")
+            Thread.sleep(40)
+        }
     }
     private fun session(
         options: Map<String, String> = emptyMap(),
@@ -344,25 +350,22 @@ class PlaybackIntegrationTest {
         await("resumed") { player.state.value.position > 1.5 }
         assertEquals(diagnostics.renderPasses, player.state.value.diagnostics.renderPasses)
     }
-    @Test fun replacingPlayingMediaResetsDecoderForTheNewItem() {
-        val player = MPVPlayer(instrumentation.targetContext, PlayerConfiguration(audio = AudioConfiguration(AudioConfiguration.AudioSession.HOST_MANAGED)))
-        try {
-            ActivityScenario.launch(PlaybackTestActivity::class.java).use { activity ->
-                activity.onActivity { it.video.player = player }
-                val baseline = fixture("baseline.mp4")
-                val multitrack = fixture("multitrack.mkv")
-                for (source in listOf(baseline, multitrack, baseline)) {
-                    player.load(source)
-                    await("replacement loads its own tracks and advances", 30000) {
-                        val state = player.state.value
-                        val matches = if (source == multitrack) state.audioTracks.size >= 2 else state.audioTracks.size == 1 && state.subtitleTracks.isEmpty()
-                        matches && state.position > .2 && state.hasVideoFrame
-                    }
-                    assertNull(player.state.value.error)
-                    assertFrame(activity, "playing media replacement")
-                }
+    @Test fun replacingPlayingMediaResetsDecoderForTheNewItem() = session(
+        hardwareDecoding = HardwareDecoding.AUTOMATIC,
+    ) { player, activity ->
+        val baseline = fixture("baseline.mp4")
+        val multitrack = fixture("multitrack.mkv")
+        for (source in listOf(baseline, multitrack, baseline)) {
+            val previous = player.loadGeneration
+            player.load(source)
+            await("$source loads its own tracks and advances", 30000, details = { player.state.value }) {
+                val state = player.state.value
+                val matches = if (source == multitrack) state.audioTracks.size >= 2 else state.audioTracks.size == 1 && state.subtitleTracks.isEmpty()
+                state.loadGeneration > previous && matches && state.position > .2 && state.hasVideoFrame
             }
-        } finally { player.close() }
+            assertNull(player.state.value.error)
+            assertFrame(activity, "playing media replacement")
+        }
     }
     @Test fun codecMatrixDecodesAndAdvancesOnRealSurface() = session { player, activity ->
         val video = mapOf(
@@ -2274,9 +2277,8 @@ class PlaybackIntegrationTest {
             // The current reader cannot map seeks into a segment whose clock restarted.
             player.seekTo(3.25)
             await("the reset timeline ends at the first discontinuity", details = { player.state.value }) {
-                player.state.value.state == PlaybackState.ENDED
+                player.state.value.let { it.state == PlaybackState.ENDED && it.position in 2.75..3.01 }
             }
-            assertTrue(player.state.value.position in 2.75..3.01)
             assertNull(player.state.value.error)
 
             val previous = player.loadGeneration
@@ -4445,15 +4447,21 @@ class PlaybackIntegrationTest {
         player.close(); player.close(); player.play(); player.seekTo(1.0)
     }
     @Test fun scopedContentUriPreservesUnicodeAndCanSeek() = session { player, activity ->
-        val original = File(fixture("baseline.mp4"))
-        val media = File(original.parentFile, "日本語 🎬.mp4").also { original.copyTo(it, overwrite = true) }
-        val uri = Uri.Builder().scheme("content").authority("${instrumentation.targetContext.packageName}.mpvui-fixtures").appendPath(media.name).build()
-        player.load(uri)
-        await("content URI playback") { player.state.value.position > .2 || player.state.value.error != null }
-        assertNull(player.state.value.error)
-        player.pause(); player.seekTo(1.0)
-        await("content URI seek") { kotlin.math.abs(player.state.value.position - 1.0) < .15 }
-        assertFrame(activity, "content URI")
+        // PlaybackTestProvider only serves direct children of the cache directory.
+        val context = instrumentation.targetContext
+        val media = File.createTempFile("日本語 🎬", ".mp4", context.cacheDir)
+        try {
+            media.writeBytes(fixtureBytes("baseline.mp4"))
+            val uri = Uri.Builder().scheme("content").authority("${context.packageName}.mpvui-fixtures").appendPath(media.name).build()
+            player.load(uri)
+            await("content URI playback") { player.state.value.position > .2 || player.state.value.error != null }
+            assertNull(player.state.value.error)
+            player.pause(); player.seekTo(1.0)
+            await("content URI seek") { abs(player.state.value.position - 1.0) < .15 }
+            assertFrame(activity, "content URI")
+        } finally {
+            media.delete()
+        }
     }
 
     @Test fun apkAssetWithoutAnAuthorityCanLoadAndSeek() = session { player, _ ->

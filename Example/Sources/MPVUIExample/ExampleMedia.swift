@@ -44,13 +44,14 @@ enum ExamplePlayback {
         }
         #endif
         #if os(Android)
+        options["audio-level-meter"] = "yes"
         return .init(additionalOptions: options, nativeVideoFeaturePolicy: .preferFeatures, videoOutput: .automaticAndroid)
         #else
         let useMetalVideoOutput = ProcessInfo.processInfo.arguments.contains("--metal-video-output")
 
         return .init(
             additionalOptions: options,
-            audio: .init(audioSession: .hostManaged),
+            audio: .init(audioSession: .hostManaged, isLevelMeteringEnabled: true),
             videoOutput: useMetalVideoOutput ? .metal : .sampleBuffer
         )
         #endif

@@ -1,7 +1,9 @@
+import Foundation
+
 /// A playback, external playback, or picture-in-picture failure.
 ///
 /// Native failures retain their error code. ``message`` provides diagnostic context.
-public enum MPVPlayerError: Error, Equatable, Sendable {
+public enum MPVPlayerError: LocalizedError, Equatable, Sendable {
 
     /// The picture-in-picture operation that failed or timed out.
     public enum PictureInPictureOperation: Equatable, Sendable {
@@ -56,6 +58,11 @@ public enum MPVPlayerError: Error, Equatable, Sendable {
     case pictureInPictureFailed(operation: PictureInPictureOperation, message: String)
     /// The specified picture-in-picture operation timed out.
     case pictureInPictureTimedOut(operation: PictureInPictureOperation)
+
+    /// The player diagnostic used by Foundation's localized error presentation.
+    public var errorDescription: String? {
+        message
+    }
 
     /// A diagnostic message describing the failure.
     public var message: String {

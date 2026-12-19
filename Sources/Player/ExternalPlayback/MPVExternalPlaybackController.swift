@@ -168,9 +168,9 @@ public final class MPVExternalPlaybackController {
     public func makePreparationPlan(using url: URL? = nil) async throws -> MPVExternalPlaybackPlan {
         try Task.checkCancellation()
 
-        let player = try loadedPlayer()
+        let (player, source) = try loadedMedia(using: url)
         let generation = player.mediaGeneration
-        guard let source = url ?? player.mediaInformation.sourceURL else { throw CancellationError() }
+        try validateSource(source)
 
         let position = player.state == .ended || player.state == .stopped ? .zero : player.position
         let options = await player.externalPlaybackOptions()
@@ -226,10 +226,18 @@ public final class MPVExternalPlaybackController {
     /// Cancellation or failure restores local playback. The user selects the playback destination.
     public func start(using url: URL? = nil) async throws {
         try Task.checkCancellation()
-        let player = try loadedPlayer()
+        let (player, source) = try loadedMedia(using: url)
 
         if isPrepared, url == overrideURL {
             return
+        }
+
+        // A session-local reader cannot be handed off. Reject it before taking control of mpv.
+        do {
+            try validateSource(source)
+        } catch {
+            lastError = error
+            throw error
         }
 
         invalidate(restore: true)
@@ -971,12 +979,18 @@ public final class MPVExternalPlaybackController {
         guard requestID == id else { throw CancellationError() }
     }
 
-    private func loadedPlayer() throws -> MPVPlayer {
-        guard let player, player.mediaInformation.sourceURL != nil, !player.mediaInformation.tracks.isEmpty else {
+    private func loadedMedia(using url: URL?) throws -> (MPVPlayer, URL) {
+        guard let player, let originalURL = player.mediaInformation.sourceURL, !player.mediaInformation.tracks.isEmpty else {
             throw MPVPlayerError.externalPlaybackFailed("Wait for media to load before preparing external playback.")
         }
 
-        return player
+        return (player, url ?? originalURL)
+    }
+
+    private func validateSource(_ url: URL) throws(MPVPlayerError) {
+        if url.scheme == MPVMediaSource.streamScheme {
+            throw MPVPlayerError.externalPlaybackFailed("Provide an AirPlay-compatible URL for media supplied by a reader.")
+        }
     }
 
     private func validateEmbeddedTracks(_ options: MPVMediaPackagingOptions) throws {

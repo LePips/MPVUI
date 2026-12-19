@@ -1167,7 +1167,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "565a6df4532e53177f35ca9d1e42bed94962fca35887e7de76257966c8c6bf69"
+          "sha256": "215edc75fc3e22f420dc59fbb6d2c14954ef3d7fc0dcfbc8abafdb90664223b8"
         },
         {
           "id": "0006-mpv-dovi-yuv",
@@ -1319,6 +1319,41 @@
             "apple"
           ],
           "sha256": "3aaa7644c672fbfb135ecf0e672144cd40b12ec13980b679ce4195db142e7bfe"
+        },
+        {
+          "id": "0035-stream-callback-lifetime",
+          "path": "Build/Patches/mpv/0035-stream-callback-lifetime.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "7a666841e6e34f7fdeb2982b5281fff5e0f96abc9add491aba87f3ba6846cc20"
+        },
+        {
+          "id": "0036-refresh-gpu-next-shaders",
+          "path": "Build/Patches/mpv/0036-refresh-gpu-next-shaders.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "0e635eda36004881a52d8e119f41584f16309e60cd2c5f2d17e51c8a14931aa9"
+        },
+        {
+          "id": "0037-preserve-bluray-chapter-start",
+          "path": "Build/Patches/mpv/0037-preserve-bluray-chapter-start.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b768d861e9a9eeaa83f80bc95c7b2db48169efbe9003e80e433c206d35e2575d"
+        },
+        {
+          "id": "0038-audio-level-meter",
+          "path": "Build/Patches/mpv/0038-audio-level-meter.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "a93eb29d693f704a031a4888f64ca311a440479ca330dc953465bdbce9f34a29"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",

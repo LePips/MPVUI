@@ -25,11 +25,10 @@ struct MPVStoppedResourceTests {
         do {
             let _: [TimedTextSubtitleSnapshot] = try await withCheckedThrowingContinuation { continuation in
                 engine.queue.sync {
-                    engine.sourceURL = source
+                    engine.mediaSource = .init(url: source)
                     engine.securityScopedURL = source
                     engine.externalSecurityScopedURLs = [subtitle]
                     engine.externalTracks = [.init(url: subtitle, type: .subtitle, select: true, subtitleRole: .primary)]
-                    engine.pendingExternalTracks = engine.externalTracks
                     engine.playbackRequestIsActive = true
                     engine.isLoading = true
                     engine.needsSourceLoad = true
@@ -58,7 +57,7 @@ struct MPVStoppedResourceTests {
         engine.queue.sync {
             #expect(engine.sourceURL == nil && engine.securityScopedURL == nil)
             #expect(engine.externalSecurityScopedURLs.isEmpty)
-            #expect(engine.externalTracks.isEmpty && engine.pendingExternalTracks.isEmpty)
+            #expect(engine.externalTracks.isEmpty)
             #expect(engine.handle == nil && engine.diagnosticsTimer == nil)
             #expect(engine.subtitleQueries.isEmpty && engine.lastTextSubtitleSnapshot.isEmpty)
             #expect(engine.seeks.startTime == nil && engine.seeks.queued == nil)
@@ -87,7 +86,7 @@ struct MPVStoppedResourceTests {
             try #require(mpv_set_option_string(handle, "ao", "null") >= 0)
             try #require(mpv_initialize(handle) >= 0)
             engine.lifecycleDiagnostics.handlesCreated = 1
-            engine.sourceURL = TestPaths.baselineMedia
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
             engine.securityScopedURL = TestPaths.baselineMedia
             engine.externalSecurityScopedURLs = [URL(fileURLWithPath: "/tmp/quit.srt")]
 
@@ -98,7 +97,6 @@ struct MPVStoppedResourceTests {
                 subtitleRole: .primary
             )]
 
-            engine.pendingExternalTracks = engine.externalTracks
             engine.isLoading = true
             engine.isSeeking = true
             engine.playbackRequestIsActive = true
@@ -114,7 +112,7 @@ struct MPVStoppedResourceTests {
             #expect(engine.diagnosticsTimer == nil)
             #expect(engine.sourceURL == nil && engine.securityScopedURL == nil)
             #expect(engine.externalSecurityScopedURLs.isEmpty)
-            #expect(engine.externalTracks.isEmpty && engine.pendingExternalTracks.isEmpty)
+            #expect(engine.externalTracks.isEmpty)
             #expect(!engine.playbackRequestIsActive && !engine.isLoading && !engine.isSeeking)
             #expect(engine.isStoppedForResourceRelease && engine.isPaused && engine.lastState == .stopped)
             #expect(engine.lifecycleDiagnostics.handlesDestroyed == 1)
@@ -129,7 +127,7 @@ struct MPVStoppedResourceTests {
         let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
 
         engine.queue.sync {
-            engine.sourceURL = TestPaths.baselineMedia
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
             engine.playbackRequestIsActive = true
             engine.isLoading = true
             engine.needsSourceLoad = true
@@ -157,7 +155,7 @@ struct MPVStoppedResourceTests {
             #expect(engine.seeks.startTime == nil && engine.seeks.queued == nil)
             #expect(engine.lastPosition == .zero && engine.isPaused)
             #expect(engine.securityScopedURL == nil && engine.externalSecurityScopedURLs.isEmpty)
-            #expect(engine.externalTracks.count == 1 && engine.pendingExternalTracks.count == 1)
+            #expect(engine.externalTracks.count == 1 && engine.externalTracks.first?.isLoaded == false)
             #expect(engine.desiredProperties["audio-delay"] == "0.25")
         }
 

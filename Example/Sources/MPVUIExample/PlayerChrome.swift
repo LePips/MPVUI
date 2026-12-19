@@ -5,7 +5,6 @@ import SwiftUI
 struct PlayerChrome: View {
 
     let model: PlayerModel
-    let media: [ExampleMedia]
 
     @Binding
     var showFiles: Bool
@@ -65,7 +64,7 @@ struct PlayerChrome: View {
                 #else
                 Spacer(minLength: 0)
                 #endif
-                if let error = model.selectionError ?? model.error {
+                if let error = model.error {
                     Text(error)
                         .font(.callout)
                         .padding()
@@ -82,10 +81,10 @@ struct PlayerChrome: View {
                         #endif
                         Button("Open URL…") { showURL = true }
 
-                        if !media.isEmpty {
+                        if !model.media.isEmpty {
                             Divider()
 
-                            ForEach(media) { item in
+                            ForEach(model.media) { item in
                                 Button(item.name) { model.load(item.url) }
                             }
                         }
@@ -142,7 +141,7 @@ struct PlayerChrome: View {
                 }
                 .playerControlsVisible(showControls)
 
-                PlaybackTimeline(model: model)
+                PlaybackTimeline(model: model, showsWaveform: showControls && !showsAirPlaySurface)
                     .playerControlsVisible(showControls)
             }
             .padding(.horizontal, 24)

@@ -1,0 +1,36 @@
+Subject: [PATCH] Preserve transport packets after a Blu-ray seek
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 96c6ae6..87d2462 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -1315,7 +1315,13 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
+ static void demux_drop_buffers_lavf(demuxer_t *demuxer)
+ {
+     lavf_priv_t *priv = demuxer->priv;
+-    av_seek_frame(priv->avfc, -1, 0, 1);
++    // libbluray already positioned the disc. A timestamp seek here probes
++    // MPEG-TS packets and consumes the start of the new chapter. Reset only
++    // AVIO's logical position and EOF state via the disc mp_seek callback.
++    if (priv->is_dvd_bd && matches_avinputformat_name(priv, "mpegts"))
++        avio_seek(priv->avfc->pb, 0, SEEK_SET);
++    else
++        av_seek_frame(priv->avfc, -1, 0, AVSEEK_FLAG_BACKWARD);
+     demux_flush(demuxer);
+     stream_drop_buffers(priv->stream);
+     avio_flush(priv->avfc->pb);
+diff --git a/demux/demux.c b/demux/demux.c
+index fa45e1c..122fe49 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -3795,6 +3795,10 @@ static void switch_to_fresh_cache_range(struct demux_internal *in)
+ {
+     if (!in->seekable_cache && in->current_range) {
+         clear_cached_range(in, in->current_range);
++        // Match switch_current_range(). Once the queues are empty there
++        // is no track refresh overlap. Keep the first packet of each stream.
++        for (int n = 0; n < in->num_streams; n++)
++            in->streams[n]->ds->refreshing = false;
+         return;
+     }
+ 

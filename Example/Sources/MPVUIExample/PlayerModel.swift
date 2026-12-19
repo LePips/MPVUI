@@ -17,14 +17,14 @@ final class PlayerModel {
     var selectedName = "Choose a video"
     var selectionError: String?
     var hasMedia = false
-    var audioSessionError: String?
-
     @ObservationIgnored
-    let media: [ExampleMedia]
+    let media = ExampleMedia.bundled()
     #if !os(Android)
     @ObservationIgnored
     let subtitleStream: AsyncStream<TextSubtitleSnapshot>
     #endif
+    private var audioSessionError: String?
+
     @ObservationIgnored
     private let mediaAccess = ExampleMediaAccess()
     @ObservationIgnored
@@ -61,7 +61,7 @@ final class PlayerModel {
     }
 
     var error: String? {
-        audioSessionError ?? player.lastError?.message
+        selectionError ?? audioSessionError ?? player.lastError?.message
     }
 
     var inPictureInPicture: Bool {
@@ -85,9 +85,8 @@ final class PlayerModel {
         )
     }
 
-    init(configuration: MPVPlayerConfiguration = ExamplePlayback.configuration, media: [ExampleMedia]? = nil) {
-        player = MPVPlayer(configuration: configuration)
-        self.media = media ?? ExampleMedia.bundled()
+    init() {
+        player = MPVPlayer(configuration: ExamplePlayback.configuration)
         #if !os(Android)
         // Enable interception before the initial load so native text subtitles never flash.
         player.setTextSubtitleInterceptionEnabled(true)
@@ -97,9 +96,7 @@ final class PlayerModel {
         // The host-managed session must be active before the first file opens.
         audioSessionError = ExampleAudioSession.activate()
         #endif
-        if let first = self.media
-            .first
-        {
+        if let first = media.first {
             load(first.url)
         }
     }

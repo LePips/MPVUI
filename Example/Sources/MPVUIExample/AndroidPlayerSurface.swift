@@ -80,6 +80,10 @@ final class AndroidPlayer: Observable {
         }
     }
 
+    func audioBandLevels() async -> [Double]? {
+        await controller.session.audioBandLevels()
+    }
+
     func seek(to time: Duration) {
         controller.seek(to: time)
     }

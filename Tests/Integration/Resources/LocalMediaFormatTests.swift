@@ -1059,7 +1059,7 @@ struct LocalMediaFormatTests {
         let disc = try TestPaths.testMedia("bluray/BDMV/MovieObject.bdmv")
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let options = ["vd": "h264,-", "ad": "pcm_bluray,-", "audio": "auto", "sid": "1", "aid": "1"]
+        let options = ["vd": "h264,-", "ad": "pcm_bluray,-", "audio": "1", "sid": "1"]
         let session = try NativePlaybackSession(options: options)
         defer { session.close() }
         try await session.load(disc)
@@ -1071,8 +1071,18 @@ struct LocalMediaFormatTests {
         try await eventually("the first Blu-ray chapter displays its PGS cue") {
             try brightPixelSamples(in: screenshot(session, mode: "subtitles")) > 4
         }
+        // A chapter change queues its own seek. Finish it before the audio
+        // switch refreshes the demuxer and the next exact seek is submitted.
+        while session.consumePlaybackRestart() {}
         try session.command(["set", "chapter", "1"])
+        try await eventually("the second Blu-ray chapter starts") { session.consumePlaybackRestart() }
+        #expect(session.property("chapter")?.integerValue == 1)
+        #expect(abs((session.property("time-pos")?.doubleValue ?? -1) - 2) < 0.1)
         try session.command(["set", "aid", "2"])
+        try await eventually("the Spanish LPCM decoder is ready") {
+            session.property("current-tracks/audio/lang")?.stringValue == "spa"
+                && session.property("audio-params/samplerate")?.integerValue == 48000
+        }
         try await seek(session, to: 2.5)
         try await expectPrimaryColor(2, session)
         #expect(session.property("chapter")?.integerValue == 1)

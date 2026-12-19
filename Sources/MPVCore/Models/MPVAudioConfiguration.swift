@@ -62,14 +62,20 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
     /// Source layouts eligible for Apple's spatializer. Defaults to `.automatic`.
     public let spatialization: Spatialization
 
-    /// Creates audio settings with the specified decoding, spatialization, and session policies.
+    /// Measures decoded PCM for ``MPVSession/audioLevel()`` and ``MPVSession/audioBandLevels()``.
+    /// Disabled by default. Compressed passthrough remains unchanged.
+    public let isLevelMeteringEnabled: Bool
+
+    /// Creates the audio settings for a playback session.
     public init(
         audioSession: AudioSession = .automatic,
         dolbyDecoding: DolbyDecoding = .automatic,
-        spatialization: Spatialization = .automatic
+        spatialization: Spatialization = .automatic,
+        isLevelMeteringEnabled: Bool = false
     ) {
         self.audioSession = audioSession
         self.dolbyDecoding = dolbyDecoding
         self.spatialization = spatialization
+        self.isLevelMeteringEnabled = isLevelMeteringEnabled
     }
 }

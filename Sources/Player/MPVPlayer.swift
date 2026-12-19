@@ -58,6 +58,9 @@ public final class MPVPlayer {
     /// Decoder and rendering counters reported by the active engine.
     public private(set) var playbackDiagnostics = MPVPlaybackDiagnostics()
 
+    /// The ordered GLSL hooks selected for local Metal playback, including hooks queued before a video opens.
+    public private(set) var videoShaders: [MPVRenderingQuality.ShaderSource]
+
     /// Configured color target and its evidence, separate from screen luminance.
     public private(set) var renderColorStatus: MPVRenderColorStatus = .unknown
 
@@ -199,6 +202,7 @@ public final class MPVPlayer {
     /// Creates an empty player with the supplied configuration.
     public init(configuration: MPVPlayerConfiguration = .init()) {
         self.configuration = configuration
+        videoShaders = configuration.videoOutput == .metal ? configuration.renderingQuality.shaderSources : []
         dolbyVisionStatus = MPVDolbyVisionStatus(requestedPolicy: configuration.dolbyVisionPolicy)
         volume = configuration.volume
         playbackRate = configuration.playbackRate
@@ -243,6 +247,20 @@ public final class MPVPlayer {
         playbackEvents.subscribeToTiming()
     }
 
+    /// Returns the current PCM level as linear RMS in `0...1`, before volume and mute.
+    /// Enable ``MPVAudioConfiguration/isLevelMeteringEnabled`` when creating the player.
+    /// Returns `nil` when the player has no measurement, including during pause or passthrough.
+    public func audioLevel() async -> Double? {
+        await readAudioMeter { await $0.audioLevel() }
+    }
+
+    /// Returns five linear RMS levels in `0...1` from bass to treble, before volume and mute.
+    /// The bands cross over near 120, 400, 1,400 and 4,500 Hz.
+    /// Requires ``MPVAudioConfiguration/isLevelMeteringEnabled`` and returns `nil` when unavailable.
+    public func audioBandLevels() async -> [Double]? {
+        await readAudioMeter { await $0.audioBandLevels() }
+    }
+
     /// Loads new media. Audio-only media plays without a video view.
     ///
     /// Omitted options use the configuration. Negative start times become zero.
@@ -254,6 +272,11 @@ public final class MPVPlayer {
         playAutomatically: Bool? = nil,
         startTime: Duration? = nil
     ) {
+        load(.init(url: url), playAutomatically: playAutomatically, startTime: startTime)
+    }
+
+    /// Plays a media source, opening a fresh reader when playback restarts.
+    public func load(_ source: MPVMediaSource, playAutomatically: Bool? = nil, startTime: Duration? = nil) {
         storedExternalPlayback?.invalidate(restore: false)
         cancelAutoplayDisplayPreparation()
 
@@ -277,7 +300,7 @@ public final class MPVPlayer {
         currentChapterIndex = nil
         hasPlaybackFrame = false
         bufferStatus = .empty
-        mediaInformation = MPVMediaInformation(sourceURL: url)
+        mediaInformation = MPVMediaInformation(sourceURL: source.url)
         playbackDiagnostics = MPVPlaybackDiagnostics()
         renderColorStatus = .unknown
         dolbyVisionStatus = MPVDolbyVisionStatus(requestedPolicy: configuration.dolbyVisionPolicy)
@@ -292,7 +315,7 @@ public final class MPVPlayer {
         let waitForDisplayMatching = false
         #endif
         engine?.load(
-            url,
+            source,
             playAutomatically: playAutomatically,
             startTime: normalizedStartTime,
             generation: playbackGeneration,
@@ -495,6 +518,15 @@ public final class MPVPlayer {
         engine?.setPlaybackRate(normalized)
     }
 
+    /// Replaces the shader chain on the current Metal video. Pass an empty array to restore the original picture.
+    /// The selection persists across loads. Observe ``videoShaders`` for accepted list changes,
+    /// ``lastError`` for rejected updates, and ``logHandler`` for shader compiler messages.
+    public func setVideoShaders(_ shaders: [MPVRenderingQuality.ShaderSource]) {
+        guard allowLocalPlaybackOperation("Video shaders") else { return }
+
+        engine?.setVideoShaders(shaders)
+    }
+
     /// Selects a video, audio, or subtitle track using its ``MPVMediaTrack/id``.
     /// Selects subtitle tracks as primary. Use ``selectSubtitle(_:for:)``
     /// to choose a secondary track.
@@ -564,8 +596,8 @@ public final class MPVPlayer {
     /// Imports an external resource and returns its tracks after native loading finishes.
     ///
     /// Call after loading a source. Requests made before media readiness wait for it.
-    /// Repeated loads of the same URL and category reuse the existing tracks. A client
-    /// identity cannot describe different URLs within the same source load.
+    /// Repeated loads of the same source and category reuse the existing tracks.
+    /// A client identity identifies one resource per category within the current media item.
     /// Canceling the task, stopping, or replacing the source cancels an outstanding request.
     /// Newer track selections take precedence over the descriptor's selection.
     ///
@@ -780,6 +812,16 @@ public final class MPVPlayer {
         storedExternalPlayback = controller
 
         return controller
+    }
+
+    private func readAudioMeter<Value: Sendable>(_ read: @Sendable (MPVSession) async -> Value?) async -> Value? {
+        guard state == .playing, !isUsingExternalPlayback, let engine else { return nil }
+
+        let generation = playbackGeneration
+        let value = await read(engine)
+        guard generation == playbackGeneration, state == .playing, !isUsingExternalPlayback else { return nil }
+
+        return value
     }
 
     private func seekAndWait(
@@ -1258,6 +1300,12 @@ extension MPVPlayer {
         let update = emission.update
         let snapshot = emission.snapshot
 
+        // A shader selection belongs to the player and can arrive after the current item or route changes.
+        if case let .videoShaders(shaders) = update {
+            videoShaders = shaders
+            return
+        }
+
         if isUsingExternalPlayback {
             if case let .log(log) = update {
                 logHandler?(log)
@@ -1311,7 +1359,7 @@ extension MPVPlayer {
         case .prepareDisplayForAutoplay:
             prepareDisplayForAutoplay()
 
-        case .playbackReady, .seekCompleted, .externalTrackLoaded:
+        case .playbackReady, .seekCompleted, .externalTrackLoaded, .videoShaders:
             break
 
         case let .buffer(status):
@@ -1392,6 +1440,7 @@ extension MPVPlayer {
         snapshot.mediaInformation = mediaInformation
         snapshot.buffer = bufferStatus
         snapshot.diagnostics = playbackDiagnostics
+        snapshot.videoShaders = videoShaders
         snapshot.isDiagnosticsEnabled = isDiagnosticsEnabled
         snapshot.color = renderColorStatus
         snapshot.dolbyVision = dolbyVisionStatus

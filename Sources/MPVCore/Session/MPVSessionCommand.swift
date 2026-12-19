@@ -6,6 +6,8 @@ public enum MPVSessionCommand: Sendable {
     /// Replaces the source. Omitted options use the session defaults.
     /// Audio-only media starts without a surface. Enabled video waits for one.
     case load(URL, playAutomatically: Bool? = nil, startTime: Duration? = nil)
+    /// Replaces the current item with a reopenable media source.
+    case loadSource(MPVMediaSource, playAutomatically: Bool? = nil, startTime: Duration? = nil)
     /// Starts or resumes playback, including replay after stop.
     case play
     /// Pauses without discarding the user's source.
@@ -38,6 +40,8 @@ public enum MPVSessionCommand: Sendable {
     case disableTrack(MPVTrackType)
     /// Enables or disables text subtitle interception and delivery.
     case setTextSubtitleInterceptionEnabled(Bool)
+    /// Replaces the ordered GPU shader chain during playback. Pass an empty array to clear it.
+    case setVideoShaders([MPVRenderingQuality.ShaderSource])
     /// Enables or disables detailed diagnostics sampling.
     case setDiagnosticsEnabled(Bool)
     /// Sets a caller-owned native property.
@@ -121,6 +125,16 @@ public extension MPVSession {
                     sourceArgument: sourceArgument
                 )
 
+            case let .loadSource(source, playAutomatically, startTime):
+                generation &+= 1
+                load(
+                    source,
+                    playAutomatically: playAutomatically,
+                    startTime: startTime,
+                    generation: generation,
+                    sourceArgument: sourceArgument
+                )
+
             case .play: play()
 
             case .pause: pause()
@@ -154,6 +168,8 @@ public extension MPVSession {
             case let .disableTrack(value): disableTrack(value)
 
             case let .setTextSubtitleInterceptionEnabled(value): setTextSubtitleInterceptionEnabled(value)
+
+            case let .setVideoShaders(sources): setVideoShaders(sources)
 
             case let .setDiagnosticsEnabled(value): setDiagnosticsEnabled(value)
 

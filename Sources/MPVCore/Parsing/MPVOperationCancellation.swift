@@ -10,7 +10,13 @@ package final class MPVOperationCancellation: @unchecked Sendable {
         lock.withLock { cancelled }
     }
 
-    package func cancel() {
-        lock.withLock { cancelled = true }
+    @discardableResult
+    package func cancel() -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+
+            cancelled = true
+            return true
+        }
     }
 }

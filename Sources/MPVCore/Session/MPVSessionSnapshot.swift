@@ -32,6 +32,8 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
     public package(set) var mediaInformation: MPVMediaInformation = .empty
     /// Demuxer cache and buffering state.
     public package(set) var buffer: MPVBufferStatus = .empty
+    /// The ordered shader chain selected for GPU playback, including requests queued before playback.
+    public package(set) var videoShaders: [MPVRenderingQuality.ShaderSource] = []
     /// Copied decoder and renderer diagnostics.
     public package(set) var diagnostics = MPVPlaybackDiagnostics()
     /// Whether detailed diagnostics sampling is enabled.
@@ -163,6 +165,9 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
             if let total = value.duration {
                 duration = total
             }
+
+        case let .videoShaders(value):
+            videoShaders = value
 
         case let .diagnostics(value):
             diagnostics = value

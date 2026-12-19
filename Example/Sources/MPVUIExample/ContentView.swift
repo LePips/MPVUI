@@ -95,7 +95,6 @@ struct PlayerScreen: View {
             if !model.inPictureInPicture {
                 PlayerChrome(
                     model: model,
-                    media: model.media,
                     showFiles: $showFiles,
                     showURL: $showURL,
                     showInfo: $showInfo,

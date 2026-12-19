@@ -5,8 +5,10 @@
 
 #if defined(__APPLE__)
 #include <Libmpv/client.h>
+#include <Libmpv/stream_cb.h>
 #else
 #include <mpv/client.h>
+#include <mpv/stream_cb.h>
 #endif
 
 #endif

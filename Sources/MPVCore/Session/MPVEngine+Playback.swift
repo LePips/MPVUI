@@ -2,14 +2,47 @@ import CMPV
 import Dispatch
 import Foundation
 
+public extension MPVSession {
+
+    /// Returns the linear RMS level across channels at the audio playback clock, before volume and mute.
+    /// The range is `0...1`, with zero for silence. Returns `nil` when metering is disabled,
+    /// playback is not advancing, or decoded PCM is unavailable.
+    func audioLevel() async -> Double? {
+        await readAudioMeter { $0.getDouble("audio-level") }
+    }
+
+    /// Returns five linear RMS levels in `0...1` from bass to treble, before volume and mute.
+    /// The bands cross over near 120, 400, 1,400 and 4,500 Hz.
+    /// Returns `nil` under the same conditions as ``audioLevel()``.
+    func audioBandLevels() async -> [Double]? {
+        await readAudioMeter { session in
+            guard let bands = session.getNode("audio-band-levels")?.arrayValue, bands.count == 5 else { return nil }
+
+            let levels = bands.compactMap(\.doubleValue)
+            guard levels.count == bands.count, levels.allSatisfy({ (0 ... 1).contains($0) }) else { return nil }
+
+            return levels
+        }
+    }
+
+    private func readAudioMeter<Value: Sendable>(_ read: @escaping @Sendable (MPVSession) -> Value?) async -> Value? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: lastState == .playing ? read(self) : nil)
+            }
+        }
+    }
+}
+
 // Loads sources and applies playback controls.
 package extension MPVSession {
 
     var requestedVideoSelection: String {
-        desiredProperties["vid"]
+        let value = desiredProperties["vid"]
             ?? configuration.additionalOptions["vid"]
             ?? configuration.additionalOptions["video"]
             ?? "auto"
+        return selectionWhileRestoring(value, for: "vid")
     }
 
     static func pauseValue(playing: Bool, heldForDisplay: Bool) -> String {
@@ -47,6 +80,25 @@ package extension MPVSession {
         sourceArgument: String? = nil,
         waitForDisplayMatching: Bool = false
     ) {
+        load(
+            .init(url: url),
+            playAutomatically: playAutomatically,
+            startTime: startTime,
+            generation: generation,
+            sourceArgument: sourceArgument,
+            waitForDisplayMatching: waitForDisplayMatching
+        )
+    }
+
+    func load(
+        _ source: MPVMediaSource,
+        playAutomatically: Bool?,
+        startTime: Duration?,
+        generation: UInt64,
+        sourceArgument: String? = nil,
+        waitForDisplayMatching: Bool = false
+    ) {
+        let url = source.url
         queue.async { [weak self] in
             guard let self, !self.isClosed else {
                 return
@@ -62,7 +114,11 @@ package extension MPVSession {
                 self.desiredProperties.removeValue(forKey: "hwdec")
 
                 let display = self.renderTarget?.displayCapabilities ?? .unknown
-                let output = MPVAndroidOutputPolicy.output(self.configuration, display: display)
+                let output = MPVAndroidOutputPolicy.output(
+                    self.configuration,
+                    display: display,
+                    renderingQuality: self.requestedRenderingQuality
+                )
 
                 if output != self.videoOutput {
                     self.destroyHandle(preservePlayback: false)
@@ -85,6 +141,7 @@ package extension MPVSession {
                 startTime: startTime
             )
 
+            self.latestSnapshot.videoShaders = previousSnapshot.videoShaders
             self.latestSnapshot.volume = previousSnapshot.volume
             self.latestSnapshot.isMuted = previousSnapshot.isMuted
             self.latestSnapshot.playbackRate = previousSnapshot.playbackRate
@@ -98,8 +155,8 @@ package extension MPVSession {
             self.stopSecurityScopedAccess()
             self.stopExternalSecurityScopedAccess()
             self.externalTracks.removeAll()
-            self.pendingExternalTracks.removeAll()
-            self.sourceURL = url
+            self.streams.reset()
+            self.mediaSource = source
             self.sourceArgument = sourceArgument
 
             self.needsSourceLoad = true
@@ -234,7 +291,6 @@ package extension MPVSession {
             self.isWaitingForDisplayPreparation = false
             self.needsSourceLoad = false
             self.fatalPlaybackError = nil
-            self.pendingExternalTracks = self.externalTracks
 
             if self.handle != nil, self.isFileLoaded || self.isLoading {
                 let status = self.runCommand(["stop"])
@@ -306,10 +362,13 @@ package extension MPVSession {
 
     func loadPendingSourceIfPossible() {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard needsSourceLoad, handle != nil, let sourceURL else { return }
+        guard needsSourceLoad, handle != nil, let mediaSource else { return }
 
         resetFileLocalPlaybackPolicyOverrides()
-        var arguments = ["loadfile", sourceArgument ?? platform.mediaPath(sourceURL), "replace"]
+        // Each replay or native recreation gets fresh failure state and reader factories.
+        streams.reset()
+        let url = bindStream(mediaSource, as: .primary)
+        var arguments = ["loadfile", sourceArgument ?? platform.mediaPath(url), "replace"]
         if let start = seeks.startTime, start > .zero {
             arguments += ["-1", "start=\(Self.format(start))"]
         }
@@ -370,6 +429,19 @@ package extension MPVSession {
         configurePreciseSeekOffset()
 
         applyStartupSeek()
+
+        // mpv restores the previous file's option backups and can reset track
+        // IDs when the layout changes. Reapply the available selections here,
+        // before decoding starts, including an explicit Off after reader failure.
+        for name in ["aid", "sid", "secondary-sid"] {
+            guard let desired = desiredProperties[name] else { continue }
+
+            let available = selectionWhileRestoring(desired, for: name)
+            let status = setPropertyImmediately("file-local-options/\(name)", to: available)
+            if status < 0 {
+                publishCommandError(status, context: "Restore \(name)")
+            }
+        }
 
         // Apply the current item's selection before mpv creates either decoder.
         // Without a surface, video stays disabled even for embedded cover art.
@@ -462,7 +534,6 @@ package extension MPVSession {
         for index in externalTracks.indices {
             externalTracks[index].isLoaded = false
         }
-        pendingExternalTracks = externalTracks
         startSecurityScopedAccessIfNeeded(for: sourceURL)
         publishState(.loading)
         if handle == nil {

@@ -143,6 +143,11 @@ package enum MPVOptionOwnership {
             return deinterlace.mode != .disabled
         }
 
-        return name.hasPrefix("glsl-shaders-")
+        return isShaderList(name)
+    }
+
+    static func isShaderList(_ rawName: String) -> Bool {
+        let name = normalizedProperty(rawName)
+        return name == "glsl-shaders" || name == "glsl-shader" || name.hasPrefix("glsl-shaders-")
     }
 }

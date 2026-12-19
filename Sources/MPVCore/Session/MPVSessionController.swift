@@ -13,6 +13,8 @@ public final class MPVSessionController {
     public let session: MPVSession
     /// Normalized settings used to create the session.
     public let configuration: MPVSessionConfiguration
+    /// The ordered shader chain selected for GPU playback, including requests queued before playback.
+    public private(set) var videoShaders: [MPVRenderingQuality.ShaderSource] = []
     /// Current playback lifecycle.
     public private(set) var state: MPVPlaybackState = .idle
     /// Current source position.
@@ -108,6 +110,11 @@ public final class MPVSessionController {
         ))
     }
 
+    /// Plays an app-supplied media source with the same timeline and controls as a URL.
+    public func load(_ source: MPVMediaSource, playAutomatically: Bool? = nil, startTime: Duration? = nil) {
+        send(.loadSource(source, playAutomatically: playAutomatically, startTime: startTime))
+    }
+
     /// Resumes playback.
     public func play() {
         send(.play)
@@ -156,6 +163,11 @@ public final class MPVSessionController {
     /// Selects or disables one subtitle role.
     public func selectSubtitle(_ id: MPVMediaTrackIdentifier?, for role: MPVSubtitleRole = .primary) {
         send(.selectSubtitle(id, for: role))
+    }
+
+    /// Replaces the GPU shader chain during playback. Pass an empty array to clear it.
+    public func setVideoShaders(_ sources: [MPVRenderingQuality.ShaderSource]) {
+        send(.setVideoShaders(sources))
     }
 
     /// Enables or disables detailed diagnostics sampling.
@@ -225,6 +237,10 @@ public final class MPVSessionController {
 
         if bufferStatus != value.buffer {
             bufferStatus = value.buffer
+        }
+
+        if videoShaders != value.videoShaders {
+            videoShaders = value.videoShaders
         }
 
         if playbackDiagnostics != value.diagnostics {

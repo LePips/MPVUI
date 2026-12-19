@@ -36,6 +36,10 @@ flowchart TB
 
 `MPVSession` orders commands, event processing, source changes, queries, and shutdown on one serial queue. It copies native event data before libmpv can reuse the memory. Shutdown rejects late callbacks and completes or cancels pending work before releasing resources.
 
+Swift callers use `MPVMediaSource` for both primary media and external tracks. A source can hold a URL, immutable bytes, or a factory for seekable readers. The session retains the factory across replay. Each native open gets an independent reader, and libmpv requests data on its own threads. Audio and video generators implement `MPVPCMReader` or `MPVVideoFrameReader` to supply Float32 audio or packed RGB video at an absolute frame position. The core handles container framing and byte seeks.
+
+GPU outputs apply an ordered chain of mpv GLSL hooks to decoded video from any source. The initial rendering configuration and the live `setVideoShaders(_:)` control accept local files and inline shader text. Replacing the chain updates the current picture while preserving the playback timeline and track selections.
+
 | Component                                                            | Responsibility                                                                                              |
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | [`MPVCore`](../Sources/MPVCore/)                                     | Shared models, session ownership, playback state, parsing, subtitle queries, and command and output policy. |

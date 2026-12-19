@@ -226,11 +226,14 @@ package extension MPVSession {
             }
 
             if !resolution.shaderPaths.isEmpty {
-                effective["glsl-shaders"] = getString("glsl-shaders")
+                effective["glsl-shaders"] = getNode("glsl-shaders")?.arrayValue?
+                    .compactMap(\.stringValue)
+                    .map { $0.hasPrefix("memory://") ? "inline GLSL" : $0 }
+                    .joined(separator: ":")
             }
 
             result.renderingQuality = MPVRenderingQualityStatus(
-                requested: configuration.renderingQuality,
+                requested: requestedRenderingQuality,
                 resolvedPreset: resolution.preset,
                 backend: videoOutput,
                 effectiveOptions: effective,

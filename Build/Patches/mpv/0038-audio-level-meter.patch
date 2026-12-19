@@ -1,0 +1,289 @@
+Subject: [PATCH] Measure decoded PCM level and five frequency bands at the playback clock
+
+diff --git a/options/options.c b/options/options.c
+--- a/options/options.c
++++ b/options/options.c
+@@ -686,6 +686,7 @@
+ 
+     // set a-v distance
+     {"audio-delay", OPT_FLOAT(audio_delay)},
++    {"audio-level-meter", OPT_BOOL(audio_level_meter)},
+ 
+ // ------------------------- codec/vfilter options --------------------
+ 
+diff --git a/options/options.h b/options/options.h
+--- a/options/options.h
++++ b/options/options.h
+@@ -262,6 +262,7 @@
+     float hr_seek_demuxer_offset;
+     bool hr_seek_framedrop;
+     float audio_delay;
++    bool audio_level_meter;
+     float default_max_pts_correction;
+     int autosync;
+     int frame_dropping;
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -195,6 +195,7 @@
+ 
+     bool out_eof;
+     double last_out_pts;
++    struct audio_meter *meter;
+ 
+     double start_pts;
+     bool start_pts_known;
+@@ -502,6 +503,8 @@
+ int init_audio_decoder(struct MPContext *mpctx, struct track *track);
+ int reinit_audio_filters(struct MPContext *mpctx);
+ double playing_audio_pts(struct MPContext *mpctx);
++#define MP_AUDIO_BANDS 5
++double playing_audio_level(struct MPContext *mpctx, double *bands);
+ void fill_audio_out_buffers(struct MPContext *mpctx);
+ double written_audio_pts(struct MPContext *mpctx);
+ void clear_audio_output_buffers(struct MPContext *mpctx);
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -257,6 +257,7 @@
+ 
+ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ {
++    TA_FREEP(&ao_c->meter);
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
+     ao_c->out_eof = false;
+     ao_c->start_pts_known = false;
+@@ -686,6 +687,165 @@
+     return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
+ }
+ 
++// Keep only per-window energy, never frame references. Both metering and
++// property reads run on the playback thread, before the AO applies gain.
++struct level_window {
++    double start, end;
++    double energy;
++    double bands[MP_AUDIO_BANDS];
++    int samples;
++};
++
++struct meter_split {
++    double low, high, a1, a2;
++};
++
++struct meter_delay {
++    double z1, z2;
++};
++
++struct audio_meter {
++    struct level_window windows[512]; // ~20 seconds, including output lookahead
++    int current;
++    int rate, channels, num_splits;
++    struct meter_split splits[MP_AUDIO_BANDS - 1];
++    struct meter_delay delay[MP_NUM_CHANNELS][MP_AUDIO_BANDS - 1];
++};
++
++static struct audio_meter *new_meter(struct ao_chain *chain, int rate, int channels)
++{
++    struct audio_meter *m = talloc_zero(chain, struct audio_meter);
++    m->rate = rate;
++    m->channels = channels;
++
++    // Each second-order Butterworth crossover shares a denominator between
++    // low and high outputs. Stop at Nyquist for low-rate sources.
++    static const int hz[MP_AUDIO_BANDS - 1] = {120, 400, 1400, 4500};
++    for (int i = 0; i < MP_ARRAY_SIZE(hz) && 2 * hz[i] < rate; i++) {
++        double omega = 2 * M_PI * hz[i] / rate;
++        double c = cos(omega), alpha = sin(omega) / sqrt(2.0);
++        double scale = 1 / (1 + alpha);
++        m->splits[m->num_splits++] = (struct meter_split){
++            .low = (1 - c) * scale / 2,
++            .high = (1 + c) * scale / 2,
++            .a1 = 2 * c * scale,
++            .a2 = (alpha - 1) * scale,
++        };
++    }
++    return m;
++}
++
++static void measure_sample(struct audio_meter *m, struct level_window *w,
++                           int channel, double sample)
++{
++    // Split each channel independently so opposite phases cannot cancel.
++    w->energy += sample * sample;
++    for (int i = 0; i < m->num_splits; i++) {
++        const struct meter_split *s = &m->splits[i];
++        struct meter_delay *d = &m->delay[channel][i];
++        double v = sample + s->a1 * d->z1 + s->a2 * d->z2;
++        double low = s->low * (v + 2 * d->z1 + d->z2);
++        w->bands[i] += low * low;
++        sample = s->high * (v - 2 * d->z1 + d->z2);
++        d->z2 = d->z1;
++        d->z1 = v;
++    }
++    w->bands[m->num_splits] += sample * sample;
++}
++
++static double pcm_sample(const void *data, int i, int format)
++{
++    switch (format) {
++    case AF_FORMAT_U8:     return (((const uint8_t *)data)[i] - 128) / 128.0;
++    case AF_FORMAT_S16:    return ((const int16_t *)data)[i] / 0x1p15;
++    case AF_FORMAT_S32:    return ((const int32_t *)data)[i] / 0x1p31;
++    case AF_FORMAT_S64:    return ((const int64_t *)data)[i] / 0x1p63;
++    case AF_FORMAT_FLOAT:  return ((const float *)data)[i];
++    case AF_FORMAT_DOUBLE: return ((const double *)data)[i];
++    default:               return 0;
++    }
++}
++
++static void measure_audio(struct ao_chain *chain, struct mp_aframe *af)
++{
++    int format = af_fmt_from_planar(mp_aframe_get_format(af));
++    double pts = mp_aframe_get_pts(af);
++    double rate = mp_aframe_get_effective_rate(af);
++    if (!af_fmt_is_pcm(format) || pts == MP_NOPTS_VALUE || rate <= 0) {
++        TA_FREEP(&chain->meter);
++        return;
++    }
++
++    int channels = mp_aframe_get_channels(af);
++    int sample_rate = mp_aframe_get_rate(af);
++    if (chain->meter && (chain->meter->rate != sample_rate ||
++                         chain->meter->channels != channels))
++        TA_FREEP(&chain->meter);
++    if (!chain->meter)
++        chain->meter = new_meter(chain, sample_rate, channels);
++    struct audio_meter *m = chain->meter;
++    uint8_t **data = mp_aframe_get_data_ro(af);
++    int planes = mp_aframe_get_planes(af);
++    int stride = channels / planes;
++    int size = mp_aframe_get_size(af);
++    int window = MPMAX(1, sample_rate / 25);
++
++    // Combine short packets and split long ones into 40 ms of output each.
++    // Use the effective rate for media timestamps during speed changes.
++    for (int offset = 0; offset < size;) {
++        struct level_window *w = &m->windows[m->current];
++        double start = pts + offset / rate;
++        bool gap = w->samples && fabs(w->end - start) > 0.005;
++        if (gap)
++            memset(m->delay, 0, sizeof(m->delay));
++        if (gap || w->samples / channels >= window) {
++            m->current = (m->current + 1) % MP_ARRAY_SIZE(m->windows);
++            w = &m->windows[m->current];
++            *w = (struct level_window){0};
++        }
++        if (!w->samples)
++            w->start = start;
++
++        int count = MPMIN(size - offset, window - w->samples / channels);
++        for (int ch = 0; ch < channels; ch++) {
++            const uint8_t *plane = data[ch / stride];
++            int index = offset * stride + ch % stride;
++            for (int i = 0; i < count; i++, index += stride) {
++                double sample = pcm_sample(plane, index, format);
++                measure_sample(m, w, ch, isfinite(sample) ? sample : 0);
++            }
++        }
++        w->samples += count * channels;
++        offset += count;
++        w->end = pts + offset / rate;
++    }
++}
++
++// The newest decoded packet can be seconds ahead of the speakers.
++double playing_audio_level(struct MPContext *mpctx, double *bands)
++{
++    struct audio_meter *m = mpctx->ao_chain ? mpctx->ao_chain->meter : NULL;
++    if (!m || !mpctx->opts->audio_level_meter || get_internal_paused(mpctx) ||
++        mpctx->audio_status < STATUS_PLAYING || mpctx->audio_status >= STATUS_EOF)
++        return -1;
++
++    double pts = playing_audio_pts(mpctx);
++    int size = MP_ARRAY_SIZE(m->windows);
++    for (int i = 0; i < size; i++) {
++        struct level_window *w = &m->windows[(m->current + size - i) % size];
++        if (!w->samples)
++            break;
++        if (pts >= w->start && pts < w->end) {
++            if (bands) {
++                for (int b = 0; b < MP_AUDIO_BANDS; b++)
++                    bands[b] = fmin(1.0, sqrt(w->bands[b] / w->samples));
++            }
++            return fmin(1.0, sqrt(w->energy / w->samples));
++        }
++    }
++    return -1;
++}
++
+ // This garbage is needed for untimed AOs. These consume audio infinitely fast,
+ // so try keeping approximate A/V sync by blocking audio transfer as needed.
+ static void update_throttle(struct MPContext *mpctx)
+@@ -791,6 +951,8 @@
+         double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
+         if (mpctx->video_status != STATUS_EOF)
+             mpctx->delay += samples / real_samplerate;
++        if (mpctx->opts->audio_level_meter)
++            measure_audio(ao_c, af);
+         ao_c->last_out_pts = mp_aframe_end_pts(af);
+         update_throttle(mpctx);
+ 
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -924,6 +924,36 @@
+         return M_PROPERTY_UNAVAILABLE;
+ 
+     return property_time(action, arg, playing_audio_pts(mpctx));
++}
++
++static int mp_property_audio_level(void *ctx, struct m_property *prop,
++                                   int action, void *arg)
++{
++    double level = playing_audio_level(ctx, NULL);
++    if (level < 0)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_double_ro(action, arg, level);
++}
++
++static int mp_property_audio_band_levels(void *ctx, struct m_property *prop,
++                                         int action, void *arg)
++{
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    }
++    if (action != M_PROPERTY_GET)
++        return M_PROPERTY_NOT_IMPLEMENTED;
++
++    double bands[MP_AUDIO_BANDS];
++    if (playing_audio_level(ctx, bands) < 0)
++        return M_PROPERTY_UNAVAILABLE;
++
++    struct mpv_node *node = arg;
++    node_init(node, MPV_FORMAT_NODE_ARRAY, NULL);
++    for (int i = 0; i < MP_AUDIO_BANDS; i++)
++        node_array_add(node, MPV_FORMAT_DOUBLE)->u.double_ = bands[i];
++    return M_PROPERTY_OK;
+ }
+ 
+ static bool time_remaining(MPContext *mpctx, double *remaining)
+@@ -4524,6 +4554,8 @@
+     {"time-pos", mp_property_time_pos},
+     {"time-remaining", mp_property_remaining},
+     {"audio-pts", mp_property_audio_pts},
++    {"audio-level", mp_property_audio_level},
++    {"audio-band-levels", mp_property_audio_band_levels},
+     {"playtime-remaining", mp_property_playtime_remaining},
+     M_PROPERTY_ALIAS("playback-time", "time-pos"),
+     {"remaining-file-loops", mp_property_remaining_file_loops},
+@@ -4737,7 +4769,8 @@
+     E(MP_EVENT_TRACK_SWITCHED, "track-list", "current-tracks",
+       "sub-text-snapshot"),
+     E(MPV_EVENT_IDLE, "*"),
+-    E(MPV_EVENT_TICK, "time-pos", "audio-pts", "stream-pos", "avsync",
++    E(MPV_EVENT_TICK, "time-pos", "audio-pts", "audio-level", "audio-band-levels",
++      "stream-pos", "avsync",
+       "percent-pos", "time-remaining", "playtime-remaining", "playback-time",
+       "estimated-vf-fps", "total-avsync-change", "audio-speed-correction",
+       "video-speed-correction", "vo-delayed-frame-count", "mistimed-frame-count",

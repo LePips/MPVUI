@@ -188,12 +188,15 @@ package extension MPVSession {
                 finishExternalTrackRequest(request, status: event.error)
                 return
             }
-            guard let query = subtitleQueries.removeValue(forKey: event.reply_userdata) else {
+            guard let (query, failure) = removeSubtitleQuery(event.reply_userdata) else {
                 return
             }
 
             if query.cancellation.isCancelled {
                 query.continuation.resume(throwing: CancellationError())
+            } else if let failure {
+                // A demuxer can interpret a failed read as EOF and return a partial timeline.
+                query.continuation.resume(throwing: subtitleQueryError(MPV_ERROR_LOADING_FAILED.rawValue, message: failure))
             } else if event.error < 0 {
                 query.continuation.resume(throwing: subtitleQueryError(event.error))
             } else if let data = event.data,
@@ -443,6 +446,13 @@ package extension MPVSession {
         deferredPlaylistEndStatus = nil
     }
 
+    func endFailedStream() {
+        // A paused demuxer can encounter a read-ahead failure long before native EOF.
+        finishPlayback(reason: MPV_END_FILE_REASON_ERROR, error: MPV_ERROR_GENERIC.rawValue)
+        _ = runCommand(["stop"])
+        releasePendingPreload()
+    }
+
     private func refreshPropertySnapshot(_ snapshot: PropertySnapshot) {
         if isCoalescingPropertySnapshots {
             switch snapshot {
@@ -652,6 +662,19 @@ package extension MPVSession {
             return
         }
 
+        if endEvent.reason == MPV_END_FILE_REASON_ERROR || endEvent.reason == MPV_END_FILE_REASON_EOF {
+            // The native EOF can race ahead of the queued Swift reader failure.
+            if streams.primaryFailure != nil {
+                finishPlayback(reason: endEvent.reason, error: endEvent.error)
+                return
+            }
+            for track in externalTracks where track.isLoaded {
+                if let message = streams.entry(for: track.url)?.failure, retireFailedExternalTracks(at: track.url, message: message) {
+                    return
+                }
+            }
+        }
+
         if !expandedPlaylistEntries.isEmpty,
            endEvent.reason == MPV_END_FILE_REASON_EOF || endEvent.reason == MPV_END_FILE_REASON_ERROR
         {
@@ -703,6 +726,15 @@ package extension MPVSession {
         isWaitingForAudioOutput = false
         isIdle = true
         hasPlaybackStarted = false
+
+        // A custom read error can reach libavformat as a short EOF. Keep its diagnostic.
+        if reason == MPV_END_FILE_REASON_ERROR || reason == MPV_END_FILE_REASON_EOF,
+           let message = streams.primaryFailure
+        {
+            let code = error < 0 ? error : MPV_ERROR_GENERIC.rawValue
+            publishFatalError(failedDuringLoad ? .loadFailed(code: code, message: message) : .playbackFailed(code: code, message: message))
+            return
+        }
 
         switch reason {
         case MPV_END_FILE_REASON_EOF:

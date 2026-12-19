@@ -139,6 +139,7 @@ enum FFmpegFlags {
         // Video
         "--enable-decoder=av1",
         "--enable-decoder=dca",
+        "--enable-decoder=dpx",
         "--enable-decoder=dxv",
         "--enable-decoder=ffv1",
         "--enable-decoder=ffvhuff",

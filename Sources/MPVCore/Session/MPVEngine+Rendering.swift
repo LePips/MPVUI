@@ -1,3 +1,4 @@
+import CMPV
 import Dispatch
 import Foundation
 
@@ -55,6 +56,42 @@ package extension MPVSession {
         return String(Int(boundedNits.rounded()))
     }
 
+    func setVideoShaders(_ sources: [MPVRenderingQuality.ShaderSource]) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            guard self.videoOutput == .metal || self.videoOutput == .gpu else {
+                if !sources.isEmpty {
+                    self.publishShaderError(MPV_ERROR_UNSUPPORTED.rawValue, message: "Video shaders require GPU output.")
+                }
+                return
+            }
+
+            let chain = MPVRenderingOptions.ShaderChain(sources)
+            if let issue = chain.issues.first {
+                self.publishShaderError(MPV_ERROR_INVALID_PARAMETER.rawValue, message: issue)
+                return
+            }
+            if let handle = self.handle {
+                let status = self.setShaderPaths(chain.paths, on: handle)
+                guard status >= 0 else {
+                    self.publishShaderError(status, message: self.mpvErrorMessage(status))
+                    return
+                }
+
+                self.renderingResolution?.shaderChain = chain
+            }
+
+            // A previous raw change-list or set may have saved a string for replay.
+            // The typed order now owns the list, including after a handle is recreated.
+            self.commandMutatedOptions = self.commandMutatedOptions.filter { !MPVOptionOwnership.isShaderList($0) }
+            self.desiredProperties = self.desiredProperties.filter { !MPVOptionOwnership.isShaderList($0.key) }
+            self.requestedRenderingQuality.shaderSources = sources
+            self.renderingOptionsDirty = true
+            self.publishGlobally(.videoShaders(sources))
+            self.refreshPlaybackDiagnostics()
+        }
+    }
+
     func attach(to target: MPVRenderTarget) {
         queue.async { [weak self] in
             guard let self, !self.isClosed, !self.didRejectNativeOutput else {
@@ -76,7 +113,8 @@ package extension MPVSession {
 
                 self.videoOutput = self.didFallbackFromAndroidNative ? .gpu : MPVAndroidOutputPolicy.output(
                     self.configuration,
-                    display: target.displayCapabilities
+                    display: target.displayCapabilities,
+                    renderingQuality: self.requestedRenderingQuality
                 )
 
                 self.createHandle()
@@ -247,6 +285,10 @@ package extension MPVSession {
                 detachCurrentRenderTargetImmediately()
             }
         }
+    }
+
+    private func publishShaderError(_ code: Int32, message: String) {
+        publishGlobally(.error(.commandFailed(context: "Set video shaders", code: code, message: message), fatal: false))
     }
 
     private func updateRenderTargetImmediately(_ target: MPVRenderTarget, previous: MPVRenderTarget) {

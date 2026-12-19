@@ -25,14 +25,16 @@ let package = Package(
         .package(url: "https://github.com/LePips/MediaAccessibilityKit", from: "0.2.0")
     ]),
     targets: [
-        .target(name: "MPVUIExample", dependencies: [
-            .product(name: "SkipFuseUI", package: "skip-fuse-ui")
-        ] + (android ? [.product(name: "MPVCoreAndroid", package: "MPVUI")] : [
-            .product(name: "MPVUI", package: "MPVUI"),
-            .product(name: "MediaAccessibilityKit", package: "mediaaccessibilitykit")
-        ]), resources: [.copy("Resources/Media")], plugins: [.plugin(
-            name: "skipstone",
-            package: "skip"
-        )])
+        .target(
+            name: "MPVUIExample",
+            dependencies: [
+                .product(name: "SkipFuseUI", package: "skip-fuse-ui")
+            ] + (android ? [.product(name: "MPVCoreAndroid", package: "MPVUI")] : [
+                .product(name: "MPVUI", package: "MPVUI"),
+                .product(name: "MediaAccessibilityKit", package: "mediaaccessibilitykit")
+            ]),
+            resources: [.copy("Resources/Media")],
+            plugins: [.plugin(name: "skipstone", package: "skip")]
+        )
     ]
 )

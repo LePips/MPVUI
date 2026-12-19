@@ -1,4 +1,4 @@
-Subject: [PATCH] Copy software frame uploads on Apple simulators
+Subject: [PATCH] Stage software uploads and screenshot readback on Apple simulators
 
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
 --- a/video/out/vo_gpu_next.c
@@ -37,3 +37,21 @@ diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
                  data[n].callback = talloc_free;
                  data[n].priv = mp_image_new_ref(mpi);
              }
+@@ -1786,11 +1797,15 @@
+     if (args->scaled)
+         args->res->params.p_w = args->res->params.p_h = 1;
+ 
+-    bool ok = pl_tex_download(gpu, pl_tex_transfer_params(
++    bool ok = pl_tex_download(gpu, &(struct pl_tex_transfer_params) {
+         .tex = fbo,
+         .ptr = args->res->planes[0],
+         .row_pitch = args->res->stride[0],
+-    ));
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++        // The simulator cannot import mp_image_alloc memory through XPC.
++        .no_import = true,
++#endif
++    });
+ 
+     if (!ok)
+         TA_FREEP(&args->res);

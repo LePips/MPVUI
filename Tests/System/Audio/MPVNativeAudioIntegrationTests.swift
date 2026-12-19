@@ -42,7 +42,7 @@ struct MPVNativeAudioIntegrationTests {
         spatialization: MPVAudioConfiguration.Spatialization
     ) async throws {
         let player = MPVPlayer(configuration: .init(
-            audio: .init(dolbyDecoding: decoding, spatialization: spatialization),
+            audio: .init(dolbyDecoding: decoding, spatialization: spatialization, isLevelMeteringEnabled: true),
             automaticallyPlays: false,
             logLevel: .verbose,
             volume: 0
@@ -100,8 +100,20 @@ struct MPVNativeAudioIntegrationTests {
 
         let audio = player.playbackDiagnostics.audio
 
+        func measuresPCM() async -> Bool {
+            guard let bands = await player.audioBandLevels(), bands.count == 5 else { return false }
+
+            return await (player.audioLevel() ?? 0) > 0 && bands.contains { $0 > 0 }
+        }
+
         #expect(audio.nativePath == (decoding == .automatic ? "avplayer" : "sample-buffer"))
         #expect(audio.outputFormat?.contains("spdif") == (decoding == .automatic))
+        if decoding == .automatic {
+            #expect(await player.audioLevel() == nil)
+            #expect(await player.audioBandLevels() == nil)
+        } else {
+            try await eventually("muted PCM still measures the source tones", measuresPCM)
+        }
         #expect(audio.sourceChannels?.contains("5.1") == true)
         #expect(audio.allowsStereoSpatialization == (spatialization == .automatic))
         #expect(audio.allowsMultichannelSpatialization == (spatialization != .disabled))
@@ -130,6 +142,7 @@ struct MPVNativeAudioIntegrationTests {
             player.playbackDiagnostics.audio.nativePath == "sample-buffer"
                 && player.playbackDiagnostics.audio.outputFormat?.contains("spdif") == false
         }
+        try await eventually("metering follows the switch to PCM at the new rate", measuresPCM)
 
         #expect(player.videoOutput == .sampleBuffer)
         #expect(player.lastError == nil)

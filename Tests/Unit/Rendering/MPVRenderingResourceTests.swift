@@ -28,6 +28,30 @@ struct MPVRenderingResourceTests {
     }
 
     @Test
+    func `inline shaders use ordered in-memory sources without retaining previous edits`() throws {
+        let files = try TemporaryTestDirectory()
+        defer { files.remove() }
+        let local = try files.write("grade:one.glsl", contents: "//!HOOK MAIN\n")
+        let first = "//!HOOK LUMA\n"
+        let last = "//!HOOK OUTPUT\n"
+        let quality = MPVRenderingQuality(shaderSources: [.glsl(first), .file(local), .glsl(last)])
+        #expect(quality.shaders == [local])
+        #expect(MPVRenderingQuality(shaders: [local]) == MPVRenderingQuality(shaderSources: [.file(local)]))
+
+        var result = MPVRenderingOptions.resolve(quality, backend: .metal, lowPowerMode: false)
+        #expect(result.unsupportedFeatures.isEmpty)
+        #expect(result.shaderPaths == ["memory://" + first, local.path, "memory://" + last])
+        result.shaderChain = .init([.glsl(last), .glsl(first), .glsl(first)])
+        #expect(result.shaderPaths == ["memory://" + last, "memory://" + first, "memory://" + first])
+        result.shaderChain = .init([.glsl(first + "\0" + last)])
+        #expect(result.shaderPaths.isEmpty)
+        #expect(result.unsupportedFeatures == ["GLSL shader 1 contains a null byte."])
+        #expect(FileManager.default.fileExists(atPath: local.path))
+        let native = MPVRenderingOptions.resolve(quality, backend: .sampleBuffer, lowPowerMode: false)
+        #expect(native.shaderPaths.isEmpty && !native.unsupportedFeatures.isEmpty)
+    }
+
+    @Test
     func `unreadable LUT and shader are diagnosed while valid shaders remain ordered`() throws {
         let files = try TemporaryTestDirectory()
         defer { files.remove() }

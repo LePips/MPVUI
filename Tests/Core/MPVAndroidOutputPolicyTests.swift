@@ -70,7 +70,7 @@ struct MPVAndroidOutputPolicyTests {
             player.queue.sync {
                 player.videoOutput = .nativeSurface
                 player.createHandle()
-                player.sourceURL = URL(fileURLWithPath: "/missing-fallback-test.mp4")
+                player.mediaSource = .init(url: URL(fileURLWithPath: "/missing-fallback-test.mp4"))
                 player.isFileLoaded = true
                 player.hasPlaybackStarted = true
                 player.renderTarget = target()
@@ -99,7 +99,7 @@ struct MPVAndroidOutputPolicyTests {
         player.queue.sync {
             player.videoOutput = .nativeSurface
             #expect(!player.checkAndroidVideoPresentation())
-            player.sourceURL = URL(fileURLWithPath: "/pending-subtitle-test.mkv")
+            player.mediaSource = .init(url: URL(fileURLWithPath: "/pending-subtitle-test.mkv"))
             player.isFileLoaded = true
             player.hasPlaybackStarted = true
             player.renderTarget = target()

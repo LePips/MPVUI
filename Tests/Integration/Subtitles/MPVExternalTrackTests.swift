@@ -8,7 +8,49 @@ import Testing
 @MainActor
 struct MPVExternalTrackTests {
 
+    private final class ByteReader: MPVSeekableStream {
+
+        let bytes: Data
+        var byteCount: Int64 {
+            Int64(bytes.count)
+        }
+
+        init(bytes: Data) {
+            self.bytes = bytes
+        }
+
+        func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+            let start = Int(offset)
+            return bytes.copyBytes(to: buffer, from: start ..< start + min(127, buffer.count))
+        }
+    }
+
     private static let cue = "1\n00:00:00,000 --> 00:00:10,000\nExternal caption\n"
+
+    @Test
+    func `app supplied audio can be selected and sought alongside the original`() async throws {
+        let bytes = try Data(contentsOf: TestPaths.testMedia("audio-pcm.wav"))
+        let source = MPVMediaSource(filename: "instrumental.wav") { ByteReader(bytes: bytes) }
+        let fixture = PlaybackFixture()
+        let player = fixture.player
+        defer { fixture.close() }
+        try await fixture.loadPaused(at: .zero)
+        let selected = player.audioTracks.first(where: \.isSelected)
+        let original = try #require(selected)
+        let imported = try await player.loadExternalTrack(.init(source: source, type: .audio, clientID: "instrumental"))
+        let captions = MPVMediaSource(data: Data(Self.cue.utf8), filename: "captions.srt")
+        let subtitle = try await player.loadExternalTrack(.init(source: captions, type: .subtitle))
+        #expect(subtitle.tracks.first?.externalURL == captions.url)
+        #expect(imported.tracks.first?.isSelected == true)
+        player.seek(to: .milliseconds(500))
+        try await eventually("seek with the generated track selected") {
+            player.position.seconds > 0.4 && player.audioTracks.contains { $0.clientID == "instrumental" && $0.isSelected }
+        }
+        player.selectTrack(original.id)
+        try await eventually("the original mix is selectable after seeking") {
+            player.audioTracks.first(where: \.isSelected)?.id == original.id
+        }
+    }
 
     @Test
     func `descriptor preserves client identity separately from metadata and reuses its resource`() async throws {
@@ -218,17 +260,14 @@ struct MPVExternalTrackTests {
         #expect(session.queue.sync { session.externalTrackRequests.isEmpty && session.externalTracks.isEmpty })
     }
 
-    @Test(arguments: ["cancel", "overflow", "selection"])
+    @Test(arguments: ["cancel", "overflow", "selection", "rejected", "alias"])
     func `slow native loading leaves controls responsive and honors cancellation or newer selection`(action: String) async throws {
         let stream = GatedSubtitleStream()
         var platform = MPVPlatformServices()
         platform.initialOptions = { _, _, _ in [("ao", "null"), ("hwdec", "no")] }
-        platform.prepareHandle = { handle in
-            mpv_stream_cb_add_ro(handle, "gatedcaptions", Unmanaged.passUnretained(stream).toOpaque(), GatedSubtitleStream.open)
-        }
         let session = MPVSession(settings: .init(additionalOptions: ["vid": "no"], automaticallyPlays: false), platform: platform) { _ in }
         defer {
-            stream.release(cancel: true)
+            stream.cancel()
             session.close()
         }
 
@@ -237,23 +276,35 @@ struct MPVExternalTrackTests {
             session.queue.sync { session.isFileLoaded }
         }
 
-        let url = try #require(URL(string: "gatedcaptions://captions.srt"))
+        let source = MPVMediaSource(filename: "captions.srt") { stream }
         let request = Task {
-            try await session.loadExternalTrack(.init(url: url, type: .subtitle, clientID: "slow"))
+            try await session.loadExternalTrack(.init(source: source, type: .subtitle, clientID: "slow"))
         }
         try await eventually("native subtitle load is waiting for bytes") {
             stream.isWaiting
         }
 
         session.setVolume(37)
-        session.selectSubtitle(nil)
+        if action == "rejected" {
+            session.performPropertySet("sid", value: "invalid")
+        } else if action == "alias" {
+            session.performCommand("set", arguments: ["sub", "no"])
+        } else {
+            session.selectSubtitle(nil)
+        }
         // This queue fence must complete while the subtitle read remains blocked.
         let snapshot = session.snapshot
 
         #expect(snapshot.volume == 37)
         #expect(stream.isWaiting)
 
-        if action != "selection" {
+        if action == "rejected" {
+            #expect(snapshot.error != nil)
+            stream.release()
+            let result = try await request.value
+            #expect(result.tracks.first?.isSelected == true)
+            #expect(session.queue.sync { session.desiredProperties["sid"] != "invalid" })
+        } else if action == "cancel" || action == "overflow" {
             if action == "overflow" {
                 session.queue.sync {
                     var event = mpv_event()

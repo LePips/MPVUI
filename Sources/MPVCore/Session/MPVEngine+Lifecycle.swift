@@ -81,6 +81,7 @@ package extension MPVSession {
             }
 
             try check(platform.prepareHandle(newHandle), context: "Prepare native session")
+            try check(streams.install(on: newHandle), context: "Register seekable media sources")
             try setInitialOption("vo", value: renderTarget == nil ? "null" : platform.videoOutputName(videoOutput))
 
             for (name, value) in platform.initialOptions(configuration, renderTarget, videoOutput) {
@@ -101,12 +102,20 @@ package extension MPVSession {
             try setInitialOption("subs-match-os-language", value: "yes")
             try setInitialOption("subs-fallback", value: "yes")
 
+            if configuration.audio.isLevelMeteringEnabled {
+                // A native build without metering can still play the media.
+                let status = mpv_set_option_string(newHandle, "audio-level-meter", "yes")
+                if status != MPV_ERROR_OPTION_NOT_FOUND.rawValue {
+                    try check(status, context: "Enable audio level metering")
+                }
+            }
+
             if isTextSubtitleInterceptionEnabled {
                 try setInitialOption("sub-text-intercept", value: "yes")
             }
 
             renderingResolution = MPVRenderingOptions.resolve(
-                configuration.renderingQuality,
+                requestedRenderingQuality,
                 backend: videoOutput,
                 lowPowerMode: platform.lowPowerMode()
             )
@@ -115,10 +124,8 @@ package extension MPVSession {
                 try setInitialOption(name, value: value)
             }
 
-            for path in renderingResolution?.shaderPaths ?? [] {
-                // The append operation disables string-list splitting, preserving
-                // literal colons and backslashes in local shader paths.
-                try setInitialOption("glsl-shaders-append", value: path)
+            if let paths = renderingResolution?.shaderPaths, !paths.isEmpty {
+                try check(setShaderPaths(paths, on: newHandle), context: "Set shader paths")
             }
 
             for (name, value) in MPVRenderingOptions
@@ -180,6 +187,7 @@ package extension MPVSession {
             publishFatalError(error, globally: true)
             mpv_destroy(newHandle)
             handle = nil
+            renderingResolution = nil
 
             return
         }
@@ -216,6 +224,7 @@ package extension MPVSession {
 
     func destroyHandle(preservePlayback: Bool, alreadyShuttingDown: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
+        streams.reset()
         cancelSubtitleQueries()
         cancelExternalTrackRequests(discardingNativeRequest: true)
         for index in externalTracks.indices {
@@ -248,7 +257,6 @@ package extension MPVSession {
             }
 
             snapshotRuntimeProperties()
-            pendingExternalTracks = externalTracks
         }
 
         if let oldHandle = handle {
@@ -273,6 +281,7 @@ package extension MPVSession {
 
             lifecycleDiagnostics.handlesDestroyed &+= 1
         }
+        renderingResolution = nil
         seeks.retireNative()
 
         // Canceled async readers may hold security-scoped resources until the
@@ -305,7 +314,7 @@ package extension MPVSession {
             shouldAutoPlay = false
             isWaitingForDisplayPreparation = false
             didReachEnd = false
-            sourceURL = nil
+            mediaSource = nil
             sourceArgument = nil
             needsSourceLoad = false
             lastPosition = .zero
@@ -316,8 +325,34 @@ package extension MPVSession {
             stopSecurityScopedAccess()
             stopExternalSecurityScopedAccess()
             externalTracks.removeAll()
-            pendingExternalTracks.removeAll()
             publishState(.stopped)
+        }
+    }
+
+    /// libmpv accepts the whole list as a node. This preserves literal path separators and the caller's order.
+    func setShaderPaths(_ paths: [String], on handle: OpaquePointer) -> Int32 {
+        let strings = paths.map { strdup($0) }
+        defer { for pointer in strings {
+            free(pointer)
+        } }
+        guard let count = Int32(exactly: paths.count), !strings.contains(nil) else {
+            return MPV_ERROR_NOMEM.rawValue
+        }
+
+        var nodes = strings.map { string in
+            var node = mpv_node()
+            node.format = MPV_FORMAT_STRING
+            node.u.string = string
+            return node
+        }
+        return nodes.withUnsafeMutableBufferPointer { buffer in
+            var list = mpv_node_list(num: count, values: buffer.baseAddress, keys: nil)
+            return withUnsafeMutablePointer(to: &list) { list in
+                var node = mpv_node()
+                node.format = MPV_FORMAT_NODE_ARRAY
+                node.u.list = list
+                return mpv_set_property(handle, "glsl-shaders", MPV_FORMAT_NODE, &node)
+            }
         }
     }
 }

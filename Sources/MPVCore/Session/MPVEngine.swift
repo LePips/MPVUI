@@ -44,9 +44,7 @@ public final class MPVSession: @unchecked Sendable {
     package var presentationFallbackReason: MPVPresentationStatus.FallbackReason?
     package var liveConfigurationFailure: String?
 
-    // MARK: - Source and playback state
-
-    package var sourceURL: URL?
+    package var mediaSource: MPVMediaSource?
     package var sourceArgument: String?
     package var needsSourceLoad = false
     // Held after demuxing, before track selection or decoder creation.
@@ -60,7 +58,6 @@ public final class MPVSession: @unchecked Sendable {
 
     package var securityScopedURL: URL?
     package var externalTracks: [ExternalTrack] = []
-    package var pendingExternalTracks: [ExternalTrack] = []
     package var externalTrackRequests: [ExternalTrackRequest] = []
     package var activeExternalTrackRequest: ExternalTrackRequest?
     package var trackSelectionRevisions: [String: UInt64] = [:]
@@ -123,11 +120,21 @@ public final class MPVSession: @unchecked Sendable {
 
     var submittedGeneration: UInt64 = 0
 
+    // MARK: - Source and playback state
+
+    let streams = MPVStreamRegistry()
+
     // MARK: - Seeking
 
     var seeks = MPVSeekCoordinator()
 
+    var requestedRenderingQuality: MPVRenderingQuality
+
     private let updateDeliveryTask: Task<Void, Never>
+
+    package var sourceURL: URL? {
+        mediaSource?.url
+    }
 
     var isPlaybackHeldForDisplay: Bool {
         isWaitingForDisplayPreparation || isDisplaySwitchInProgress
@@ -136,6 +143,9 @@ public final class MPVSession: @unchecked Sendable {
     // MARK: - Initialization and teardown
 
     package init(settings configuration: MPVSessionConfiguration, platform: MPVPlatformServices, sink: @escaping Sink) {
+        requestedRenderingQuality = configuration.renderingQuality
+        latestSnapshot.videoShaders = [.metal, .gpu, .automaticAndroid].contains(configuration.videoOutput) ? configuration.renderingQuality
+            .shaderSources : []
         latestSnapshot.volume = configuration.volume
         latestSnapshot.playbackRate = configuration.playbackRate
         latestSnapshot.dolbyVision = .init(requestedPolicy: configuration.dolbyVisionPolicy)

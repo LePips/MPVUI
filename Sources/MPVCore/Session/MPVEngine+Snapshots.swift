@@ -470,7 +470,7 @@ package extension MPVSession {
         )
     }
 
-    private func publishGlobally(_ update: MPVEngineUpdate) {
+    func publishGlobally(_ update: MPVEngineUpdate) {
         record(update)
         lifecycleDiagnostics.engineActivity.publishedUpdates &+= 1
 

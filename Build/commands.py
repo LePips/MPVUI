@@ -125,6 +125,10 @@ COMMANDS = {
                 "core": ("Shared core tests with coverage", lane("core")),
                 "unit": ("Core and Apple unit tests with coverage", lane("unit")),
                 "integration": ("Integration tests with coverage", lane("integration")),
+                "example": (
+                    "Check that the example builds on macOS",
+                    fixed(Step("build", ("swift", "build", "--package-path", "Example"))),
+                ),
                 "system": ("System tests with coverage. Each needs its opt-in variable", lane("system")),
                 "all": ("Every package test lane with coverage", lane("all")),
                 "native": (

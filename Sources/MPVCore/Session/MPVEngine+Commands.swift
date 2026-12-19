@@ -279,7 +279,9 @@ package extension MPVSession {
                 self.createStoppedClientForExplicitCommandIfNeeded()
             }
 
-            let status = self.runCommand(command)
+            let status = self.withExternalTrackFallback(for: command.property.map(Self.canonicalOptionName)) {
+                self.runCommand(command)
+            }
             self.finishRawCommand(command, status: status)
         }
     }
@@ -336,7 +338,9 @@ package extension MPVSession {
         // outstanding track import or seek. Without a client, defer the write.
         let property = Self.canonicalOptionName(name)
         if handle != nil {
-            let status = setPropertyImmediately(name, to: value)
+            let status = withExternalTrackFallback(for: property) {
+                setPropertyImmediately(name, to: value)
+            }
             guard status >= 0 else {
                 publishCommandError(status, context: "Set \(name)")
                 return

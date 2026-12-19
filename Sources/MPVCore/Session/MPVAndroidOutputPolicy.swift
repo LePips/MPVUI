@@ -3,11 +3,15 @@ import Foundation
 // Android output decisions are shared domain behavior, independent of JNI/UI.
 package enum MPVAndroidOutputPolicy {
 
-    package static func output(_ configuration: MPVSessionConfiguration, display: MPVDisplayCapabilities) -> MPVVideoOutput {
+    package static func output(
+        _ configuration: MPVSessionConfiguration,
+        display: MPVDisplayCapabilities,
+        renderingQuality: MPVRenderingQuality? = nil
+    ) -> MPVVideoOutput {
         guard configuration.videoOutput == .automaticAndroid else { return configuration.videoOutput }
 
         let requiresGPU = configuration.hdrPolicy == .disabled || configuration.hardwareDecoding == .disabled
-            || configuration.deinterlace.mode != .disabled || configuration.renderingQuality != .init()
+            || configuration.deinterlace.mode != .disabled || (renderingQuality ?? configuration.renderingQuality) != .init()
             || configuration.additionalOptions.keys.contains { [
                 "vf",
                 "glsl-shaders",

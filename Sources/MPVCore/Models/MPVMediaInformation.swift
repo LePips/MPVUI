@@ -5,7 +5,7 @@ public struct MPVMediaInformation: Equatable, Sendable {
 
     /// A media-information value containing no source or reported properties.
     public static let empty = Self()
-    /// The local or remote media source.
+    /// The playback address, including the session-local address of app-supplied media.
     public let sourceURL: URL?
 
     /// The media title, when reported.
