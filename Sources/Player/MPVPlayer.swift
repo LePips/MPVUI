@@ -39,10 +39,6 @@ public final class MPVPlayer {
     /// Remains true during seeks and buffering. Loading, stop, EOF, and fatal failure clear it.
     public private(set) var isPlaybackReady = false
 
-    /// Whether the platform currently reports a display mode switch.
-    /// This is not a measurement of the physical display's blackout interval.
-    public private(set) var isDisplayModeSwitchInProgress = false
-
     /// Current chapter index, or `nil` when no chapter is active.
     public private(set) var currentChapterIndex: Int?
 
@@ -107,8 +103,11 @@ public final class MPVPlayer {
     private weak var activePlatformSurface: MPVPlatformVideoPlayer?
     @ObservationIgnored
     private weak var renderingPlatformSurface: MPVPlatformVideoPlayer?
+    private var displaySwitch: MPVDisplayMatchingCoordinator.ModeSwitch = .idle
     @ObservationIgnored
     private var autoplayDisplayTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var autoplayDisplayDeadline: ContinuousClock.Instant?
 
     @ObservationIgnored
     private var requestedVideoFeatures: Set<MPVVideoFeature> = []
@@ -122,6 +121,12 @@ public final class MPVPlayer {
     private let textSubtitleSnapshots = TextSubtitleSnapshotBroadcaster()
     @ObservationIgnored
     private let playbackEvents = MPVPlaybackEventBroadcaster()
+
+    /// Whether the platform currently reports a display mode switch.
+    /// This remains true if playback resumes before the platform reports the end.
+    public var isDisplayModeSwitchInProgress: Bool {
+        displaySwitch != .idle
+    }
 
     /// Identity of the active playback generation. Loading and stopping invalidate older work,
     /// even when the same URL is loaded again. Values are local to this player instance.
@@ -931,14 +936,21 @@ extension MPVPlayer {
         }
     }
 
-    func setDisplaySwitchInProgress(_ switching: Bool, for token: UUID) {
+    func setDisplaySwitch(_ mode: MPVDisplayMatchingCoordinator.ModeSwitch, for token: UUID) {
         // Deferred cleanup from a retiring view must not release the current
         // surface's mode-switch pause. A final detach can still release it.
-        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && !switching) else { return }
-        guard isDisplayModeSwitchInProgress != switching else { return }
+        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && mode == .idle) else { return }
+        guard displaySwitch != mode else { return }
 
-        isDisplayModeSwitchInProgress = switching
-        engine?.setDisplaySwitchInProgress(switching)
+        displaySwitch = mode
+        engine?.setDisplaySwitchInProgress(mode == .switching)
+        if mode == .timedOut, ![.none, .fatal, .error].contains(configuration.logLevel) {
+            logHandler?(.init(
+                prefix: "mpvui/display",
+                level: .warning,
+                message: "Display mode switch timed out. Releasing the display pause."
+            ))
+        }
     }
 
     func pauseForExternalPlayback() async {
@@ -1251,9 +1263,12 @@ extension MPVPlayer {
     private func cancelAutoplayDisplayPreparation() {
         autoplayDisplayTask?.cancel()
         autoplayDisplayTask = nil
+        autoplayDisplayDeadline = nil
     }
 
     private func prepareDisplayForAutoplay() {
+        // Reattaching a surface transfers the remaining budget for the same load.
+        let deadline = autoplayDisplayDeadline ?? .now + .seconds(8)
         cancelAutoplayDisplayPreparation()
         let generation = playbackGeneration
         guard let coordinator = renderingPlatformSurface?.displayMatchingForPreparation() else {
@@ -1261,11 +1276,13 @@ extension MPVPlayer {
             return
         }
 
+        autoplayDisplayDeadline = deadline
         autoplayDisplayTask = Task { [weak self] in
-            _ = await coordinator.prepare(timeout: .seconds(8), forAutoplay: true)
+            _ = await coordinator.prepare(timeout: .seconds(8), forAutoplay: true, autoplayDeadline: deadline)
             guard !Task.isCancelled, let self, generation == playbackGeneration else { return }
 
             autoplayDisplayTask = nil
+            autoplayDisplayDeadline = nil
             engine?.finishDisplayPreparation(generation: generation)
         }
     }

@@ -14,6 +14,11 @@ import subprocess
 
 SCHEME = "MPVUIRegressionTests"
 TEAM_ENVIRONMENT = "MPVUI_DEVELOPMENT_TEAM"
+AUDIO_REFERENCES = {
+    "MPVUI_DOLBY_AUDIO_REFERENCE": "dolby-audio-reference",
+    "MPVUI_TRUEHD_REFERENCE": "truehd-reference",
+    "MPVUI_DTSHD_MA_REFERENCE": "dtshd-ma-reference",
+}
 HOST_TARGET = "MPVUITestHost"
 HOST_SOURCE = """import SwiftUI
 import UIKit
@@ -144,11 +149,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                         "MPVUI_RUN_HDMI_SYNC_TESTS": os.environ.get("MPVUI_RUN_HDMI_SYNC_TESTS", "0"),
                         "MPVUI_RUN_AIRPLAY_AUDIO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_AUDIO_TESTS", "0"),
                         "MPVUI_RUN_AIRPLAY_VIDEO_TESTS": os.environ.get("MPVUI_RUN_AIRPLAY_VIDEO_TESTS", "0"),
-                        **(
-                            {"MPVUI_DOLBY_AUDIO_REFERENCE": os.environ["MPVUI_DOLBY_AUDIO_REFERENCE"]}
-                            if "MPVUI_DOLBY_AUDIO_REFERENCE" in os.environ
-                            else {}
-                        ),
+                        **{key: os.environ[key] for key in AUDIO_REFERENCES if os.environ.get(key)},
                     },
                 },
             }
@@ -226,15 +227,23 @@ def generate(
     environment = specification["schemes"][SCHEME]["test"]["environmentVariables"]
     if tls_test_root:
         environment["MPVUI_TEST_TLS_ROOT_INSTALLED"] = "1"
-    reference = environment.get("MPVUI_DOLBY_AUDIO_REFERENCE")
-    if reference and Path(reference).is_absolute():
+    for key, name in AUDIO_REFERENCES.items():
+        reference = environment.get(key)
+        # This folder is included wholesale, even when a later run omits
+        # the opt-in media or changes its container.
+        media = output / "GeneratedMedia"
+        for previous in media.glob(f"{name}.*"):
+            if previous.stem == name and reference not in (str(previous), previous.name) and previous.is_file():
+                previous.unlink()
+        if not reference or not Path(reference).is_absolute():
+            continue
         source = Path(reference).resolve()
         if not source.is_file():
-            raise ValueError(f"Dolby audio reference does not exist: {source}")
-        destination = output / "GeneratedMedia" / f"dolby-audio-reference{source.suffix}"
+            raise ValueError(f"{key} does not exist: {source}")
+        destination = media / f"{name}{source.suffix or '.media'}"
         if source != destination.resolve():
             shutil.copy2(source, destination)
-        environment["MPVUI_DOLBY_AUDIO_REFERENCE"] = destination.name
+        environment[key] = destination.name
     spec.write_text(json.dumps(specification, indent=2) + "\n")
     subprocess.run([xcodegen, "generate", "--spec", str(spec), "--project", str(output)], check=True)
     return output / f"{SCHEME}.xcodeproj"

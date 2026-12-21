@@ -45,12 +45,21 @@
 
 @interface TestPlayer : NSObject
 @property float rate;
-@property float volume;
-@property BOOL muted;
+@property(nonatomic) float volume;
+@property(nonatomic) BOOL muted;
+@property(readonly) int volumeWrites, muteWrites;
 @property(retain) NSError *error;
 @property AVPlayerTimeControlStatus timeControlStatus;
 @end
 @implementation TestPlayer
+- (void)setVolume:(float)value {
+    _volume = value;
+    _volumeWrites++;
+}
+- (void)setMuted:(BOOL)value {
+    _muted = value;
+    _muteWrites++;
+}
 - (void)dealloc {
     [_error release];
     [super dealloc];
@@ -62,6 +71,8 @@ struct priv {
     TestPlayer *player;
     bool spdif_reload_requested, timer_idle, avp_gain_warned, avp_muted;
     float avp_volume;
+    bool avp_volume_applied, avp_applied_muted;
+    float avp_applied_volume;
     bool avp_playing, avp_eof, avp_rate_applied, avp_start_seeked;
     int64_t es_pts, avp_start_deadline, avp_park_deadline, avp_last_position, avp_last_progress;
     int64_t avp_observed_timebase, avp_observed_item, avp_starved_end;
@@ -508,19 +519,59 @@ static void test_volume(void) {
     avp_apply_volume(&a);
     avp_apply_volume(&b);
     assert(p.player.volume == 0.25 && q.player.volume == 1);
+    assert(p.player.volumeWrites == 1 && p.player.muteWrites == 1);
+    assert(q.player.volumeWrites == 1 && q.player.muteWrites == 1);
     atomic_store(&a.gain, 3);
     avp_apply_volume(&a);
     assert(p.player.volume == 1 && p.avp_gain_warned);
+    atomic_store(&a.gain, 4);
+    avp_apply_volume(&a);
+    assert(p.player.volumeWrites == 2 && p.player.muteWrites == 1);
     float invalid[] = {NAN, INFINITY, -1, 0};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
         atomic_store(&a.gain, invalid[i]);
         avp_apply_volume(&a);
         assert(p.player.muted && p.player.volume == 0 && !q.player.muted);
     }
+    assert(p.player.volumeWrites == 3 && p.player.muteWrites == 2);
     atomic_store(&a.gain, 1);
     p.avp_muted = true;
     avp_apply_volume(&a);
-    assert(p.player.muted && !q.player.muted);
+    assert(p.player.muted && p.player.volume == 0.5 && !q.player.muted);
+    assert(p.player.volumeWrites == 4 && p.player.muteWrites == 2);
+    avp_apply_volume(&b);
+    assert(q.player.volumeWrites == 1 && q.player.muteWrites == 1);
+}
+
+static void test_volume_transport(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .gain = 1};
+    p.avp_playing = true;
+    p.es_pts = MP_TIME_S_TO_NS(5);
+    p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+    now = MP_TIME_S_TO_NS(1);
+    avp_apply_volume(&a);
+    for (int tick = 1; tick <= 20; tick++) {
+        now += AVP_TICK_NS;
+        p.item.observedTime = CMTimeMake(tick, 20);
+        avp_update_transport(&a, p.es_pts);
+    }
+    assert(!a.fallback_requests && p.player.volumeWrites == 1 && p.player.muteWrites == 1);
+
+    // Gain changes can arrive independently of the volume and mute controls.
+    atomic_store(&a.gain, 0.5);
+    avp_update_transport(&a, p.es_pts);
+    assert(p.player.volume == 0.5 && p.player.volumeWrites == 2 && p.player.muteWrites == 1);
+    p.avp_muted = true;
+    avp_apply_volume(&a);
+    avp_update_transport(&a, p.es_pts);
+    assert(p.player.muted && p.player.volumeWrites == 2 && p.player.muteWrites == 2);
+
+    p.player = [[[TestPlayer alloc] init] autorelease];
+    p.avp_volume_applied = false;
+    avp_apply_volume(&a);
+    assert(p.player.muted && p.player.volume == 0.5);
+    assert(p.player.volumeWrites == 1 && p.player.muteWrites == 1);
 }
 
 int main(void) {
@@ -539,6 +590,7 @@ int main(void) {
         test_tail,
         test_gapless_drain,
         test_volume,
+        test_volume_transport,
         test_hdmi_compressed_clock,
     };
     size_t count = sizeof(checks) / sizeof(checks[0]);

@@ -403,24 +403,25 @@ struct MPVDisplayMatchingCoordinatorTests {
 
         #expect(update(&state, content) == .apply(content))
         #expect(update(&state, nil, generation: 2, playback: .loading) == .keep)
-        #expect(update(&state, nil, generation: 2, playback: .ready) == .clear)
+        #expect(update(&state, nil, generation: 2, playback: .ready) == .keep)
+        #expect(state.mediaGeneration == nil)
+        #expect(update(&state, nil, generation: 2, playback: .ready, hasNoVideo: true) == .clear)
     }
 
     @Test
-    func `completion stop failure and inactive surfaces release criteria`() throws {
+    func `idle and terminal playback keep the mode until failure or detach`() throws {
         let content = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
 
-        for playback: MPVPlaybackState in [
-            .idle,
-            .ended,
-            .stopped,
-            .failed(.playbackFailed(code: -1, message: "Test failure")),
-        ] {
+        for playback: MPVPlaybackState in [.idle, .ended, .stopped] {
             var state = MPVDisplayMatchingState()
 
             #expect(update(&state, content) == .apply(content))
-            #expect(update(&state, content, playback: playback) == .clear)
             #expect(update(&state, content, playback: playback) == .keep)
+            #expect(state.mediaGeneration == nil)
+            #expect(state.content == content)
+            #expect(update(&state, content, generation: 2) == .keep)
+            #expect(state.mediaGeneration == 2)
+            #expect(update(&state, nil, playback: .failed(.playbackFailed(code: -1, message: "Test failure"))) == .clear)
         }
 
         var state = MPVDisplayMatchingState()
@@ -441,7 +442,8 @@ struct MPVDisplayMatchingCoordinatorTests {
         #expect(update(&state, content) == .keep)
         state.ownershipDidChange()
 
-        #expect(update(&state, nil) == .clear)
+        #expect(update(&state, nil) == .keep)
+        #expect(state.mediaGeneration == nil)
     }
 
     private func media(
@@ -464,7 +466,8 @@ struct MPVDisplayMatchingCoordinatorTests {
         playback: MPVPlaybackState = .playing,
         enabled: Bool = true,
         active: Bool = true,
-        switching: Bool = false
+        switching: Bool = false,
+        hasNoVideo: Bool = false
     ) -> MPVDisplayMatchingState.Action {
         state.update(
             candidate: candidate,
@@ -472,7 +475,8 @@ struct MPVDisplayMatchingCoordinatorTests {
             playbackState: playback,
             matchingEnabled: enabled,
             isActive: active,
-            modeSwitchInProgress: switching
+            modeSwitchInProgress: switching,
+            hasNoVideo: hasNoVideo
         )
     }
 }

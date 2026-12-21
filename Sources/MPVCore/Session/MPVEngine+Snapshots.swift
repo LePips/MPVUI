@@ -211,7 +211,7 @@ package extension MPVSession {
                 sourceURL == nil ? .idle : .stopped
             } else if isPaused {
                 .paused
-            } else if isFileLoaded, hasPlaybackStarted, !isWaitingForDisplayPreparation {
+            } else if isFileLoaded, hasPlaybackStarted, !isPlaybackHeldForDisplay {
                 .playing
             } else if isFileLoaded {
                 .ready

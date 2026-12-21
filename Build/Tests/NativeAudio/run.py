@@ -125,6 +125,7 @@ def main():
             + "\n\n".join(function(implementation, signature) for signature in pcm_signatures)
         )
         clock_functions = (
+            (ao_path, ("bool ao_take_initial_pcm_video_sync(",)),
             (
                 buffer,
                 (
@@ -146,7 +147,15 @@ def main():
                     "static bool get_sync_pts(",
                 ),
             ),
-            (player_video, ("static bool has_audio_clock(", "static void update_avsync_before_frame(", "static void update_av_diff(")),
+            (
+                player_video,
+                (
+                    "static void adjust_sync(",
+                    "static bool has_audio_clock(",
+                    "static void update_avsync_before_frame(",
+                    "static void update_av_diff(",
+                ),
+            ),
         )
         video_sync = []
         for start in ("@interface AVObserver", "@implementation AVObserver"):
@@ -227,7 +236,7 @@ def main():
                         "terminal drain and gapless continuation eligibility",
                         "bounded renderer recovery at one playback position",
                         "PCM recovery preserves compressed fallback until a route reload",
-                        "volume isolation",
+                        "Independent mute and volume updates across transport ticks, gain changes and player replacement",
                         "PCM route budget and timer allocation failure",
                         "AirPlay route sharing across music/movie changes and fresh sessions",
                         "PCM frozen and runaway renderer clocks",

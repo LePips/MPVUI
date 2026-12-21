@@ -37,6 +37,31 @@ struct MPVDisplayMatchingLifecycleTests {
     }
 
     @Test
+    func `geometry before decoder metadata cannot trigger an extra display switch`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let sdr = MPVVideoSignal(primaries: "bt.709", transferFunction: .bt1886, matrix: "bt.709", range: "limited", bitDepth: 8)
+
+        for generation: UInt64 in 1 ... 2 {
+            update(coordinator, endpoint: endpoint, state: .paused, generation: generation, signal: .unknown, ready: false)
+            #expect(endpoint.requests.count == Int(generation - 1))
+            update(coordinator, endpoint: endpoint, state: .paused, generation: generation, signal: sdr, ready: false)
+            update(coordinator, endpoint: endpoint, state: .paused, generation: generation, signal: sdr)
+            #expect(endpoint.requests.count == 1)
+            update(coordinator, endpoint: endpoint, state: .stopped, generation: generation)
+        }
+
+        // Untagged media can still match cadence once the first restart arrives.
+        update(coordinator, endpoint: endpoint, state: .ready, generation: 3, signal: .unknown, ready: false)
+        #expect(endpoint.requests.count == 1)
+        update(coordinator, endpoint: endpoint, state: .ready, generation: 3, signal: .unknown)
+        #expect(endpoint.requests.count == 2)
+        update(coordinator, endpoint: endpoint, generation: 3)
+        #expect(endpoint.requests.count == 3)
+    }
+
+    @Test
     func `recreated adapters keep endpoint ownership and one subscription`() {
         let endpoint = Endpoint()
         let coordinator = MPVDisplayMatchingCoordinator()
@@ -54,7 +79,7 @@ struct MPVDisplayMatchingLifecycleTests {
     func `switch and preference events drive the shared lifecycle`() {
         let endpoint = Endpoint()
         let coordinator = MPVDisplayMatchingCoordinator()
-        var switches: [Bool] = []
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
         coordinator.displayModeSwitchDidChange = { switches.append($0) }
         defer { coordinator.detach() }
         update(coordinator, endpoint: endpoint)
@@ -67,7 +92,7 @@ struct MPVDisplayMatchingLifecycleTests {
         endpoint.notify()
 
         #expect(coordinator.content?.refreshRate == 60)
-        #expect(switches == [true, false])
+        #expect(switches == [.switching, .idle])
         endpoint.enabled = false
         endpoint.notify()
 
@@ -164,17 +189,19 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(endpoint.observers.count == 1)
         update(current, endpoint: endpoint, state: .stopped)
 
-        #expect(current.content == nil)
-        #expect(endpoint.requests.count == 2)
+        #expect(current.content != nil)
+        #expect(endpoint.requests.count == 1)
         current.detach()
 
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
         #expect(endpoint.observers.isEmpty)
     }
 
     @Test
     func `deinitialization clears owned criteria observations and the playback pause`() {
         let endpoint = Endpoint()
-        var switches: [Bool] = []
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
         autoreleasepool {
             let coordinator = MPVDisplayMatchingCoordinator()
             coordinator.displayModeSwitchDidChange = { switches.append($0) }
@@ -185,7 +212,7 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(endpoint.observers.isEmpty)
         #expect(endpoint.requests.count == 2)
         #expect(endpoint.requests.last == .some(nil))
-        #expect(switches == [true, false])
+        #expect(switches == [.switching, .idle])
     }
 
     @Test
@@ -222,7 +249,7 @@ struct MPVDisplayMatchingLifecycleTests {
     func `unsupported or disconnected routes release matching and the playback clock`() {
         let endpoint = Endpoint()
         let coordinator = MPVDisplayMatchingCoordinator()
-        var switches: [Bool] = []
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
         coordinator.displayModeSwitchDidChange = { switches.append($0) }
         update(coordinator, endpoint: endpoint)
         endpoint.switching = true
@@ -231,7 +258,7 @@ struct MPVDisplayMatchingLifecycleTests {
 
         #expect(coordinator.content == nil)
         #expect(!coordinator.isDisplayModeSwitchInProgress)
-        #expect(switches == [true, false])
+        #expect(switches == [.switching, .idle])
         #expect(endpoint.observers.isEmpty)
         #expect(endpoint.requests.count == 2)
         #expect(endpoint.requests[1] == nil)
@@ -265,12 +292,12 @@ struct MPVDisplayMatchingLifecycleTests {
         let old = UUID()
         let current = UUID()
         player.activateRenderSurface(token: old)
-        player.setDisplaySwitchInProgress(true, for: old)
+        player.setDisplaySwitch(.switching, for: old)
         player.activateRenderSurface(token: current)
-        player.setDisplaySwitchInProgress(true, for: current)
-        player.setDisplaySwitchInProgress(false, for: old)
+        player.setDisplaySwitch(.switching, for: current)
+        player.setDisplaySwitch(.idle, for: old)
         #expect(player.isDisplayModeSwitchInProgress)
-        player.setDisplaySwitchInProgress(false, for: current)
+        player.setDisplaySwitch(.idle, for: current)
         #expect(!player.isDisplayModeSwitchInProgress)
     }
 
@@ -352,8 +379,8 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(coordinator.content?.refreshRate == 60)
     }
 
-    @Test
-    func `autoplay settles an observed switch even after its metadata deadline`() async throws {
+    @Test(arguments: [false, true])
+    func `autoplay settles an observed switch even after its metadata deadline`(notify: Bool) async throws {
         let endpoint = Endpoint()
         endpoint.startsSwitchOnApply = true
         let coordinator = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(100))
@@ -364,9 +391,97 @@ struct MPVDisplayMatchingLifecycleTests {
         try await Task.sleep(for: .milliseconds(80))
         let switchEnded = ContinuousClock.now
         endpoint.switching = false
-        endpoint.notify()
+        if notify {
+            endpoint.notify()
+        }
+        try await eventually("display manager reports that the switch finished") {
+            !coordinator.isDisplayModeSwitchInProgress
+        }
         #expect(await wait.value == .switchCompleted)
         #expect(switchEnded.duration(to: .now) >= .milliseconds(100))
+    }
+
+    @Test(arguments: [false, true])
+    func `autoplay bounds the entire wait across switching and changing cadence`(switches: Bool) async throws {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(400), switchTimeout: .milliseconds(250))
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint, state: .loading)
+        var result: MPVDisplayMatchingPreparationResult?
+        let wait = Task { result = await coordinator.prepare(timeout: .milliseconds(200), forAutoplay: true) }
+        defer { wait.cancel() }
+        try await eventually("initial criteria") { endpoint.requests.count == 1 }
+
+        for index in 0 ..< 9 {
+            try await Task.sleep(for: .milliseconds(45))
+            if result != nil {
+                break
+            }
+            if switches {
+                endpoint.switching.toggle()
+                endpoint.notify()
+            } else {
+                update(coordinator, endpoint: endpoint, fps: index.isMultiple(of: 2) ? 25 : 24, state: .loading)
+            }
+        }
+        #expect(result == .timedOut)
+        #expect(coordinator.isDisplayModeSwitchInProgress == endpoint.switching)
+        #expect(coordinator.modeSwitch != .switching)
+    }
+
+    @Test
+    func `a successor surface inherits the remaining autoplay budget`() async throws {
+        let endpoint = Endpoint()
+        endpoint.switching = true
+        let first = MPVDisplayMatchingCoordinator()
+        let next = MPVDisplayMatchingCoordinator()
+        defer { next.detach() }
+        var result: MPVDisplayMatchingPreparationResult?
+        update(first, endpoint: endpoint, state: .loading)
+        let firstWait = Task { await first.prepare(timeout: .seconds(8), forAutoplay: true) }
+        await Task.yield()
+        update(next, endpoint: endpoint, state: .loading)
+        let previous = await firstWait.value
+        #expect(previous == .cancelled || previous == .unavailable)
+
+        let deadline = ContinuousClock.now + .milliseconds(80)
+        let nextWait = Task {
+            result = await next.prepare(timeout: .seconds(8), forAutoplay: true, autoplayDeadline: deadline)
+        }
+        defer { nextWait.cancel() }
+        try await eventually("successor releases clock", timeout: .seconds(1)) { result != nil }
+        #expect(result == .timedOut)
+        #expect(next.modeSwitch == .timedOut)
+    }
+
+    @Test
+    func `one stalled switch releases autoplay once and a later switch can hold playback again`() async throws {
+        let endpoint = Endpoint()
+        endpoint.startsSwitchOnApply = true
+        let coordinator = MPVDisplayMatchingCoordinator(switchTimeout: .milliseconds(100))
+        defer { coordinator.detach() }
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
+        coordinator.displayModeSwitchDidChange = { switches.append($0) }
+        update(coordinator, endpoint: endpoint, state: .loading)
+        var result: MPVDisplayMatchingPreparationResult?
+        let wait = Task { result = await coordinator.prepare(timeout: .milliseconds(40), forAutoplay: true) }
+        defer { wait.cancel() }
+        try await eventually("stalled switch releases preparation") { result != nil }
+        #expect(result == .timedOut)
+        #expect(coordinator.isDisplayModeSwitchInProgress)
+
+        endpoint.notify()
+        update(coordinator, endpoint: endpoint, fps: 60, generation: 2)
+        #expect(switches == [.switching, .timedOut])
+        #expect(endpoint.requests.count == 1)
+
+        endpoint.startsSwitchOnApply = false
+        endpoint.switching = false
+        endpoint.notify()
+        #expect(coordinator.content?.refreshRate == 60)
+        endpoint.switching = true
+        endpoint.notify()
+        #expect(switches == [.switching, .timedOut, .idle, .switching])
     }
 
     @Test(arguments: [false, true])
@@ -458,6 +573,42 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(await wait.value == expected)
     }
 
+    @Test
+    func `next item preparation waits for its own timing and applies a new mode directly`() async {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(5))
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .stopped)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, isPaused: true, generation: 2)
+        #expect(await coordinator.prepare(timeout: .milliseconds(60)) == .timedOut)
+        #expect(endpoint.requests.count == 1)
+        update(coordinator, endpoint: endpoint, state: .paused, generation: 2)
+        #expect(await coordinator.prepare(timeout: .seconds(1)) == .noSwitchObserved)
+        #expect(endpoint.requests.count == 1)
+        update(coordinator, endpoint: endpoint, fps: 60, generation: 3)
+        #expect(endpoint.requests.map { $0?.refreshRate } == [Float(24000.0 / 1001), 60])
+    }
+
+    @Test
+    func `confirmed audio with artwork releases the mode while an unselected video retains it`() async {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let audio = MPVMediaTrack(id: 1, type: .audio)
+        let video = MPVMediaTrack(id: 2, type: .video, isSelected: false)
+        let cover = MPVMediaTrack(id: 3, type: .video, isStillImage: true)
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, isPaused: true, generation: 2, tracks: [audio])
+        #expect(await coordinator.prepare(timeout: .milliseconds(40)) == .timedOut)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .ready, generation: 2, tracks: [audio, video])
+        #expect(endpoint.requests.count == 1)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, generation: 3, tracks: [audio, cover])
+        #expect(await coordinator.prepare(timeout: .seconds(1)) == .unavailable)
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+    }
+
     private func update(
         _ coordinator: MPVDisplayMatchingCoordinator,
         endpoint: Endpoint?,
@@ -465,7 +616,10 @@ struct MPVDisplayMatchingLifecycleTests {
         playbackRate: Double = 1,
         state: MPVPlaybackState = .playing,
         isPaused: Bool? = nil,
-        generation: UInt64 = 1
+        generation: UInt64 = 1,
+        tracks: [MPVMediaTrack] = [],
+        signal: MPVVideoSignal = .init(primaries: "bt.2020", transferFunction: .pq),
+        ready: Bool = true
     ) {
         coordinator.update(
             target: endpoint.map(Target.init),
@@ -473,7 +627,8 @@ struct MPVDisplayMatchingLifecycleTests {
                 videoCodec: "hevc",
                 dimensions: .init(width: 3840, height: 2160),
                 framesPerSecond: fps,
-                hdr: .init(source: .init(primaries: "bt.2020", transferFunction: .pq))
+                tracks: tracks,
+                hdr: .init(source: signal)
             ),
             mediaGeneration: generation,
             playbackRate: playbackRate,
@@ -482,7 +637,8 @@ struct MPVDisplayMatchingLifecycleTests {
             outputUsesHDR: true,
             videoOutput: .sampleBuffer,
             dolbyVisionStatus: .unknown,
-            isPaused: isPaused
+            isPaused: isPaused,
+            isPlaybackReady: ready
         )
     }
 }

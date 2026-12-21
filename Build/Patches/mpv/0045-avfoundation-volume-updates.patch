@@ -1,0 +1,44 @@
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -89,6 +89,9 @@
+     float avp_volume;           // ao-volume, independently combined with gain
+     bool avp_gain_warned;
+     bool avp_muted;             // ao-mute, independent of software mute
++    bool avp_volume_applied;
++    bool avp_applied_muted;
++    float avp_applied_volume;
+     AVPlayerItem *item;
+     AVURLAsset *asset;
+     AVPLoader *loader;
+@@ -524,8 +527,20 @@
+         MP_WARN(ao, "compressed AVPlayer volume cannot amplify above unity; clamping gain\n");
+         p->avp_gain_warned = true;
+     }
+-    [p->player setMuted:p->avp_muted || gain == 0];
+-    [p->player setVolume:MPCLAMP(p->avp_volume * gain, 0, 1)];
++
++    // The transport timer observes gain changes every 50 ms. Only send
++    // changed values to AVPlayer, including when gain is clamped.
++    bool muted = p->avp_muted || gain == 0;
++    float volume = MPCLAMP(p->avp_volume * gain, 0, 1);
++    if (!p->avp_volume_applied || muted != p->avp_applied_muted) {
++        [p->player setMuted:muted];
++        p->avp_applied_muted = muted;
++    }
++    if (!p->avp_volume_applied || volume != p->avp_applied_volume) {
++        [p->player setVolume:volume];
++        p->avp_applied_volume = volume;
++    }
++    p->avp_volume_applied = true;
+ }
+ 
+ // A fixed offset between the two Apple clocks is not evidence of motion.
+@@ -1817,6 +1832,7 @@
+             goto error;
+         }
+         p->avp_volume = 1;
++        p->avp_volume_applied = false;
+         avp_apply_volume(ao);
+         // Own priming/start recovery here; disable player guesses against
+         // synthetic endless resource.

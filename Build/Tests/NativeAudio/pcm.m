@@ -193,6 +193,7 @@ struct priv {
     CFMutableArrayRef pcm_history;
     bool pcm_waiting_for_start;
     int64_t pcm_observed_position, pcm_last_progress, pcm_last_clock_read;
+    int64_t pcm_video_sample_ns;
     int64_t pcm_unconfirmed_position;
     double opt_max_lookahead;
 };
@@ -204,8 +205,12 @@ struct ao {
     int available;
     bool eof;
     atomic_bool pcm_waiting;
+    atomic_bool pcm_timed_video;
+    atomic_bool initial_pcm_video_sync;
+    _Atomic int64_t shared_display_latency_ns;
     int wait_changes;
     int64_t read_samples, deadline, renderer_delay_ns, clock_update_ns;
+    int64_t video_sample_ns;
     double clock_rate;
 };
 static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline, bool *eof, bool pad, bool blocking) {
@@ -236,8 +241,13 @@ static void ao_update_streaming_clock(struct ao *ao, int64_t delay, double rate,
     ao->renderer_delay_ns = delay;
     ao->clock_rate = rate;
     ao->clock_update_ns = now;
+    ao->video_sample_ns = 0;
     if (!playing)
         ao->stops++;
+}
+static void ao_update_pcm_clock(struct ao *ao, int64_t delay_ns, int64_t sample_ns) {
+    ao_update_streaming_clock(ao, delay_ns, 0, true);
+    ao->video_sample_ns = sample_ns;
 }
 enum { AO_EVENT_PCM_WAIT_CHANGED = 16 };
 static void ao_add_events(struct ao *ao, int events) {
@@ -352,6 +362,72 @@ static void test_hdmi_pcm_clock(void) {
     assert(!p.feed_enabled && a.stops == 1);
     TestAudioSession.sharedInstance.portType = nil;
     teardown(&a);
+}
+
+static void test_hdmi_video_preroll(void) {
+    // Only fresh local tvOS video starts need to budget for shared latency.
+    for (int route = 0; route < 4; route++) {
+        struct ao a;
+        struct priv p;
+        setup(&a, &p, 2, 0.08, 48000);
+        p.renderer.verifySignal = true;
+        a.available = 24000;
+        a.eof = true;
+        atomic_store(&a.pcm_timed_video, route != 1);
+        atomic_store(&a.shared_display_latency_ns, MP_TIME_MS_TO_NS(route == 3 ? 800 : 80));
+        if (route == 2)
+            p.pcm_buffered_start = true;
+        int lead = TEST_TV && route == 0 ? 80 : TEST_TV && route == 3 ? 150 : 0;
+        pcm_start(&a);
+        if (route == 1)
+            assert(!atomic_load(&a.initial_pcm_video_sync));
+        pump(&a);
+        assert(p.renderer.samples == 24000 && !p.pcm_observed_position);
+        assert(p.end_time_av == MP_TIME_MS_TO_NS(500 + lead));
+        assert(a.renderer_delay_ns == p.end_time_av);
+        tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
+        assert(a.renderer_delay_ns == MP_TIME_MS_TO_NS(450 + lead));
+        pcm_set_pause(&a, true);
+        pcm_set_pause(&a, false);
+        pump(&a);
+        assert(p.end_time_av == MP_TIME_MS_TO_NS(500 + lead));
+        tick(&a, MP_TIME_MS_TO_NS(450 + lead), CMTimeMake(500 + lead, 1000));
+        assert(!p.feed_enabled && a.stops == 1);
+        teardown(&a);
+    }
+}
+
+static void test_pcm_video_clock_observations(void) {
+    for (int wireless = 0; wireless <= 1; wireless++) {
+        struct ao a;
+        struct priv p;
+        setup(&a, &p, 2, 0.08, 48000);
+        if (wireless) {
+            p.pcm_buffered_start = true;
+            p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        }
+        atomic_store(&a.pcm_timed_video, true);
+        pcm_start(&a);
+        assert(atomic_load(&a.initial_pcm_video_sync) == (TEST_TV && !wireless));
+        pump(&a);
+        assert(!a.video_sample_ns);
+
+        // A timer and the next readiness callback can read the same sample.
+        // Neither the configured rate nor a stationary clock proves progress.
+        tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
+        assert(a.video_sample_ns == (TEST_TV && !wireless ? now : 0));
+        assert(a.clock_rate == 0 && a.renderer_delay_ns == MP_TIME_MS_TO_NS(1950));
+        tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
+        assert(!a.video_sample_ns && a.renderer_delay_ns == MP_TIME_MS_TO_NS(1950));
+        tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 10));
+        assert(a.video_sample_ns == (TEST_TV && !wireless ? now : 0));
+        pcm_set_pause(&a, true);
+        assert(!p.pcm_video_sample_ns);
+        pcm_set_pause(&a, false);
+        pump(&a);
+        assert(!a.video_sample_ns);
+        teardown(&a);
+    }
 }
 
 static void test_route_budget(void) {
@@ -1086,6 +1162,8 @@ int main(void) {
     void (*const checks[])(void) = {
         test_route_budget,
         test_hdmi_pcm_clock,
+        test_hdmi_video_preroll,
+        test_pcm_video_clock_observations,
         test_audio_route_sharing,
         test_frozen_clock,
         test_runaway_clock,

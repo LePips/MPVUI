@@ -106,8 +106,8 @@ struct MPVVideoOutputStabilityTests {
     }
 
     @MainActor
-    @Test
-    func `display switch suspends the clock and preserves a user pause during blackout`() async throws {
+    @Test(arguments: [false, true])
+    func `display switch suspends the clock and preserves a user pause during blackout`(timesOut: Bool) async throws {
         let player = MPVPlayer(configuration: .init(
             additionalOptions: ["ao": "null"],
             hardwareDecoding: .disabled,
@@ -116,14 +116,21 @@ struct MPVVideoOutputStabilityTests {
 
         let host = Host(player: player)
         defer { host.close() }
+        let target = MPVDisplayPreparationTests.Target()
+        target.startsSwitchOnApply = false
+        host.surface.displayMatchingTargetOverrideForTesting = target
         player.load(TestPaths.baselineMedia)
 
         try await waitUntil("native video is playing") {
             player.state == .playing && player.position > .milliseconds(100)
         }
 
-        player.setDisplaySwitchInProgress(true, for: host.surface.surfaceToken)
-        _ = await player.lifecycleDiagnostics()
+        // Inject through the owning endpoint. A direct player write is
+        // overwritten when the surface observes the new playback state.
+        target.startSwitch()
+        try await waitUntil("the display owns the clock") {
+            player.state == .ready && player.isDisplayModeSwitchInProgress
+        }
         try await Task.sleep(for: .milliseconds(50))
 
         let position = player.position
@@ -134,8 +141,15 @@ struct MPVVideoOutputStabilityTests {
         #expect(abs((player.position - position).seconds) < 0.05)
         player.pause()
         _ = await player.lifecycleDiagnostics()
-        player.setDisplaySwitchInProgress(false, for: host.surface.surfaceToken)
+        if timesOut {
+            let coordinator = host.surface.displayMatchingForPreparation()
+            let result = await coordinator.prepare(timeout: .seconds(1), forAutoplay: true, autoplayDeadline: .now)
+            #expect(result == .timedOut)
+        } else {
+            target.endSwitch()
+        }
         try await waitUntil("user pause survives display recovery") { player.state == .paused }
+        #expect(player.isDisplayModeSwitchInProgress == timesOut)
 
         #expect(player.isPaused)
         #expect(abs((player.position - position).seconds) < 0.05)

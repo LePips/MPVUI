@@ -75,7 +75,7 @@ struct MPVTVDisplayMatchingTests {
     func `mode switch and settings notifications resume deferred matching`() {
         let manager = DisplayManager()
         let coordinator = MPVDisplayMatchingCoordinator()
-        var switches: [Bool] = []
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
         coordinator.displayModeSwitchDidChange = { switches.append($0) }
         defer { coordinator.detach() }
         update(coordinator, manager: manager)
@@ -84,12 +84,12 @@ struct MPVTVDisplayMatchingTests {
         update(coordinator, manager: manager, fps: 60)
 
         #expect(manager.assignments.count == 1)
-        #expect(switches == [true])
+        #expect(switches == [.switching])
         manager.switching = false
         NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchEnd, object: manager)
 
         #expect(manager.assignments.count == 2)
-        #expect(switches == [true, false])
+        #expect(switches == [.switching, .idle])
         manager.matchingEnabled = false
         NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchSettingsChanged, object: manager)
 
@@ -106,7 +106,7 @@ struct MPVTVDisplayMatchingTests {
         let manager = DisplayManager()
         let sharedDisplaySender = NSObject()
         let coordinator = MPVDisplayMatchingCoordinator()
-        var switches: [Bool] = []
+        var switches: [MPVDisplayMatchingCoordinator.ModeSwitch] = []
         coordinator.displayModeSwitchDidChange = { switches.append($0) }
         defer { coordinator.detach() }
         update(coordinator, manager: manager)
@@ -114,15 +114,15 @@ struct MPVTVDisplayMatchingTests {
         // A media refresh can observe the switch even when its start notification
         // came from a shared display object rather than the window's manager.
         update(coordinator, manager: manager, fps: 60)
-        #expect(switches == [true])
+        #expect(switches == [.switching])
         manager.switching = false
         NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchEnd, object: sharedDisplaySender)
-        #expect(switches == [true, false])
+        #expect(switches == [.switching, .idle])
         #expect(manager.assignments.count == 2)
     }
 
     @Test
-    func `surface handoff retains criteria until the current owner stops`() {
+    func `surface handoff retains criteria until the current owner detaches`() {
         let manager = DisplayManager()
         let old = MPVDisplayMatchingCoordinator()
         let current = MPVDisplayMatchingCoordinator()
@@ -138,18 +138,40 @@ struct MPVTVDisplayMatchingTests {
         #expect(manager.assignments.count == 1)
         #expect(manager.preferredDisplayCriteria != nil)
         update(current, manager: manager, state: .stopped)
+        #expect(manager.assignments.count == 1)
+        current.detach()
 
         #expect(manager.assignments.count == 2)
         #expect(manager.preferredDisplayCriteria == nil)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func `same format replacement never clears display criteria`(stop: Bool, lateTiming: Bool) throws {
+        let manager = DisplayManager()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        update(coordinator, manager: manager)
+        try #require(manager.assignments.count == 1)
+        if stop {
+            update(coordinator, manager: manager, state: .stopped)
+        }
+        update(coordinator, manager: manager, fps: nil, state: .loading, generation: 2)
+        if lateTiming {
+            update(coordinator, manager: manager, fps: nil, state: .ready, generation: 2)
+        }
+        update(coordinator, manager: manager, state: .playing, generation: 2)
+        #expect(manager.assignments.map { $0 != nil } == [true])
+        #expect(coordinator.content?.refreshRate == Float(24000.0 / 1001))
+    }
+
     private func update(
         _ coordinator: MPVDisplayMatchingCoordinator,
         manager: any MPVAVDisplayManaging,
-        fps: Double = 24000.0 / 1001,
+        fps: Double? = 24000.0 / 1001,
         state: MPVPlaybackState = .playing,
         isPaused: Bool? = nil,
-        dolbyVision: MPVDolbyVisionStatus = .unknown
+        dolbyVision: MPVDolbyVisionStatus = .unknown,
+        generation: UInt64 = 1
     ) {
         coordinator.update(
             target: MPVTVDisplayMatchingTarget(manager: manager),
@@ -165,7 +187,7 @@ struct MPVTVDisplayMatchingTests {
                     dolbyVisionBaseLayerCompatibilityID: 1
                 ))
             ),
-            mediaGeneration: 1,
+            mediaGeneration: generation,
             playbackRate: 1,
             state: state,
             isActive: true,

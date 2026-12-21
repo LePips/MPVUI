@@ -9,6 +9,7 @@
 #define TARGET_OS_TV TEST_TV
 #define MPMAX(a, b) ((a) > (b) ? (a) : (b))
 #define MPMIN(a, b) ((a) < (b) ? (a) : (b))
+#define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000LL)
 #define MP_TIME_NS_TO_S(x) ((x) / 1e9)
 #define MP_NOPTS_VALUE (-0x1p63)
 #define MP_STATS(...) ((void)0)
@@ -20,6 +21,7 @@ struct buffer_state {
     int lock;
     bool playing, paused, hw_paused;
     int64_t device_clock_time_ns, device_delay_ns, paused_delay_ns, end_time_ns;
+    int64_t pcm_video_sample_ns;
     double device_clock_rate;
     int *queue, *pending;
 };
@@ -30,6 +32,7 @@ struct ao {
     } *driver;
     int samplerate;
     bool device_clock;
+    atomic_bool initial_pcm_video_sync;
     int event;
     _Atomic int64_t shared_display_latency_ns;
 };
@@ -53,7 +56,7 @@ static bool ao_untimed(struct ao *ao) {
 static bool ao_uses_device_clock(struct ao *ao) { return ao->device_clock; }
 static void ao_request_reload(struct ao *ao) { (void)ao; }
 
-enum { VS_NONE, VS_AUDIO, VS_DISPLAY_RESAMPLE };
+enum { VS_NONE, VS_DEFAULT, VS_DISPLAY_RESAMPLE };
 enum { STATUS_READY, STATUS_PLAYING, STATUS_DRAINING, STATUS_EOF };
 enum {
     VO_CAP_UNTIMED = 1,
@@ -67,13 +70,14 @@ enum {
 struct vo {
     struct {
         int caps;
+        const char *name;
     } *driver;
     struct {
         int video_sync;
     } *opts;
 };
 struct MPOpts {
-    double autosync, audio_delay;
+    double autosync, audio_delay, default_max_pts_correction;
     bool untimed, initial_audio_sync;
 };
 struct mp_decoder_wrapper {
@@ -109,6 +113,7 @@ struct MPContext {
     int audio_status, video_status, play_dir, error_playing, stop_play;
     bool display_sync_active, drop_message_shown, hrseek_active;
     double audio_speed, video_speed, video_pts, delay, time_frame, last_av_difference;
+    double total_avsync_change;
     double playback_pts, hrseek_pts;
     double queued_seek;
 };
@@ -170,7 +175,7 @@ static void test_video_and_audio_clocks(void) {
     struct ao ao = {.driver = &(__typeof__(*ao.driver)){}, .buffer_state = &buffer, .samplerate = 48000, .device_clock = true};
     struct ao_chain chain = {.last_out_pts = 10, .filter = &(__typeof__(*chain.filter)){}};
     struct MPOpts opts = {.audio_delay = 0.125, .initial_audio_sync = true};
-    struct vo vo = {.opts = &(__typeof__(*vo.opts)){VS_AUDIO}, .driver = &(__typeof__(*vo.driver)){}};
+    struct vo vo = {.opts = &(__typeof__(*vo.opts)){VS_DEFAULT}, .driver = &(__typeof__(*vo.driver)){}};
     struct MPContext ctx = {.opts = &opts,
                             .ao = &ao,
                             .ao_chain = &chain,
@@ -197,7 +202,7 @@ static void test_video_and_audio_clocks(void) {
     for (int status = STATUS_PLAYING; status <= STATUS_DRAINING; status++) {
         ctx.audio_status = status;
         ctx.time_frame = ctx.last_av_difference = 0;
-        vo.opts->video_sync = VS_AUDIO;
+        vo.opts->video_sync = VS_DEFAULT;
         ctx.display_sync_active = false;
         update_avsync_before_frame(&ctx);
         check_time(ctx.time_frame, video_delay - ctx.delay / ctx.video_speed);
@@ -232,6 +237,91 @@ static void test_video_and_audio_clocks(void) {
     reload_audio_output(&ctx);
     check_time(ctx.queued_seek, 9.8);
     close_observer(observer);
+}
+
+static void test_initial_pcm_alignment(void) {
+    struct ao ao = {.device_clock = true};
+    struct ao_chain chain = {.last_out_pts = 10.04};
+    struct MPOpts opts = {.initial_audio_sync = true, .default_max_pts_correction = -1};
+    struct vo vo = {.opts = &(__typeof__(*vo.opts)){VS_DEFAULT}, .driver = &(__typeof__(*vo.driver)){.name = "avfoundation"}};
+    struct MPContext ctx = {.opts = &opts, .ao = &ao, .ao_chain = &chain, .video_out = &vo, .audio_status = STATUS_PLAYING};
+    atomic_store(&ao.initial_pcm_video_sync, true);
+    adjust_sync(&ctx, 10, 1.0 / 24);
+    check_time(ctx.delay, 0.04);
+    check_time(ctx.total_avsync_change, 0.04);
+
+    // Subsequent frames keep mpv's drift correction. The next seek can
+    // establish a fresh phase, subject to explicit limits and discontinuities.
+    ctx.delay = 0;
+    adjust_sync(&ctx, 10, 1.0 / 24);
+    check_time(ctx.delay, 0.004);
+    atomic_store(&ao.initial_pcm_video_sync, true);
+    opts.default_max_pts_correction = 0.001;
+    ctx.delay = 0;
+    adjust_sync(&ctx, 10, 1.0 / 24);
+    check_time(ctx.delay, 0.001);
+    atomic_store(&ao.initial_pcm_video_sync, true);
+    opts.default_max_pts_correction = -1;
+    ctx.delay = 0;
+    adjust_sync(&ctx, 9, 1.0 / 24);
+    check_time(ctx.delay, 0.4 / 24);
+    atomic_store(&ao.initial_pcm_video_sync, true);
+    vo.driver->name = "gpu-next";
+    ctx.delay = 0;
+    adjust_sync(&ctx, 10, 1.0 / 24);
+    check_time(ctx.delay, 0.004);
+}
+
+static void test_pcm_video_deadlines(void) {
+    int queued = 4800;
+    struct buffer_state buffer = {.playing = true, .queue = &queued};
+    struct ao ao = {.driver = &(__typeof__(*ao.driver)){}, .buffer_state = &buffer, .samplerate = 48000, .device_clock = true};
+    struct MPOpts opts = {0};
+    struct vo vo = {.opts = &(__typeof__(*vo.opts)){VS_DEFAULT}, .driver = &(__typeof__(*vo.driver)){}};
+    struct MPContext ctx = {
+        .opts = &opts, .ao = &ao, .video_out = &vo, .audio_status = STATUS_PLAYING, .video_status = STATUS_PLAYING, .video_speed = 1};
+    change_route(AVAudioSessionPortHDMI, 0.08);
+    AVObserver *observer = [[AVObserver alloc] initWithAO:&ao];
+
+    // A 24 fps stream needs evenly spaced deadlines even though the renderer
+    // only reports its position every 50 ms. Keep audio on measured progress.
+    const int64_t start = MP_TIME_MS_TO_NS(10000);
+    const int64_t heartbeat = MP_TIME_MS_TO_NS(50);
+    for (int i = 0; i < 24; i++) {
+        int64_t elapsed = (int64_t)i * 1000000000 / 24;
+        int64_t observed = elapsed / heartbeat * heartbeat;
+        now = start + elapsed;
+        buffer.pcm_video_sample_ns = TEST_TV ? start + observed : 0;
+        buffer.device_delay_ns = MP_TIME_MS_TO_NS(1500) - observed;
+        ctx.delay = 1.4 - MP_TIME_NS_TO_S(elapsed);
+        update_avsync_before_frame(&ctx);
+        check_time(ctx.time_frame, TEST_TV ? 0.12 : 0.2 + MP_TIME_NS_TO_S(elapsed - observed));
+        check_time(ao_get_delay(&ao), 1.6 - MP_TIME_NS_TO_S(observed));
+    }
+    close_observer(observer);
+    if (!TEST_TV)
+        return;
+
+    // Stop predicting after one heartbeat and its timer leeway. The HDMI
+    // adjustment and interpolation must never consume software-queued audio.
+    buffer.device_delay_ns = MP_TIME_MS_TO_NS(500);
+    buffer.pcm_video_sample_ns = now;
+    now += MP_TIME_MS_TO_NS(200);
+    check_time(ao_get_delay_for_video(&ao), 0.465);
+    check_time(ao_get_delay(&ao), 0.6);
+    buffer.paused = true;
+    check_time(ao_get_delay_for_video(&ao), 0.52);
+    buffer.paused = false;
+    buffer.pcm_video_sample_ns = 0;
+    check_time(ao_get_delay_for_video(&ao), 0.52);
+    buffer.pcm_video_sample_ns = now + MP_TIME_MS_TO_NS(1);
+    check_time(ao_get_delay_for_video(&ao), 0.52);
+    buffer.pcm_video_sample_ns = now - heartbeat;
+    buffer.device_delay_ns = MP_TIME_MS_TO_NS(90);
+    check_time(ao_get_delay_for_video(&ao), 0.1);
+    check_time(ao_get_delay(&ao), 0.19);
+    buffer.playing = false;
+    check_time(ao_get_delay_for_video(&ao), 0.1);
 }
 
 static void test_route_reload_with_audio_delay(void) {
@@ -333,8 +423,13 @@ static void test_pcm_recovery_after_compressed_failure(void) {
 
 int main(void) {
     void (*const checks[])(void) = {
-        test_video_and_audio_clocks,  test_route_reload_with_audio_delay,         test_route_observation,
-        test_renderer_recovery_limit, test_pcm_recovery_after_compressed_failure,
+        test_initial_pcm_alignment,
+        test_video_and_audio_clocks,
+        test_pcm_video_deadlines,
+        test_route_reload_with_audio_delay,
+        test_route_observation,
+        test_renderer_recovery_limit,
+        test_pcm_recovery_after_compressed_failure,
     };
     size_t count = sizeof(checks) / sizeof(checks[0]);
     @autoreleasepool {

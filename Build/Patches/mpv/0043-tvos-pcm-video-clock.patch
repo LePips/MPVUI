@@ -1,0 +1,308 @@
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -395,6 +395,17 @@
+     return atomic_load(&ao->pcm_waiting);
+ }
+ 
++void ao_set_pcm_timed_video(struct ao *ao, bool enabled)
++{
++    atomic_store(&ao->pcm_timed_video, enabled);
++}
++
++bool ao_take_initial_pcm_video_sync(struct ao *ao)
++{
++    return atomic_load(&ao->initial_pcm_video_sync) &&
++           atomic_exchange(&ao->initial_pcm_video_sync, false);
++}
++
+ void ao_request_pcm_recovery(struct ao *ao)
+ {
+     ao_add_events(ao, AO_EVENT_RELOAD | AO_EVENT_PCM_RECOVERY);
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -117,10 +117,17 @@
+ void ao_request_pcm_recovery(struct ao *ao);
+ void ao_set_pcm_waiting(struct ao *ao, bool waiting);
+ bool ao_pcm_waiting(struct ao *ao);
++// Mark local PCM starts that have video deadlines to meet.
++void ao_set_pcm_timed_video(struct ao *ao, bool enabled);
++// Consume the first sync after starting or seeking local tvOS PCM.
++bool ao_take_initial_pcm_video_sync(struct ao *ao);
+ bool ao_uses_device_clock(struct ao *ao);
+ // Opt-in, thread-safe pull AO clock; cannot revive reset playback.
+ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+                                double clock_rate, bool playing);
++// Publish measured PCM delay. A nonzero sample time allows bounded
++// interpolation for video scheduling only.
++void ao_update_pcm_clock(struct ao *ao, int64_t delay_ns, int64_t sample_ns);
+ void ao_hotplug_event(struct ao *ao);
+ 
+ struct ao_hotplug;
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -161,6 +161,7 @@
+     bool pcm_waiting_for_start;
+     int64_t pcm_observed_position, pcm_last_progress, pcm_last_clock_read;
+     int64_t pcm_unconfirmed_position;
++    int64_t pcm_video_sample_ns;
+     double opt_max_lookahead;
+ };
+ 
+@@ -925,6 +926,7 @@
+         p->pcm_credit_time_ns = mp_time_ns();
+         p->pcm_last_progress = p->pcm_last_clock_read = p->pcm_credit_time_ns;
+         p->pcm_unconfirmed_position = 0;
++        p->pcm_video_sample_ns = 0;
+         p->feed_enabled = enabled;
+         p->pcm_waiting_for_start = enabled && p->pcm_history;
+         pcm_cancel_pending_feed(p);
+@@ -979,9 +981,19 @@
+ 
+ static int64_t pcm_remaining(struct priv *p, CMTime time)
+ {
++    // The timer and an immediate feed callback can read the same audio sample.
++    if (!CMTIME_IS_NUMERIC(time) ||
++        p->pcm_last_clock_read - p->pcm_video_sample_ns > MP_TIME_MS_TO_NS(1))
++        p->pcm_video_sample_ns = 0;
+     if (CMTIME_IS_NUMERIC(time)) {
+         int64_t played = MPMIN(CMTimeGetNanoseconds(time), p->end_time_av);
+         if (played > p->pcm_observed_position) {
++#if TARGET_OS_TV
++            // A local PCM sample advances at the device rate, including when
++            // mpv resamples for playback speed. Wireless clocks may reanchor.
++            if (!p->pcm_history)
++                p->pcm_video_sample_ns = p->pcm_last_clock_read;
++#endif
+             p->pcm_observed_position = played;
+             p->pcm_last_progress = mp_time_ns();
+             p->pcm_waiting_for_start = false;
+@@ -1016,7 +1028,7 @@
+         ao_request_pcm_recovery(ao);
+     } else {
+         if (p->end_time_av >= 0)
+-            ao_update_streaming_clock(ao, remaining, 0, true);
++            ao_update_pcm_clock(ao, remaining, p->pcm_video_sample_ns);
+         pcm_request_media_data(ao);
+     }
+ }
+@@ -1127,7 +1139,8 @@
+     int64_t cur_time_av = MPMAX(CMTimeGetNanoseconds(current), p->pcm_observed_position);
+     int request_sample_count = pcm_request_samples(ao, cur_time_av);
+     if (!request_sample_count) {
+-        ao_update_streaming_clock(ao, pcm_remaining(p, current), 0, true);
++        int64_t remaining = pcm_remaining(p, current);
++        ao_update_pcm_clock(ao, remaining, p->pcm_video_sample_ns);
+         pcm_pause_feeding(ao, p->pcm_retry_ns);
+         return;
+     }
+@@ -1145,6 +1158,23 @@
+ 
+     int64_t cur_time_mp = mp_time_ns();
+     int64_t end_time_av = MPMAX(0, MPMAX(p->end_time_av, cur_time_av));
++#if TARGET_OS_TV
++    // Video deadlines subtract the shared HDMI latency. Allow that much
++    // preroll on the first PCM buffer so the first frames aren't already
++    // late. Keep room for a full chunk even on a small bounded queue.
++    if (first && !p->pcm_buffered_start && atomic_load(&ao->pcm_timed_video)) {
++        int64_t shared = atomic_load_explicit(&ao->shared_display_latency_ns,
++                                              memory_order_relaxed);
++        int64_t lead = MPMIN(shared, MP_TIME_MS_TO_NS(150));
++        if (p->pcm_lookahead_ns)
++            lead = MPMIN(lead, p->pcm_lookahead_ns - p->pcm_chunk_ns);
++        if (lead > 0) {
++            end_time_av += lead;
++            // ao_read_data transfers the pulled duration to the device clock.
++            ao_update_pcm_clock(ao, lead, 0);
++        }
++    }
++#endif
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+@@ -1161,7 +1191,7 @@
+         }
+         pcm_pause_feeding(ao, p->pcm_source_eof ? p->pcm_retry_ns : MPMIN(PCM_RETRY_NS, p->pcm_retry_ns));
+         if (!real_sample_count) {
+-            ao_update_streaming_clock(ao, remaining, 0, true);
++            ao_update_pcm_clock(ao, remaining, p->pcm_video_sample_ns);
+             goto finish;
+         }
+     }
+@@ -1212,11 +1242,13 @@
+         [p->synchronizer setRate:1 time:sample_timing_into[0].presentationTimeStamp];
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
+-    // A gap before the first (or next) real sample is not buffered audio.
+-    if (end_time_av > p->end_time_av)
++    // Exclude elapsed gaps, but keep any scheduled HDMI preroll in the
++    // remaining delay until the renderer clock actually traverses it.
++    if (end_time_av > p->end_time_av && end_time_av <= cur_time_av)
+         p->pcm_observed_position = end_time_av;
+     p->end_time_av = end_time_av + time_delta;
+-    ao_update_streaming_clock(ao, pcm_remaining(p, current), 0, true);
++    int64_t remaining = pcm_remaining(p, current);
++    ao_update_pcm_clock(ao, remaining, p->pcm_video_sample_ns);
+     if (p->pcm_lookahead_ns)
+         p->pcm_credit_ns = MPMAX(0, p->pcm_credit_ns - time_delta);
+ 
+@@ -1224,6 +1256,8 @@
+ 
+ error:
+     pcm_set_feeding(ao, false);
++    if (first)
++        ao_update_pcm_clock(ao, 0, 0);
+     ao_request_pcm_recovery(ao);
+ finish:
+     if (data[0]) CFAllocatorDeallocate(NULL, data[0]);
+@@ -1247,6 +1281,10 @@
+             p->pcm_observed_position = MPMAX(0, current);
+             p->pcm_resume_anchor = false;
+             p->pcm_credit_ns = p->pcm_lookahead_ns;
++#if TARGET_OS_TV
++            atomic_store(&ao->initial_pcm_video_sync,
++                         !p->pcm_history && atomic_load(&ao->pcm_timed_video));
++#endif
+             if (!p->pcm_buffered_start || p->synchronizer.rate != 0)
+                 [p->synchronizer setRate:p->pcm_buffered_start ? 0 : 1];
+         }
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -67,6 +67,7 @@
+     int64_t device_clock_time_ns;
+     double device_clock_rate;
+     int64_t device_clock_wakeup_ns;
++    int64_t pcm_video_sample_ns;
+ 
+     int64_t end_time_ns;        // absolute output time of last played sample
+     int64_t paused_delay_ns;    // remaining device delay of a paused pull AO
+@@ -193,14 +194,15 @@
+ // Publish only on serialized driver queue. Never call driver under buffer
+ // lock: reset/pause may wait on that queue. Only ao_start() restores playing,
+ // so stale callback cannot undo seek/reset.
+-void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+-                               double clock_rate, bool playing)
++static void update_device_clock(struct ao *ao, int64_t delay_ns,
++                                double clock_rate, bool playing, int64_t sample_ns)
+ {
+     struct buffer_state *p = ao->buffer_state;
+     bool wakeup = false;
+     mp_mutex_lock(&p->lock);
+     if (ao->device_clock && p->playing) {
+         bool progressed = delay_ns < p->device_delay_ns;
++        p->pcm_video_sample_ns = playing && !p->paused ? sample_ns : 0;
+         p->device_delay_ns = MPMAX(delay_ns, 0);
+         p->device_clock_time_ns = mp_time_ns();
+         p->device_clock_rate = isfinite(clock_rate) ? MPCLAMP(clock_rate, 0, 4) : 0;
+@@ -226,6 +228,17 @@
+     if (wakeup)
+         ao->wakeup_cb(ao->wakeup_ctx);
+ }
++
++void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
++                               double clock_rate, bool playing)
++{
++    update_device_clock(ao, delay_ns, clock_rate, playing, 0);
++}
++
++void ao_update_pcm_clock(struct ao *ao, int64_t delay_ns, int64_t sample_ns)
++{
++    update_device_clock(ao, delay_ns, 0, true, sample_ns);
++}
+ // --- end native pull clock core
+ 
+ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+@@ -368,8 +381,16 @@
+         get_dev_state(ao, &state);
+         driver_delay = state.delay;
+     } else if (ao->device_clock) {
+-        int64_t delay = device_clock_delay(p, mp_time_ns());
++        int64_t now = mp_time_ns();
++        int64_t delay = device_clock_delay(p, now);
+         if (for_video) {
++            // The PCM renderer reports progress less often than a video frame.
++            // Bridge at most one 50 ms heartbeat plus its 10% timer leeway.
++            // Drain, recovery and paused playback keep the observed clock.
++            if (p->playing && !p->paused && p->pcm_video_sample_ns > 0) {
++                int64_t age = MPMAX(0, now - p->pcm_video_sample_ns);
++                delay = MPMAX(0, delay - MPMIN(age, MP_TIME_MS_TO_NS(55)));
++            }
+             int64_t shared = atomic_load_explicit(&ao->shared_display_latency_ns,
+                                                   memory_order_relaxed);
+             delay = MPMAX(delay - shared, 0);
+@@ -431,6 +452,7 @@
+     p->device_delay_ns = 0;
+     p->device_clock_rate = 0;
+     p->device_clock_time_ns = 0;
++    p->pcm_video_sample_ns = 0;
+ 
+     mp_mutex_unlock(&p->lock);
+ 
+@@ -521,6 +543,7 @@
+         int64_t now = mp_time_ns();
+         p->device_delay_ns = device_clock_delay(p, now);
+         p->device_clock_time_ns = now;
++        p->pcm_video_sample_ns = 0;
+     } else if (do_change_state && is_hw_paused) {
+         // A paused pull renderer retains its queued samples. Freeze their
+         // remaining duration and rebase the deadline before reads resume.
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -69,6 +69,8 @@
+     // Internal events (use ao_request_reload(), ao_hotplug_event())
+     atomic_uint events_;
+     atomic_bool pcm_waiting;
++    atomic_bool pcm_timed_video;
++    atomic_bool initial_pcm_video_sync;
+ 
+     // Float gain multiplicator
+     _Atomic float gain;
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -1121,6 +1121,12 @@
+ 
+     MP_VERBOSE(mpctx, "starting audio playback\n");
+     ao_c->delaying_audio_start = false;
++    if (ao_uses_device_clock(ao_c->ao)) {
++        ao_set_pcm_timed_video(ao_c->ao, has_timed_video(mpctx) &&
++            mpctx->opts->initial_audio_sync && mpctx->video_out &&
++            mpctx->video_out->opts->video_sync == VS_DEFAULT &&
++            strcmp(mpctx->video_out->driver->name, "avfoundation") == 0);
++    }
+     ao_start(ao_c->ao);
+     mpctx->audio_status = STATUS_PLAYING;
+     if (ao_c->out_eof) {
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -18,6 +18,7 @@
+ #include <stddef.h>
+ #include <stdbool.h>
+ #include <inttypes.h>
++#include <string.h>
+ #include <math.h>
+ #include <assert.h>
+ 
+@@ -358,6 +359,17 @@
+         change = -max_change;
+     else if (change > max_change)
+         change = max_change;
++    // The first decoded PCM packet can start partway through a video frame.
++    // Set the initial phase once. Spreading a small startup offset over the
++    // following frames moves their deadlines across display refresh boundaries.
++    // Keep normal mpv correction for discontinuities and explicit sync policies.
++    if (mpctx->ao && ao_uses_device_clock(mpctx->ao) &&
++        ao_take_initial_pcm_video_sync(mpctx->ao) && mpctx->video_out &&
++        strcmp(mpctx->video_out->driver->name, "avfoundation") == 0 &&
++        !mpctx->display_sync_active && mpctx->video_out->opts->video_sync == VS_DEFAULT &&
++        opts->initial_audio_sync && opts->default_max_pts_correction < 0 &&
++        fabs(av_delay) < 0.100)
++        change = av_delay;
+     mpctx->delay += change;
+     mpctx->total_avsync_change += change;
+ 

@@ -80,7 +80,9 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
     # display layer or rebuilding the full native framework.
     vo_source = (work / "video/out/vo_avfoundation.m").read_text()
     timing = vo_source[vo_source.index("// --- avf sync servo core") : vo_source.index("// --- end avf sync servo core ---")]
-    timing_functions = []
+    feedback = vo_source.index("static int64_t avf_late_frame_offset(")
+    feedback_end = vo_source.index("\n@end", vo_source.index("@implementation MPVAVFPresentationFeedback", feedback))
+    timing_functions = [vo_source[feedback : feedback_end + len("\n@end")]]
     for signature in [
         "static bool media_pts_is_valid(",
         "static int64_t media_pts_to_ns(",

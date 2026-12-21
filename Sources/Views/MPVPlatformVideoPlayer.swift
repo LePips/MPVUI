@@ -59,8 +59,8 @@ public final class MPVPlatformVideoPlayer: MPVPlatformView {
         let coordinator = MPVDisplayMatchingCoordinator()
         let token = surfaceToken
 
-        coordinator.displayModeSwitchDidChange = { [weak self, weak player] switching in
-            player?.setDisplaySwitchInProgress(switching, for: token)
+        coordinator.displayModeSwitchDidChange = { [weak self, weak player] mode in
+            player?.setDisplaySwitch(mode, for: token)
             self?.scheduleDisplayRefresh()
         }
 
@@ -786,6 +786,7 @@ private extension MPVPlatformVideoPlayer {
             _ = player.playbackRate
             _ = player.state
             _ = player.isPaused
+            _ = player.isPlaybackReady
             _ = player.videoOutput
             _ = player.dolbyVisionStatus
         } onChange: { [weak self] in
@@ -1181,7 +1182,7 @@ private extension MPVPlatformVideoPlayer {
         // A replacement coordinator may already be idle and emit no change.
         // Synchronize its current state to release the previous surface's hold.
         defer {
-            player.setDisplaySwitchInProgress(displayMatchingCoordinator.isDisplayModeSwitchInProgress, for: surfaceToken)
+            player.setDisplaySwitch(displayMatchingCoordinator.modeSwitch, for: surfaceToken)
         }
         guard player.configuration.displayMatching != .disabled else {
             displayMatchingCoordinator.detach()
@@ -1202,7 +1203,8 @@ private extension MPVPlatformVideoPlayer {
             outputUsesHDR: outputUsesHDR,
             videoOutput: player.videoOutput,
             dolbyVisionStatus: player.dolbyVisionStatus,
-            isPaused: player.isPaused
+            isPaused: player.isPaused,
+            isPlaybackReady: player.isPlaybackReady
         )
     }
 

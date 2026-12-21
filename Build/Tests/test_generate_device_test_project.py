@@ -60,18 +60,28 @@ class DeviceTestProjectTests(unittest.TestCase):
                 self.assertEqual(spec["schemes"][project.SCHEME]["test"]["environmentVariables"][key], enabled)
 
     def test_local_audio_reference_is_bundled_for_the_device(self):
-        reference = self.repository / "reference.mkv"
-        reference.write_bytes(b"reference audio")
+        references = {key: self.repository / f"{key}.mkv" for key in project.AUDIO_REFERENCES}
+        for key, reference in references.items():
+            reference.write_bytes(key.encode())
         with (
-            patch.dict(project.os.environ, {"MPVUI_DOLBY_AUDIO_REFERENCE": str(reference)}),
+            patch.dict(project.os.environ, {key: str(reference) for key, reference in references.items()}),
             patch.object(project.shutil, "which", return_value="/bin/xcodegen"),
             patch.object(project.subprocess, "run"),
         ):
             project.generate(self.repository, self.output, platform="tvOS")
         spec = json.loads((self.output / "project.json").read_text())
-        bundled = spec["schemes"][project.SCHEME]["test"]["environmentVariables"]["MPVUI_DOLBY_AUDIO_REFERENCE"]
-        self.assertFalse(Path(bundled).is_absolute())
-        self.assertEqual((self.output / "GeneratedMedia" / bundled).read_bytes(), reference.read_bytes())
+        for key, reference in references.items():
+            bundled = spec["schemes"][project.SCHEME]["test"]["environmentVariables"][key]
+            self.assertFalse(Path(bundled).is_absolute())
+            self.assertEqual((self.output / "GeneratedMedia" / bundled).read_bytes(), reference.read_bytes())
+        with (
+            patch.dict(project.os.environ, {}, clear=True),
+            patch.object(project.shutil, "which", return_value="/bin/xcodegen"),
+            patch.object(project.subprocess, "run"),
+        ):
+            project.generate(self.repository, self.output, platform="tvOS")
+        self.assertEqual(list((self.output / "GeneratedMedia").iterdir()), [])
+        self.assertTrue(all(reference.is_file() for reference in references.values()))
 
     def test_named_airplay_receiver_enables_only_the_ios_picker_target(self):
         with (

@@ -152,6 +152,22 @@ struct MPVPCMFeedingIntegrationTests {
         try await checkSourceUnderruns(TestPaths.dolbyAudioReference(), decoding: .automatic)
     }
 
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["MPVUI_TRUEHD_REFERENCE"] != nil,
+        "Set MPVUI_TRUEHD_REFERENCE to a local 4K MKV with TrueHD 7.1 and at least ten seconds of media."
+    ))
+    func `TrueHD recovery`() async throws {
+        try await checkSourceUnderruns(TestPaths.audioReference("MPVUI_TRUEHD_REFERENCE"), decoding: .automatic, losslessCodec: "truehd")
+    }
+
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["MPVUI_DTSHD_MA_REFERENCE"] != nil,
+        "Set MPVUI_DTSHD_MA_REFERENCE to a local 4K MKV with DTS-HD MA 7.1 and at least ten seconds of media."
+    ))
+    func `DTS-HD MA recovery`() async throws {
+        try await checkSourceUnderruns(TestPaths.audioReference("MPVUI_DTSHD_MA_REFERENCE"), decoding: .automatic, losslessCodec: "dts")
+    }
+
     #if os(iOS) || os(tvOS)
     @Test
     func `host-managed AAC start and seeks`() async throws {
@@ -387,7 +403,12 @@ struct MPVPCMFeedingIntegrationTests {
         try await audio.wait("PCM EOF") { audio.eof }
     }
 
-    private func checkSourceUnderruns(_ media: URL, decoding: MPVAudioConfiguration.DolbyDecoding) async throws {
+    private func checkSourceUnderruns(
+        _ media: URL,
+        decoding: MPVAudioConfiguration.DolbyDecoding,
+        losslessCodec: String? = nil
+    ) async throws {
+        try #require(media.isFileURL)
         let stream = try GatedMediaStream(media)
         let audio = try NativeAudioSession(options: MPVAudioConfiguration(dolbyDecoding: decoding).mpvOptions.merging([
             "vid": "auto",
@@ -405,20 +426,48 @@ struct MPVPCMFeedingIntegrationTests {
             withExtendedLifetime(stream) { audio.close() }
         }
         try audio.register(stream)
-        try await audio.load(#require(URL(string: "gated://video.mkv")))
-        try await audio.wait("Dolby source begins playback") { audio.number("audio-pts") > 0.5 }
+        try await audio.load(#require(URL(string: "gated://video.mkv")), resume: false)
+        if let losslessCodec {
+            let tracks = try #require(audio.node("track-list")?.arrayValue)
+            let match = tracks.compactMap(\.mapValue).first { track in
+                track["type"]?.stringValue == "audio" && track["codec"]?.stringValue == losslessCodec
+                    && track["demux-channel-count"]?.integerValue == 8
+                    && (losslessCodec != "dts" || track["codec-profile"]?.stringValue?.hasPrefix("DTS-HD MA") == true)
+            }
+            let id = try #require(match?["id"]?.integerValue, "Missing 7.1 \(losslessCodec) track")
+            try audio.set("aid", String(id))
+            try await audio.wait("the selected 7.1 track reaches the output") {
+                audio.number("aid") == Double(id) && audio.string("audio-codec-name") == losslessCodec
+                    && audio.number("audio-params/channel-count") == 8 && audio.string("current-ao") == "avfoundation"
+            }
+            try audio.set("ao-mute", "yes")
+            try #require(audio.string("ao-mute") == "yes")
+        }
+        try audio.set("pause", "no")
+        try await audio.wait("audio clock begins advancing") { audio.number("audio-pts") > 0.5 }
         let hasVideo = audio.number("video-params/w").isFinite
-        if media.lastPathComponent == "audio-eac3-4k-video.mkv" {
+        if media.lastPathComponent == "audio-eac3-4k-video.mkv" || losslessCodec != nil {
             try #require(audio.number("video-params/w") == 3840)
         }
+        let selectedTrack = audio.string("aid")
+        let outputChannels = audio.number("audio-out-params/channel-count")
         let duration = audio.number("duration")
         try #require(duration >= 10, "Repeated starvation and recovery require at least ten seconds of media")
-        let duringStall = min(9, duration / 3)
         let afterRefill = min(18, duration * 0.65)
-        let expectedPath = decoding == .automatic ? "avplayer" : "sample-buffer"
+        let expectedPath = decoding == .automatic && losslessCodec == nil ? "avplayer" : "sample-buffer"
         try #require(audio.node("avfoundation-audio-spatialization")?.mapValue?["path"] == .string(expectedPath))
         let baselineSkew = audio.number("avsync")
         for cycle in 0 ..< 3 {
+            // A refill can buffer the rest of a short lossless clip. Rewind
+            // within the same session so each gate can block a fresh read.
+            if cycle > 0, losslessCodec != nil, duration - audio.number("audio-pts") < 10 {
+                let restarts = audio.playbackRestarts
+                try audio.command(["seek", "0", "absolute+exact"])
+                try await audio.wait("playback restarts near the beginning before the next interruption") {
+                    audio.playbackRestarts > restarts && (0.5 ... 1.5).contains(audio.number("audio-pts"))
+                }
+                try #require(audio.string("ao-mute") == "yes")
+            }
             let previousLogs = audio.logs.endIndex
             stream.hold(.read)
             try await audio.wait("the demuxer is waiting on the source read") { stream.isBlocked }
@@ -440,6 +489,8 @@ struct MPVPCMFeedingIntegrationTests {
             // An ordinary refill exercises start() with the old output still open.
             // The next two cycles seek during starvation and after a successful refill.
             let restarts = audio.playbackRestarts
+            // Keep the frozen position outside the seek's acceptance window.
+            let duringStall = min(9, losslessCodec != nil && held >= 3 ? held - 3 : duration / 3)
             if cycle == 1 {
                 try audio.command(["seek", String(duringStall), "absolute+exact"])
             }
@@ -479,6 +530,12 @@ struct MPVPCMFeedingIntegrationTests {
                 drift
             )
             #expect(abs(drift) < 0.2)
+            #expect(audio.string("aid") == selectedTrack)
+            if losslessCodec != nil {
+                #expect(audio.string("ao-mute") == "yes")
+                #expect(audio.number("audio-out-params/channel-count") == outputChannels)
+                #expect(audio.number("audio-params/channel-count") == 8)
+            }
             if hasVideo {
                 #expect(abs(skew - baselineSkew) < 0.2)
             }

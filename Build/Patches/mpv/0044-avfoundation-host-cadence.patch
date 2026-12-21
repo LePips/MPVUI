@@ -1,0 +1,181 @@
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -62,8 +62,8 @@
+ // Sample timing modes.
+ //
+ // Host: frame->pts carries mpv's scheduled display time; host timebase runs
+-// at 1.0. Audio-slaved scheduling absorbs clock skew through microsecond
+-// frame adjustments; VO accumulates no timing state. Layer cannot pause
++// at 1.0. Cadence predicts the next audio-slaved
++// deadline with 3 ms tolerance before tvOS display correction. Layer cannot pause
+ // itself: queued frames may continue for queue-lead-ms.
+ //
+ // Media: container PTS uses anchored, rate-servoed timebase following mpv.
+@@ -157,7 +157,79 @@
+ }
+ // --- end avf sync servo core ---
+ 
++#if TARGET_OS_TV
++// Only respond to repeated missed deadlines in a continuous run of frames.
++// A single short interval moves the samples away from a display boundary.
++// This is a one-time phase offset, never a change in playback rate.
++static int64_t avf_late_frame_offset(int64_t duration, int64_t frames, int64_t drops)
++{
++    if (frames < 4 || drops < 2 || drops > frames || duration <= 0)
++        return 0;
++    return MPMIN(duration / 4, MP_TIME_MS_TO_NS(8));
++}
++
++// The renderer may finish a metrics request after a seek or VO teardown.
++// Capture only the object for this run. The VO thread owns the timestamps.
++API_AVAILABLE(tvos(17.4))
++@interface MPVAVFPresentationFeedback : NSObject {
++    int64_t next_sample_ns, offset_ns;
++    NSInteger frames, drops, prior_frames, prior_drops;
++    bool pending, received, baseline;
++}
++@end
++
++@implementation MPVAVFPresentationFeedback
++- (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)renderer
++             duration:(int64_t)duration {
++    if (offset_ns)
++        return offset_ns;
++    int64_t now = mp_time_ns();
++    if (!next_sample_ns) {
++        // Ignore the initial flush, preroll and replacement of paused frames.
++        next_sample_ns = now + MP_TIME_MS_TO_NS(300);
++        return 0;
++    }
++    if (now < next_sample_ns)
++        return 0;
++    next_sample_ns = now + MP_TIME_MS_TO_NS(300);
++    @synchronized (self) {
++        if (pending)
++            return 0;
++        if (received) {
++            received = false;
++            if (baseline)
++                offset_ns = avf_late_frame_offset(duration, frames - prior_frames,
++                                                   drops - prior_drops);
++            prior_frames = frames;
++            prior_drops = drops;
++            baseline = true;
++            if (offset_ns) {
++                MP_VERBOSE(vo, "Presentation phase at repeated renderer misses: +%.3f ms\n",
++                           offset_ns / 1e6);
++                return offset_ns;
++            }
++        }
++        pending = true;
++    }
++    [renderer loadVideoPerformanceMetricsWithCompletionHandler:^(AVVideoPerformanceMetrics *metrics) {
++        @synchronized (self) {
++            if (metrics) {
++                frames = metrics.totalNumberOfFrames;
++                drops = metrics.numberOfDroppedFrames;
++                received = true;
++            }
++            pending = false;
++        }
++    }];
++    return 0;
++}
++@end
++#endif
++
+ struct priv {
++#if TARGET_OS_TV
++    MPVAVFPresentationFeedback *feedback;
++#endif
+     struct mp_hwdec_ctx hwctx;
+     struct m_config_cache *opts_cache;
+     struct avfoundation_opts *opts;
+@@ -169,6 +241,7 @@
+     double next_pts;
+     CMTimebaseRef timebase;
+     int64_t next_present_host_ns;
++    int64_t expected_host_ns;
+     int64_t next_media_pts_ns;
+     bool next_media_pts_valid;
+     double next_timebase_rate;
+@@ -490,6 +563,11 @@
+ static void reset_media_timing(struct priv *p)
+ {
+     p->next_present_host_ns = 0;
++    p->expected_host_ns = 0;
++#if TARGET_OS_TV
++    [p->feedback release];
++    p->feedback = nil;
++#endif
+     p->next_media_pts_ns = 0;
+     p->next_media_pts_valid = false;
+     p->next_timebase_rate = 0.0;
+@@ -3732,6 +3810,7 @@
+ 
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
++        p->expected_host_ns = 0;
+         p->next_present_host_ns = mp_time_ns();
+         p->next_media_pts_valid = false;
+         p->next_timebase_rate_valid = false;
+@@ -3746,8 +3825,46 @@
+     if (pts == MP_NOPTS_VALUE)
+         pts = frame->current->pts;
+ 
++    // mpv unrounds Matroska's millisecond timestamps in frame->duration.
++    // Preserve that cadence across small audio-clock and timestamp variations.
++    // Bound the phase error against each original deadline so it cannot drift.
++    int64_t deadline = frame->pts > 0 ? frame->pts : mp_time_ns();
++    bool continuous = false;
++    if (p->presentation_host && !p->playback_paused && !frame->redraw &&
++        !frame->display_synced && frame->pts > 0 && frame->duration > 0 &&
++        media_pts_is_valid(pts)) {
++        if (p->expected_host_ns && pts > p->next_pts && p->next_timebase_rate_valid &&
++            frame->playback_rate == p->next_timebase_rate) {
++            int64_t error_ns = deadline - p->expected_host_ns;
++            if (llabs(error_ns) <= MP_TIME_MS_TO_NS(3)) {
++                deadline = p->expected_host_ns;
++                continuous = true;
++            } else {
++                MP_VERBOSE(vo, "Presentation phase at %.3f: %+.3f ms, lead %.3f ms, interval %.3f ms\n",
++                           pts, error_ns / 1e6, (deadline - mp_time_ns()) / 1e6, frame->duration / 1e6);
++            }
++        }
++        p->expected_host_ns = deadline + (int64_t)llrint(frame->duration);
++    } else {
++        p->expected_host_ns = 0;
++    }
++#if TARGET_OS_TV
++    if (@available(tvOS 17.4, *)) {
++        if (!continuous) {
++            [p->feedback release];
++            p->feedback = nil;
++        } else {
++            if (!p->feedback)
++                p->feedback = [MPVAVFPresentationFeedback new];
++            deadline += [p->feedback offsetFor:vo renderer:p->displayLayer.sampleBufferRenderer
++                                      duration:(int64_t)llrint(frame->duration)];
++        }
++    }
++#else
++    (void)continuous;
++#endif
+     p->next_pts = pts;
+-    p->next_present_host_ns = frame->pts > 0 ? frame->pts : mp_time_ns();
++    p->next_present_host_ns = deadline;
+     p->next_media_pts_valid = media_pts_is_valid(pts);
+     p->next_media_pts_ns = p->next_media_pts_valid
+         ? media_pts_to_ns(pts)
+@@ -3827,6 +3944,10 @@
+ static void uninit(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++#if TARGET_OS_TV
++    [p->feedback release];
++    p->feedback = nil;
++#endif
+ 
+     report_osd_perf(vo);
+ 

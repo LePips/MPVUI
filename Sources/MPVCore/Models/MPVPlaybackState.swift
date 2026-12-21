@@ -7,7 +7,7 @@ public enum MPVPlaybackState: Equatable, Sendable {
     /// The player is opening a media source.
     case loading
 
-    /// Media is loaded and can begin playback.
+    /// Media is loaded. The clock may still be held for display matching.
     case ready
 
     /// Playback is advancing normally.

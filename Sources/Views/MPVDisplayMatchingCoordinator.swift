@@ -28,14 +28,18 @@ struct MPVDisplayMatchingState {
         isActive: Bool,
         modeSwitchInProgress: Bool,
         hasUnsupportedCadence: Bool = false,
+        hasNoVideo: Bool = false,
         isPreparing: Bool = false
     ) -> Action {
-        guard isActive,
-              matchingEnabled,
-              playbackState != .idle,
-              !playbackState.isTerminal
-        else {
+        guard isActive, matchingEnabled, playbackState.error == nil else {
             return clear()
+        }
+
+        // The attached surface owns the mode between items. A new preparation
+        // still needs its own metadata, even if the next format is identical.
+        if playbackState == .idle || playbackState.isTerminal {
+            self.mediaGeneration = nil
+            return .keep
         }
 
         // The display can be blank for seconds. Do not restart a mode switch,
@@ -47,16 +51,14 @@ struct MPVDisplayMatchingState {
         else {
             return .keep
         }
-
-        // A known cadence outside the platform hint range must release an old
-        // preference. Missing same-item metadata can still retain it below.
-        guard !hasUnsupportedCadence else {
+        guard !hasUnsupportedCadence, !hasNoVideo else {
             return clear()
         }
         guard let candidate else {
-            // Retain a known format during same-item metadata refreshes; an
-            // audio-only or unknown-format next item must release the old mode.
-            return self.mediaGeneration == mediaGeneration ? .keep : clear()
+            if self.mediaGeneration != mediaGeneration {
+                self.mediaGeneration = nil
+            }
+            return .keep
         }
 
         self.mediaGeneration = mediaGeneration
@@ -105,6 +107,14 @@ protocol MPVDisplayMatchingTarget: AnyObject {
 @MainActor
 final class MPVDisplayMatchingCoordinator {
 
+    /// A timed-out switch still blocks new criteria, but must release the playback clock.
+    enum ModeSwitch: Sendable {
+
+        case idle
+        case switching
+        case timedOut
+    }
+
     private struct Input {
 
         let media: MPVMediaInformation
@@ -115,6 +125,7 @@ final class MPVDisplayMatchingCoordinator {
         let videoOutput: MPVPlayerConfiguration.VideoOutput
         let dolbyVisionStatus: MPVDolbyVisionStatus
         let isPaused: Bool
+        let isPlaybackReady: Bool
     }
 
     private struct Owner {
@@ -149,28 +160,39 @@ final class MPVDisplayMatchingCoordinator {
     }
 
     private static var owners: [ObjectIdentifier: Owner] = [:]
-    private(set) var isDisplayModeSwitchInProgress = false
-    var displayModeSwitchDidChange: (@MainActor (Bool) -> Void)?
+    private(set) var modeSwitch: ModeSwitch = .idle {
+        didSet { displayModeSwitchDidChange?(modeSwitch) }
+    }
+
+    var displayModeSwitchDidChange: (@MainActor (ModeSwitch) -> Void)?
     private let ownershipID = UUID()
 
     @MPVMainActorResource
     private var target: (any MPVDisplayMatchingTarget)?
     private var cancelObservation: (@MainActor () -> Void)?
+    private var switchCheck: Task<Void, Never>?
     private var matchingState = MPVDisplayMatchingState()
     private var latestInput: Input?
     private var preparation: Preparation?
     private let settlingInterval: Duration
+    private let switchTimeout: Duration
+
+    var isDisplayModeSwitchInProgress: Bool {
+        modeSwitch != .idle
+    }
 
     var content: MPVDisplayMatchingContent? {
         matchingState.content
     }
 
-    init(settlingInterval: Duration = .milliseconds(500)) {
+    init(settlingInterval: Duration = .milliseconds(500), switchTimeout: Duration = .seconds(8)) {
         self.settlingInterval = settlingInterval
+        self.switchTimeout = switchTimeout
     }
 
     nonisolated deinit {
-        performMainActorCleanup { [_target, ownershipID, cancelObservation, isDisplayModeSwitchInProgress, displayModeSwitchDidChange] in
+        switchCheck?.cancel()
+        performMainActorCleanup { [_target, ownershipID, cancelObservation, modeSwitch, displayModeSwitchDidChange] in
             // Weak references are already nil during deinit. A stable ownership
             // token also prevents deferred cleanup from clearing a successor.
             if let target = _target.wrappedValue, Self.owners[target.identity]?.id == ownershipID {
@@ -178,8 +200,8 @@ final class MPVDisplayMatchingCoordinator {
                 target.apply(nil)
             }
             cancelObservation?()
-            if isDisplayModeSwitchInProgress {
-                displayModeSwitchDidChange?(false)
+            if modeSwitch != .idle {
+                displayModeSwitchDidChange?(.idle)
             }
             _target.release()
         }
@@ -195,7 +217,8 @@ final class MPVDisplayMatchingCoordinator {
         outputUsesHDR: Bool,
         videoOutput: MPVPlayerConfiguration.VideoOutput,
         dolbyVisionStatus: MPVDolbyVisionStatus,
-        isPaused: Bool? = nil
+        isPaused: Bool? = nil,
+        isPlaybackReady: Bool = true
     ) {
         guard isActive, let target else {
             detach()
@@ -212,7 +235,8 @@ final class MPVDisplayMatchingCoordinator {
             outputUsesHDR: outputUsesHDR,
             videoOutput: videoOutput,
             dolbyVisionStatus: dolbyVisionStatus,
-            isPaused: isPaused ?? (state == .paused)
+            isPaused: isPaused ?? (state == .paused),
+            isPlaybackReady: isPlaybackReady
         )
 
         refresh()
@@ -234,7 +258,11 @@ final class MPVDisplayMatchingCoordinator {
 
     /// Waits without changing playback intent. Loading metadata may supply the
     /// initial hint even while the normal lifecycle still reports buffering.
-    func prepare(timeout: Duration, forAutoplay: Bool = false) async -> MPVDisplayMatchingPreparationResult {
+    func prepare(
+        timeout: Duration,
+        forAutoplay: Bool = false,
+        autoplayDeadline: ContinuousClock.Instant? = nil
+    ) async -> MPVDisplayMatchingPreparationResult {
         guard !Task.isCancelled else { return .cancelled }
         guard let target, let input = latestInput,
               input.state != .idle, !input.state.isTerminal
@@ -249,17 +277,25 @@ final class MPVDisplayMatchingCoordinator {
                 finishPreparation(.cancelled)
                 let pending = Preparation(id: id, generation: input.mediaGeneration, forAutoplay: forAutoplay, continuation: continuation)
                 preparation = pending
+                let metadataDeadline = ContinuousClock.now + timeout
+                let deadline = forAutoplay ? (autoplayDeadline ?? .now + switchTimeout) : metadataDeadline
                 pending.timeoutTask = Task { [weak self] in
-                    do { try await Task.sleep(for: timeout) } catch { return }
-                    guard let self, let pending = self.preparation, pending.id == id else { return }
+                    do {
+                        try await Task.sleep(until: min(metadataDeadline, deadline), clock: .continuous)
+                        guard let self, self.preparation?.id == id else { return }
 
-                    // Missing metadata must not stall autoplay indefinitely.
-                    // A reported HDMI switch still has to end and settle.
-                    if pending.forAutoplay, self.isDisplayModeSwitchInProgress || pending.settlingTask != nil {
-                        pending.deadlinePassed = true
-                    } else {
+                        // An observed switch may outlive metadata discovery, but neither
+                        // new criteria nor successive switches extend the autoplay budget.
+                        if deadline > .now, self.isDisplayModeSwitchInProgress || pending.settlingTask != nil {
+                            pending.deadlinePassed = true
+                            try await Task.sleep(until: deadline, clock: .continuous)
+                            guard self.preparation?.id == id else { return }
+                        }
+                        if pending.forAutoplay, self.modeSwitch == .switching {
+                            self.modeSwitch = .timedOut
+                        }
                         self.finishPreparation(.timedOut)
-                    }
+                    } catch {}
                 }
                 refresh()
             }
@@ -322,19 +358,28 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        let candidate = MPVDisplayMatchingContent(
+        var candidate = MPVDisplayMatchingContent(
             media: input.media,
             playbackRate: input.playbackRate,
             outputUsesHDR: input.outputUsesHDR,
             videoOutput: input.videoOutput,
             dolbyVisionStatus: input.dolbyVisionStatus
         )
+        // Geometry can arrive before color metadata. An empty hint now could
+        // switch the display twice. Untagged video still matches after restart.
+        if !input.isPlaybackReady, candidate?.signal == .unknown {
+            candidate = nil
+        }
         let hasUnsupportedCadence = input.media.framesPerSecond != nil
             && MPVDisplayMatchingContent.refreshRate(
                 for: input.media.framesPerSecond,
                 playbackRate: input.playbackRate
             ) == nil
 
+        // Track selection can lag discovery. Wait for the track list and
+        // count unselected video, excluding static cover images.
+        let hasNoVideo = input.state != .loading && !input.media.tracks.isEmpty
+            && !input.media.tracks.contains { $0.type == .video && !$0.isStillImage }
         let action = matchingState.update(
             candidate: candidate,
             mediaGeneration: input.mediaGeneration,
@@ -343,6 +388,7 @@ final class MPVDisplayMatchingCoordinator {
             isActive: true,
             modeSwitchInProgress: isDisplayModeSwitchInProgress,
             hasUnsupportedCadence: hasUnsupportedCadence,
+            hasNoVideo: hasNoVideo,
             isPreparing: preparation != nil
         )
 
@@ -360,7 +406,7 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        if hasUnsupportedCadence, !isDisplayModeSwitchInProgress {
+        if hasUnsupportedCadence || hasNoVideo, !isDisplayModeSwitchInProgress {
             finishPreparation(.unavailable)
         }
         updatePreparation()
@@ -371,6 +417,10 @@ final class MPVDisplayMatchingCoordinator {
 
         // Read again after apply: setting criteria can start a switch synchronously.
         setModeSwitchInProgress(target.isModeSwitchInProgress)
+        if preparation.forAutoplay, modeSwitch == .timedOut {
+            finishPreparation(.timedOut)
+            return
+        }
         if isDisplayModeSwitchInProgress {
             preparation.observedSwitch = true
             preparation.settlingTask?.cancel()
@@ -423,8 +473,32 @@ final class MPVDisplayMatchingCoordinator {
     private func setModeSwitchInProgress(_ value: Bool) {
         guard isDisplayModeSwitchInProgress != value else { return }
 
-        isDisplayModeSwitchInProgress = value
-        displayModeSwitchDidChange?(value)
+        switchCheck?.cancel()
+        switchCheck = nil
+        guard value else {
+            modeSwitch = .idle
+            return
+        }
+
+        // Track one deadline per continuous switch. Keep observing after timeout
+        // so repeated updates cannot re-pause playback or resubmit the same criteria.
+        let deadline = ContinuousClock.now + switchTimeout
+        switchCheck = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self else { return }
+                guard self.target?.isModeSwitchInProgress == true else {
+                    self.refresh()
+                    return
+                }
+
+                if self.modeSwitch == .switching, ContinuousClock.now >= deadline {
+                    self.modeSwitch = .timedOut
+                    self.updatePreparation()
+                }
+            }
+        }
+        modeSwitch = .switching
     }
 
     private func releaseObservations() {

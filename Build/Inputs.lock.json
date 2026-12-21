@@ -1390,6 +1390,30 @@
           "sha256": "2a293214ded7c294a527bc9c13dfe056c20d55a8aec68b709cfcef30b9a415ef"
         },
         {
+          "id": "0043-tvos-pcm-video-clock",
+          "path": "Build/Patches/mpv/0043-tvos-pcm-video-clock.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "95f153bac2637d5b289792082d7930816c966e1c41efabb4cd7e9d22714bc6e4"
+        },
+        {
+          "id": "0044-avfoundation-host-cadence",
+          "path": "Build/Patches/mpv/0044-avfoundation-host-cadence.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "26da772f4fcbd8031388655772d59a3c6a244511ccc18db014d6d28ea5cb831a"
+        },
+        {
+          "id": "0045-avfoundation-volume-updates",
+          "path": "Build/Patches/mpv/0045-avfoundation-volume-updates.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "e26a0817438b4196b758c76d9450527f4993547661fe58b80c5ba2610b51b5dd"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
