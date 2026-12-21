@@ -393,7 +393,7 @@ package extension MPVSession {
 
         let property = MPVOptionOwnership.normalizedProperty(name)
         let effectiveValue = renderTarget == nil && ["vid", "video"].contains(property) ? "no" : value
-        let status = mpv_set_property_string(handle, name, effectiveValue)
+        let status = native.setProperty(handle, name, effectiveValue)
 
         if status >= 0 {
             renderingOptionsDirty = true
@@ -473,7 +473,7 @@ package extension MPVSession {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let handle else { return MPV_ERROR_UNINITIALIZED.rawValue }
 
-        let status = Self.withCommandArguments(command.tokens) { mpv_command(handle, $0) }
+        let status = Self.withCommandArguments(command.tokens) { native.command(handle, $0) }
         recordAcceptedCommand(command, status: status)
 
         return status

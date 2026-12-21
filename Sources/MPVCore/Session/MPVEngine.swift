@@ -1,3 +1,4 @@
+import CMPV
 import Dispatch
 import Foundation
 
@@ -9,6 +10,17 @@ import Foundation
 public final class MPVSession: @unchecked Sendable {
 
     package typealias Sink = @Sendable (MPVEngineEmission) async -> Void
+
+    // MARK: - Handle and rendering state
+
+    // Per-session libmpv calls, accessed only from the engine queue.
+    struct NativeOperations {
+
+        var command = mpv_command
+        var setProperty = mpv_set_property_string
+        var continueHook = mpv_hook_continue
+        var observe = mpv_observe_property
+    }
 
     /// Normalized immutable settings used by this session.
     public let configuration: MPVSessionConfiguration
@@ -31,8 +43,6 @@ public final class MPVSession: @unchecked Sendable {
     package var pendingBufferSnapshot = false
     package var pendingMediaSnapshot = false
 
-    // MARK: - Handle and rendering state
-
     package var handle: OpaquePointer?
     package var videoOutput: MPVSessionConfiguration.VideoOutput
     package var didFallbackFromAndroidNative = false
@@ -43,7 +53,6 @@ public final class MPVSession: @unchecked Sendable {
     package var outputHeadroom: Double = 1
     package var presentationFallbackReason: MPVPresentationStatus.FallbackReason?
     package var liveConfigurationFailure: String?
-
     package var mediaSource: MPVMediaSource?
     package var sourceArgument: String?
     package var needsSourceLoad = false
@@ -116,6 +125,8 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+    var native = NativeOperations()
+
     var bufferingPhase: BufferingPhase = .playback
     var adaptiveReadAhead = MPVAdaptiveReadAhead()
     var hlsAdaptation = MPVHLSAdaptation()

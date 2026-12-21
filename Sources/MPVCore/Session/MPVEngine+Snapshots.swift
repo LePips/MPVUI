@@ -238,6 +238,8 @@ package extension MPVSession {
             refreshBuffer()
         }
         updateStalls(state)
+        // A stall-triggered HLS change may have retired the client.
+        guard fatalPlaybackError == nil || state.isTerminal else { return }
 
         if lastPublishedPaused != isPaused {
             lastPublishedPaused = isPaused

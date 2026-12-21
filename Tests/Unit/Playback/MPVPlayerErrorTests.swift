@@ -13,7 +13,7 @@ struct MPVPlayerErrorTests {
         (.commandFailed(context: "Seek", code: -12, message: "Command failed"), "Seek: Command failed"),
         (.loadFailed(code: -13, message: "File not found"), "Load media: File not found"),
         (.playbackFailed(code: -14, message: "Decoder failed"), "Playback failed: Decoder failed"),
-        (.eventQueueOverflow, "The mpv event queue overflowed. Player state was refreshed."),
+        (.eventQueueOverflow, "The mpv event queue overflowed. Reload the media if playback failed."),
         (.pictureInPictureNotReady, "Picture in Picture is not ready for the current video."),
         (.pictureInPictureFailed(operation: .start, message: "Host rejected presentation"), "Host rejected presentation"),
         (.invalidSubtitleTrack(.init(type: .subtitle, mpvID: 99)), "Choose a subtitle track from the currently loaded media."),

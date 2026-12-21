@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Libmpv
 @testable import MPVCore
 @testable import MPVUI
 import Testing
@@ -8,7 +9,17 @@ import Testing
 @MainActor
 struct MPVHLSAdaptationPlaybackTests {
 
-    @Test(arguments: ["automatic", "manual", "fixed", "native", "pinnedAudio", "localVideo", "reattach"])
+    @Test(arguments: [
+        "automatic",
+        "manual",
+        "fixed",
+        "native",
+        "pinnedAudio",
+        "localVideo",
+        "reattach",
+        "audioRejected",
+        "rollbackRejected"
+    ])
     func `variant selection`(policy: String) async throws {
         let list = try LocalMediaFormatTests.Catalog.load().hlsRenditions
         let resources = try Dictionary(uniqueKeysWithValues: ([list.file] + list.parts).map {
@@ -69,11 +80,42 @@ struct MPVHLSAdaptationPlaybackTests {
                 let selected = try #require(engine.getInt64("current-tracks/audio/id"))
                 engine.setPropertyImmediatelyOrDefer("aid", to: String(selected))
             }
+            if policy == "audioRejected" || policy == "rollbackRejected" {
+                engine.native.setProperty = { handle, name, value in
+                    if let name, let value {
+                        let key = String(cString: name)
+                        if key == "file-local-options/aid" ||
+                            (policy == "rollbackRejected" && key == "file-local-options/vid" && String(cString: value) == String(high))
+                        {
+                            return MPV_ERROR_PROPERTY_ERROR.rawValue
+                        }
+                    }
+                    return mpv_set_property_string(handle, name, value)
+                }
+            }
             engine.isPausedForCache = true
             engine.refreshState()
             #expect(engine.playbackDiagnostics.stalls.cache.count == 1)
+            engine.native.setProperty = mpv_set_property_string
             engine.isPausedForCache = false
             engine.refreshState()
+        }
+        if policy == "rollbackRejected" {
+            #expect(engine.snapshot.state.error != nil)
+            #expect(engine.queue.sync { engine.handle == nil })
+            engine.load(url, playAutomatically: true, startTime: nil, generation: 2)
+            try await eventually("a fresh load recovers the paired HLS selection") {
+                engine.queue.sync {
+                    engine.currentGeneration == 2 && engine.lastState == .playing &&
+                        engine.getInt64("current-tracks/video/hls-bitrate") == 500_000 &&
+                        engine.getInt64("current-tracks/audio/hls-bitrate") == 500_000 &&
+                        engine.lastPosition > .milliseconds(150)
+                }
+            }
+            return
+        }
+        if policy == "audioRejected" {
+            #expect(engine.snapshot.error != nil)
         }
         let adapts = policy == "automatic" || policy == "reattach"
         let expected: Int64 = adapts ? 150_000 : 500_000

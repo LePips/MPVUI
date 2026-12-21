@@ -48,7 +48,7 @@ public enum MPVPlayerError: LocalizedError, Equatable, Sendable {
     case seekFailed(code: Int32, message: String)
     /// Playback did not reach the requested seek destination before its deadline.
     case seekTimedOut
-    /// mpv's event queue overflowed and player state was refreshed.
+    /// mpv lost events. The session refreshes known state or fails if startup cannot be reconstructed.
     case eventQueueOverflow
     /// Picture in picture is unsupported by the platform or video output.
     case pictureInPictureUnsupported
@@ -95,7 +95,7 @@ public enum MPVPlayerError: LocalizedError, Equatable, Sendable {
         case .seekTimedOut:
             "Playback did not reach the requested position before the seek timed out."
         case .eventQueueOverflow:
-            "The mpv event queue overflowed. Player state was refreshed."
+            "The mpv event queue overflowed. Reload the media if playback failed."
         case .pictureInPictureUnsupported:
             "Picture in Picture requires native sample-buffer output on a supported iOS device, or the macOS PiP host."
         case .pictureInPictureNotReady:

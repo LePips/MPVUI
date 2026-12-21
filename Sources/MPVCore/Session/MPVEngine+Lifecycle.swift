@@ -183,6 +183,7 @@ package extension MPVSession {
 
             try check(mpv_initialize(newHandle), context: "Initialize mpv")
             try check(mpv_hook_add(newHandle, 0, "on_preloaded", 0), context: "Observe available tracks")
+            try observeProperties()
         } catch {
             publishFatalError(error, globally: true)
             mpv_destroy(newHandle)
@@ -201,7 +202,6 @@ package extension MPVSession {
             )
         }
 
-        observeProperties()
         startDiagnosticsTimer()
         applyDesiredProperties()
         loadPendingSourceIfPossible()

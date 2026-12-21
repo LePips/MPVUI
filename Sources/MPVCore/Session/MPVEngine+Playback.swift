@@ -290,48 +290,32 @@ package extension MPVSession {
             }
 
             self.clearTextSubtitleSnapshot()
-            self.shouldAutoPlay = false
-            self.isWaitingForDisplayPreparation = false
-            self.needsSourceLoad = false
             self.fatalPlaybackError = nil
 
             if self.handle != nil, self.isFileLoaded || self.isLoading {
                 let status = self.runCommand(["stop"])
 
                 if status < 0 {
+                    // Even if mpv rejects stop, retiring its client below stops output.
                     self.publishCommandError(status, context: "Stop")
-                    return
                 }
             }
 
-            // A rapid replacement can be removed before mpv emits either a
-            // START_FILE or END_FILE event for it. Once `stop` succeeds, the
-            // user's requested state is authoritative; delayed events stay
-            // ignored until a later load or play request clears this latch.
-            self.playbackRequestIsActive = false
-            self.isStoppedForResourceRelease = true
-            self.requestedPlaylistEntryID = nil
-            self.activePlaylistEntryID = nil
-            self.isLoading = false
-            self.isFileLoaded = false
-            self.isSeeking = false
-            self.isPausedForCache = false
-            self.isIdle = true
-            self.isPaused = true
-            self.didReachEnd = false
-            self.hasPlaybackStarted = false
-
-            // Avoid destroyHandle's active-playback position snapshot: stop
-            // means replay from zero, while preserving the source and settings.
-            self.destroyHandle(preservePlayback: true)
+            self.retirePlayback()
             self.lastPosition = .zero
-            self.stopSecurityScopedAccess()
-            self.stopExternalSecurityScopedAccess()
             self.publish(.paused(true))
             self.publish(.buffer(.empty))
             self.publishTiming()
             self.publishState(.stopped)
         }
+    }
+
+    /// Lost lifecycle events and rejected transport writes invalidate the
+    /// connection between the public state and the client's actual clock.
+    internal func failActivePlayback(_ error: MPVPlayerError) {
+        seeks.reset(throwing: error)
+        retirePlayback()
+        publishFatalError(error)
     }
 
     func frameStep(backward: Bool) {
@@ -381,13 +365,7 @@ package extension MPVSession {
         let pauseStatus = applyNativePause()
 
         guard pauseStatus >= 0 else {
-            isLoading = false
-            needsSourceLoad = false
-            playbackRequestIsActive = false
-
-            publishFatalError(
-                .loadFailed(code: pauseStatus, message: mpvErrorMessage(pauseStatus))
-            )
+            failActivePlayback(.loadFailed(code: pauseStatus, message: mpvErrorMessage(pauseStatus)))
 
             return
         }
@@ -473,7 +451,7 @@ package extension MPVSession {
                 releaseDisplayPreparation()
             }
         }
-        releasePendingPreload()
+        releasePendingPreload(startingPlayback: true)
     }
 
     /// Transport streams need earlier packets to find the keyframe before an
@@ -492,17 +470,21 @@ package extension MPVSession {
         }
     }
 
-    func releasePendingPreload() {
+    func releasePendingPreload(startingPlayback: Bool = false) {
         guard let hook = pendingPreloadHookID, let handle else { return }
 
         pendingPreloadHookID = nil
-        continuePreload(hook, on: handle)
+        continuePreload(hook, on: handle, startingPlayback: startingPlayback)
     }
 
-    func continuePreload(_ hook: UInt64, on handle: OpaquePointer) {
-        let status = mpv_hook_continue(handle, hook)
+    func continuePreload(_ hook: UInt64, on handle: OpaquePointer, startingPlayback: Bool = false) {
+        let status = native.continueHook(handle, hook)
+        guard status < 0 else { return }
 
-        if status < 0 {
+        if startingPlayback {
+            failActivePlayback(.commandFailed(context: "Continue media loading", code: status, message: mpvErrorMessage(status)))
+        } else {
+            // A cancelled or replaced item must not fail its successor.
             publishCommandError(status, context: "Continue media loading")
         }
     }
@@ -549,6 +531,29 @@ package extension MPVSession {
         }
     }
 
+    private func retirePlayback() {
+        // Keep the source for explicit replay. Do not capture a new position
+        // or restart a stopped load when the surface changes.
+        playbackRequestIsActive = false
+        isStoppedForResourceRelease = true
+        requestedPlaylistEntryID = nil
+        activePlaylistEntryID = nil
+        isLoading = false
+        isFileLoaded = false
+        isSeeking = false
+        isPausedForCache = false
+        isIdle = true
+        isPaused = true
+        didReachEnd = false
+        hasPlaybackStarted = false
+        shouldAutoPlay = false
+        isWaitingForDisplayPreparation = false
+        needsSourceLoad = false
+        destroyHandle(preservePlayback: true)
+        stopSecurityScopedAccess()
+        stopExternalSecurityScopedAccess()
+    }
+
     private func releaseDisplayPreparation() {
         isWaitingForDisplayPreparation = false
         guard playbackRequestIsActive, fatalPlaybackError == nil else { return }
@@ -558,11 +563,15 @@ package extension MPVSession {
     }
 
     private func applyDisplayPause() {
-        guard handle != nil else { return }
+        guard playbackRequestIsActive, handle != nil else { return }
 
         let status = applyNativePause()
         if status < 0 {
-            publishCommandError(status, context: "Apply playback intent during display matching")
+            failActivePlayback(.commandFailed(
+                context: "Apply playback intent during display matching",
+                code: status,
+                message: mpvErrorMessage(status)
+            ))
         }
     }
 
@@ -582,16 +591,17 @@ package extension MPVSession {
             return
         }
 
+        if handle != nil {
+            let status = applyNativePause()
+            guard status >= 0 else {
+                failActivePlayback(.commandFailed(context: playing ? "Play" : "Pause", code: status, message: mpvErrorMessage(status)))
+                return
+            }
+        }
+
         publish(.paused(isPaused))
-        guard handle != nil else { return }
-
-        let status = applyNativePause()
-
-        publish(.paused(isPaused))
-        refreshState()
-
-        if status < 0 {
-            publishCommandError(status, context: playing ? "Play" : "Pause")
+        if handle != nil {
+            refreshState()
         }
     }
 }

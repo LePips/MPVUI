@@ -68,7 +68,7 @@ package extension MPVSession {
         requested == nil || active == requested
     }
 
-    func observeProperties() {
+    func observeProperties() throws(MPVPlayerError) {
         guard let handle else { return }
 
         for (index, property) in Self.observedProperties.enumerated() {
@@ -93,7 +93,7 @@ package extension MPVSession {
                 MPV_FORMAT_NONE
             }
 
-            let status = mpv_observe_property(
+            let status = native.observe(
                 handle,
                 UInt64(index + 1),
                 property,
@@ -101,7 +101,13 @@ package extension MPVSession {
             )
 
             if status < 0 {
-                publishCommandError(status, context: "Observe \(property)")
+                // Missing transport notifications make the clock or waiting state unreliable.
+                switch property {
+                case "time-pos", "pause", "seeking", "paused-for-cache", "idle-active", "eof-reached", "audio-output-waiting":
+                    try check(status, context: "Observe \(property)")
+                default:
+                    publishCommandError(status, context: "Observe \(property)")
+                }
             }
         }
 
@@ -428,6 +434,12 @@ package extension MPVSession {
             handleLogMessage(event)
 
         case MPV_EVENT_QUEUE_OVERFLOW:
+            // A property refresh cannot reconstruct START_FILE, FILE_LOADED or
+            // the first PLAYBACK_RESTART. Never wait forever or invent readiness.
+            if playbackRequestIsActive, !hasPlaybackStarted, isLoading || isFileLoaded {
+                failActivePlayback(.eventQueueOverflow)
+                return
+            }
             cancelAudioStartupObservation()
             nativeLoadStart = nil
             cancelSubtitleQueries()
@@ -444,6 +456,12 @@ package extension MPVSession {
             )
 
             if playbackRequestIsActive {
+                // The last property change for each of these may have been lost.
+                // Preserve user intent while display matching holds native pause.
+                isPaused = isPlaybackHeldForDisplay ? !shouldAutoPlay : (getFlag("pause") ?? isPaused)
+                isSeeking = getFlag("seeking") ?? isSeeking
+                isIdle = getFlag("idle-active") ?? isIdle
+                didReachEnd = getFlag("eof-reached") ?? didReachEnd
                 refreshAll()
             }
 

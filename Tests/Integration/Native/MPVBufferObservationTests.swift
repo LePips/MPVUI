@@ -51,7 +51,7 @@ struct MPVBufferObservationTests {
         try engine.queue.sync {
             engine.handle = handle
             engine.playbackRequestIsActive = true
-            engine.observeProperties()
+            try engine.observeProperties()
             try #require(engine.runCommand(["loadfile", TestPaths.baselineMedia.path, "replace"]) >= 0)
 
             let expected: [String: mpv_format] = [

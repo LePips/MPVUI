@@ -138,7 +138,18 @@ extension MPVSession {
         if let audio = change.audio {
             let status = setPropertyImmediately("file-local-options/aid", to: String(audio))
             if status < 0 {
-                _ = setPropertyImmediately("file-local-options/vid", to: String(video.mpvID))
+                let rollback = setPropertyImmediately("file-local-options/vid", to: String(video.mpvID))
+                guard rollback >= 0 else {
+                    // The video and audio now belong to different variants. Do
+                    // not report a healthy selection or keep adapting this pair.
+                    failActivePlayback(.commandFailed(
+                        context: "Restore HLS video after audio selection failed",
+                        code: rollback,
+                        message: mpvErrorMessage(rollback)
+                    ))
+                    return
+                }
+
                 publishCommandError(status, context: "Select HLS audio")
                 return
             }
