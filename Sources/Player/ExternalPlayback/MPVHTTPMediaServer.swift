@@ -267,7 +267,9 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
                     }
 
                     do {
-                        let listener = try NWListener(using: .tcp, on: .any)
+                        let parameters = NWParameters.tcp
+                        parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: .any)
+                        let listener = try NWListener(using: parameters)
                         self.listener = listener
                         self.startContinuation = continuation
 

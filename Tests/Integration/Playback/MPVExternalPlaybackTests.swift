@@ -156,6 +156,36 @@ struct MPVExternalPlaybackTests {
         }
     }
 
+    @Test
+    func `local streaming requires consent and revocation restores local playback`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused(TestPaths.multitrackMedia)
+        fixture.player.disableTrack(.subtitle)
+        let playback = fixture.player.externalPlayback
+
+        #expect(!playback.allowsUnencryptedLocalStreaming)
+        #expect(try await playback.makePreparationPlan().requiresLocalHLS)
+        await #expect(throws: MPVExternalPlaybackController.localStreamingPermissionRequired) {
+            try await playback.start()
+        }
+        #expect(playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired)
+        #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+
+        playback.allowsUnencryptedLocalStreaming = true
+        try await playback.start()
+        let asset = try #require(playback.systemPlayer.currentItem?.asset as? AVURLAsset)
+        let request = URLRequest(url: asset.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+
+        playback.allowsUnencryptedLocalStreaming = false
+        #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+        try await eventually("revocation closes the stream") {
+            await (try? URLSession.shared.data(for: request)) == nil
+        }
+    }
+
     @Test(arguments: [false, true])
     func `converted handoff preserves source time and can seek before its first segment`(_ remux: Bool) async throws {
         let fixture = PlaybackFixture()
@@ -180,6 +210,7 @@ struct MPVExternalPlaybackTests {
         #expect(player.externalPlayback.preparationPlan == nil)
         #expect(player.externalPlayback.systemPlayer.currentItem == nil)
 
+        player.externalPlayback.allowsUnencryptedLocalStreaming = true
         try await player.externalPlayback.start()
 
         #expect(player.externalPlayback.preparationPlan == plan)
@@ -224,6 +255,7 @@ struct MPVExternalPlaybackTests {
 
         #expect(player.externalPlayback.preparationPlan == nil)
 
+        #expect(!player.externalPlayback.allowsUnencryptedLocalStreaming)
         try await eventually("conversion handed back to mpv") {
             player.isPaused && abs(player.position.seconds - position.seconds) < 0.2
         }
@@ -242,6 +274,7 @@ struct MPVExternalPlaybackTests {
         try await fixture.loadPaused(source, at: .seconds(8))
         player.disableTrack(.subtitle)
         let playback = player.externalPlayback
+        playback.allowsUnencryptedLocalStreaming = true
         try await playback.start()
         try #require(playback.preparationPlan?.requiresLocalHLS == true)
         try FileManager.default.removeItem(at: source)
@@ -266,6 +299,7 @@ struct MPVExternalPlaybackTests {
         try await fixture.loadPaused(TestPaths.multitrackMedia, at: .seconds(8))
         player.disableTrack(.subtitle)
         let playback = player.externalPlayback
+        playback.allowsUnencryptedLocalStreaming = true
         try await playback.start()
 
         let target = Duration.seconds(4)
@@ -375,6 +409,7 @@ struct MPVExternalPlaybackTests {
         fixture.player.disableTrack(.subtitle)
 
         let playback = fixture.player.externalPlayback
+        playback.allowsUnencryptedLocalStreaming = true
         playback.updateAirPlayRoute(isSelected: false, retry: true)
         await Task.yield()
 
@@ -519,6 +554,7 @@ struct MPVExternalPlaybackTests {
         try await eventually("audio is disabled locally") { !player.audioTracks.contains { $0.isSelected } }
         let playback = player.externalPlayback
         #expect(try await playback.makePreparationPlan().method == .remuxing)
+        playback.allowsUnencryptedLocalStreaming = true
         try await playback.start()
         #expect(playback.preparationPlan?.method == .remuxing)
         let item = try #require(playback.systemPlayer.currentItem)
@@ -594,6 +630,7 @@ struct MPVExternalPlaybackTests {
         try await fixture.loadPaused(TestPaths.multitrackMedia)
 
         let playback = fixture.player.externalPlayback
+        playback.allowsUnencryptedLocalStreaming = true
         playback.updateAirPlayRoute(isSelected: true)
 
         if running {

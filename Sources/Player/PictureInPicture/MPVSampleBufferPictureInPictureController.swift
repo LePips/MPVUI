@@ -337,7 +337,7 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
         stopRequested = false
         setRenderingMode(false)
 
-        let description = (error as? MPVPlayerError)?.message ?? error.localizedDescription
+        let description = (error as? MPVPlayerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
         fail(.pictureInPictureFailed(operation: .start, message: description))
     }
 

@@ -223,7 +223,7 @@ final class MPVMediaTranscoder: @unchecked Sendable {
     }
 
     private func fail(_ message: String) {
-        continuation.yield(.failed(message))
+        continuation.yield(.failed(MPVDiagnosticPrivacy.redact(message)))
         finish()
     }
 

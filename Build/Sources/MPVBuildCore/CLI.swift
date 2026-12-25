@@ -294,7 +294,13 @@ public enum CLI {
                 _ = try runner.doctor(native.apple.toolchain)
                 try inputs.preflight(native, slices: slices)
 
-                let builder = DependencyBuilder(inputs: inputs, runner: runner, store: store)
+                let builder = try DependencyBuilder(
+                    inputs: inputs,
+                    runner: runner,
+                    store: store,
+                    apple: native.apple,
+                    jobs: args.positive("jobs", default: 8)
+                )
                 var report: [DependencyEvidence] = []
 
                 for slice in slices {

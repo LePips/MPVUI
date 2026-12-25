@@ -510,7 +510,7 @@ struct ReleaseManager {
                     .apple
                     .dependencies
                     .filter { $0.slices.contains(slice.id) }
-                    .flatMap { $0.runtime.map(\.target) }
+                    .flatMap { $0.libraries.map(\.target) }
                 try require(Set(components.keys) == Set(names), "Combined library omits library dependencies")
 
                 for sha in components.values {

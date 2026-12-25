@@ -26,8 +26,8 @@
         "url": "https://www.lua.org/ftp/lua-5.2.4.tar.gz"
       },
       "mbedtls": {
-        "sha256": "a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6",
-        "url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2"
+        "sha256": "bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b",
+        "url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2"
       },
       "unibreak": {
         "sha256": "9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4",
@@ -337,18 +337,10 @@
           "ffmpeg",
           "mpv"
         ],
-        "id": "gnutls",
-        "kind": "prebuilt-sdk",
-        "runtime": [
-          {
-            "framework": "gnutls",
-            "module": "gnutls",
-            "sha256": "3dbec5809339189bf9679e218c6cff387ebf8fb72745927835afc2678f5c9f4d",
-            "target": "gnutls",
-            "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gnutls.xcframework.zip"
-          }
-        ],
-        "sha256": "6e125d9d7be4e09e112950703b0563324f5a05e546782e542b353db360f59b59",
+        "id": "libtasn1",
+        "kind": "autotools-source",
+        "runtime": [],
+        "sha256": "1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87",
         "slices": [
           "ios",
           "isimulator",
@@ -359,8 +351,30 @@
           "xros",
           "xrsimulator"
         ],
-        "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gnutls-all.zip",
-        "version": "3.8.11"
+        "url": "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz",
+        "version": "4.21.0"
+      },
+      {
+        "consumers": [
+          "ffmpeg",
+          "mpv"
+        ],
+        "id": "gnutls",
+        "kind": "autotools-source",
+        "runtime": [],
+        "sha256": "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a",
+        "slices": [
+          "ios",
+          "isimulator",
+          "maccatalyst",
+          "macos",
+          "tvos",
+          "tvsimulator",
+          "xros",
+          "xrsimulator"
+        ],
+        "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz",
+        "version": "3.8.14"
       },
       {
         "consumers": [
@@ -1414,6 +1428,15 @@
           "sha256": "e26a0817438b4196b758c76d9450527f4993547661fe58b80c5ba2610b51b5dd"
         },
         {
+          "id": "0046-reject-network-hls-fallback",
+          "path": "Build/Patches/mpv/0046-reject-network-hls-fallback.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "1d04c5172e9a6e851108e11f074a4dfd882dbb586e83234d2030122907412a89"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
@@ -1590,6 +1613,15 @@
             "android"
           ],
           "sha256": "d9a794e14f933109027cc7276935219878e9830f3e1b36451adc49111751e9be"
+        },
+        {
+          "id": "0019-scope-http-requests",
+          "path": "Build/Patches/ffmpeg/0019-scope-http-requests.patch",
+          "platforms": [
+            "apple",
+            "android"
+          ],
+          "sha256": "de190828160c98f6ca7a7d8a9a989f79e26beed19ffaa447f8d3cc0aad294df8"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

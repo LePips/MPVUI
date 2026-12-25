@@ -236,7 +236,7 @@ final class MPVMacPictureInPictureController: NSObject {
                 armTransitionTimeout(generation: generation, starting: true)
             }
         } catch {
-            let description = (error as? MPVPlayerError)?.message ?? error.localizedDescription
+            let description = (error as? MPVPlayerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
             reportFailure(.pictureInPictureFailed(operation: .start, message: description))
             finishPresentation()
         }
@@ -284,7 +284,7 @@ final class MPVMacPictureInPictureController: NSObject {
                     self.armTransitionTimeout(generation: generation, starting: false)
                 }
             } catch {
-                let description = (error as? MPVPlayerError)?.message ?? error.localizedDescription
+                let description = (error as? MPVPlayerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
                 self.reportFailure(.pictureInPictureFailed(operation: .stop, message: description))
                 self.finishPresentation()
             }

@@ -352,6 +352,30 @@ struct MPVSessionContractTests {
     }
 
     @Test
+    func `packaging respects deferred TLS changes and omits unused trust options`() async throws {
+        let defaults = session()
+        defer { defaults.close() }
+        let implicit = await defaults.externalPlaybackOptions()
+        #expect(implicit.mpv["tls-verify"] == nil)
+        #expect(implicit.mpv["tls-ca-file"] == nil)
+        #expect(implicit.input["tls_verify"] == "1")
+
+        let player = MPVSession(settings: .init(additionalOptions: [
+            "tls-verify": "no",
+            "tls-ca-file": "/old.pem",
+        ]), platform: .init()) { _ in }
+        defer { player.close() }
+        try player.send(.setProperty("options/tls-verify", to: "yes"))
+        try player.send(.setProperty("options/tls-ca-file", to: ""))
+        let options = await player.externalPlaybackOptions()
+        #expect(options.input["tls_verify"] == "1")
+        #expect(options.input["ca_file"] == nil)
+        #expect(options.mpv["tls-verify"] == "yes")
+        #expect(options.mpv["tls-ca-file"] == nil)
+        #expect(player.queue.sync { player.handle == nil })
+    }
+
+    @Test
     func `packaging validates input timeouts and retains renderer dependent options`() {
         let headers = MPVMediaPackagingOptions(mpv: ["audio-delay": "invalid", "network-timeout": "-4"], httpHeaders: ["X-Playback: token"])
         #expect(!headers.requiresRenderer)

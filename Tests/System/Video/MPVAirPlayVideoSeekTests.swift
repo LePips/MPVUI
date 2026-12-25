@@ -24,6 +24,7 @@ struct MPVAirPlayVideoSeekTests {
         fixture.window.layer.addSublayer(layer)
         defer { layer.removeFromSuperlayer() }
 
+        external.allowsUnencryptedLocalStreaming = remux
         try await external.start()
         #expect(external.preparationPlan?.method == (remux ? .remuxing : .directPlayback))
         player.play()

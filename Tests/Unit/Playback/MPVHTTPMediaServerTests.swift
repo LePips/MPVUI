@@ -155,6 +155,13 @@ struct MPVHTTPMediaServerTests {
 
             #expect((response as? HTTPURLResponse)?.statusCode == 200)
             #expect(body == playlist)
+
+            var other = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            other.host = host == "::1" ? "127.0.0.1" : "[::1]"
+            let request = try URLRequest(url: #require(other.url), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+            await #expect(throws: URLError.self) {
+                try await URLSession.shared.data(for: request)
+            }
             await server.stop()
         } catch {
             await server.stop()

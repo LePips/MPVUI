@@ -17,7 +17,8 @@ import Observation
 /// to eight channels. Visible subtitles and mpv-specific input or timing options require
 /// rendering through mpv, which produces H.264 video and stereo AAC audio.
 ///
-/// Packaging requires native HLS support, a local network, `NSLocalNetworkUsageDescription`,
+/// Packaging requires explicit permission through ``allowsUnencryptedLocalStreaming``,
+/// native HLS support, a local network, `NSLocalNetworkUsageDescription`,
 /// and an App Transport Security allowance for local networking. Background playback requires
 /// the host app's audio background mode. HDR-to-SDR conversion uses the GPU and pauses while
 /// iOS is inactive. Copying HDR tracks can continue in the background.
@@ -46,6 +47,24 @@ public final class MPVExternalPlaybackController {
         let target: Duration
         let continuation: CheckedContinuation<MPVSeekResult, any Error>
         var timeout: Task<Void, Never>?
+    }
+
+    /// The error returned when playback requires permission to serve HLS over local HTTP.
+    public static let localStreamingPermissionRequired = MPVPlayerError.externalPlaybackFailed(
+        "This media requires unencrypted streaming on your local network. Only allow it on a network you trust."
+    )
+
+    /// Allows the next external playback session to serve converted media over unencrypted HTTP.
+    ///
+    /// Off by default. Anyone who can observe the local network traffic could read the media.
+    /// Set this only on a trusted network. Permission expires when the session ends.
+    /// Setting it to false stops an active local stream. Direct playback needs no permission.
+    public var allowsUnencryptedLocalStreaming = false {
+        didSet {
+            if !allowsUnencryptedLocalStreaming, stream != nil {
+                stop()
+            }
+        }
     }
 
     /// Whether media is being prepared for system playback.
@@ -258,7 +277,9 @@ public final class MPVExternalPlaybackController {
             throw error
         }
 
+        let allowLocalStreaming = allowsUnencryptedLocalStreaming
         invalidate(restore: true)
+        allowsUnencryptedLocalStreaming = allowLocalStreaming
         overrideURL = url
         sourceDuration = player.duration
         sourceIsSeekable = player.isSeekable
@@ -285,7 +306,7 @@ public final class MPVExternalPlaybackController {
         } catch {
             guard requestID == id else { throw CancellationError() }
 
-            let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? error.localizedDescription
+            let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
             let failure = (error as? MPVPlayerError) ?? .externalPlaybackFailed(description)
 
             if !(error is CancellationError) {
@@ -333,7 +354,7 @@ public final class MPVExternalPlaybackController {
         do {
             try configureAudioSession()
         } catch {
-            lastError = .externalPlaybackFailed(error.localizedDescription)
+            lastError = .externalPlaybackFailed(MPVDiagnosticPrivacy.redact(error.localizedDescription))
         }
     }
     #endif
@@ -407,6 +428,9 @@ public final class MPVExternalPlaybackController {
         }
 
         stream = nil
+        if !preservingSeek {
+            allowsUnencryptedLocalStreaming = false
+        }
         securityScopedURL?.stopAccessingSecurityScopedResource()
         securityScopedURL = nil
         preparationPlan = nil
@@ -720,7 +744,8 @@ public final class MPVExternalPlaybackController {
                     return
                 }
 
-                let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? error.localizedDescription
+                let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? MPVDiagnosticPrivacy
+                    .redact(error.localizedDescription)
                 self.lastError = (error as? MPVPlayerError) ?? .externalPlaybackFailed(description)
                 self.finishSeek(throwing: self.lastError)
                 self.invalidate(restore: true)
@@ -811,6 +836,10 @@ public final class MPVExternalPlaybackController {
             item = AVPlayerItem(asset: asset)
             timelineOrigin = 0
         } else {
+            guard allowsUnencryptedLocalStreaming else {
+                throw Self.localStreamingPermissionRequired
+            }
+
             let stream = try MPVHLSStream(startTime: position)
             self.stream = stream
 
@@ -851,7 +880,9 @@ public final class MPVExternalPlaybackController {
         try validate(id)
 
         guard item.status == .readyToPlay else {
-            throw MPVPlayerError.externalPlaybackFailed(item.error?.localizedDescription ?? "The system player cannot open this media.")
+            throw MPVPlayerError
+                .externalPlaybackFailed(item.error
+                    .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "The system player cannot open this media.")
         }
 
         if stream != nil {
@@ -861,7 +892,9 @@ public final class MPVExternalPlaybackController {
                 try validate(id)
 
                 guard item.status != .failed, ContinuousClock.now < deadline else {
-                    throw MPVPlayerError.externalPlaybackFailed(item.error?.localizedDescription ?? "The HLS timeline is unavailable.")
+                    throw MPVPlayerError
+                        .externalPlaybackFailed(item.error
+                            .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "The HLS timeline is unavailable.")
                 }
 
                 if let origin = item.seekableTimeRanges.first?.timeRangeValue.start.seconds, origin.isFinite {
@@ -948,7 +981,8 @@ public final class MPVExternalPlaybackController {
         guard isPrepared, let player, let item = systemPlayer.currentItem else { return }
 
         if item.status == .failed || stream?.failure != nil {
-            lastError = .externalPlaybackFailed(stream?.failure ?? item.error?.localizedDescription ?? "External playback failed.")
+            lastError = .externalPlaybackFailed(stream?.failure ?? item.error
+                .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "External playback failed.")
             finishSeek(throwing: lastError)
             invalidate(restore: true)
             return

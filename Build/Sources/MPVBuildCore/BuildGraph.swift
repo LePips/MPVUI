@@ -197,7 +197,9 @@ struct BuildGraph {
 
         try inputs.preflight(native, slices: slices)
 
-        let dependencyBuilder = DependencyBuilder(inputs: inputs, runner: runner, store: store)
+        let width = max(1, min(workers, jobs, slices.reduce(0) { $0 + $1.architectures.count }))
+        let perWorker = max(1, jobs / width)
+        let dependencyBuilder = DependencyBuilder(inputs: inputs, runner: runner, store: store, apple: native.apple, jobs: perWorker)
         var targets: [TargetInputs] = []
 
         // Complete coverage preflight before the first native configure invocation.
@@ -208,6 +210,10 @@ struct BuildGraph {
                 for dependency in native.apple.dependencies
                     where dependency.slices.contains(slice.id)
                 {
+                    if dependency.buildsFromSource {
+                        _ = try inputs.fetch(url: dependency.url, sha: dependency.sha256, zip: false)
+                        continue
+                    }
                     dependencies[dependency.id] = try dependencyBuilder.materialize(
                         dependency,
                         slice: slice,
@@ -220,8 +226,6 @@ struct BuildGraph {
         }
 
         let sources = try Dictionary(uniqueKeysWithValues: native.sources(for: .apple).map { try ($0.id, inputs.prepare($0)) })
-        let width = max(1, min(workers, jobs, targets.count))
-        let perWorker = max(1, jobs / width)
         let results = WorkerResults()
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = width
@@ -234,6 +238,16 @@ struct BuildGraph {
 
                 do {
                     var dependencies = target.dependencies
+
+                    for dependency in native.apple.dependencies
+                        where dependency.buildsFromSource && dependency.slices.contains(target.slice.id)
+                    {
+                        dependencies[dependency.id] = try dependencyBuilder.materialize(
+                            dependency,
+                            slice: target.slice,
+                            arch: target.arch
+                        )
+                    }
 
                     let ffDependencies = dependencies
                         .filter { entry in native.apple.dependencies.first(where: { $0.id == entry.key })!.consumers.contains("ffmpeg") }

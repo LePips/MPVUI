@@ -54,9 +54,9 @@ final class MPVHLSStream {
             _applicationObservers.wrappedValue.forEach { NotificationCenter.default.removeObserver($0) }
             _applicationObservers.release()
             Task {
+                await server.stop()
                 await packager?.stop()
                 await transcoder?.stop()
-                await server.stop()
                 try? FileManager.default.removeItem(at: directory)
             }
         }
@@ -226,11 +226,11 @@ final class MPVHLSStream {
         applicationObservers.removeAll()
         updatesTask?.cancel()
         updatesTask = nil
+        await server.stop()
         await packager?.stop()
         await transcoder?.stop()
         packager = nil
         transcoder = nil
-        await server.stop()
         try? FileManager.default.removeItem(at: directory)
     }
 

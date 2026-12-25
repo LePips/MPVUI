@@ -20,7 +20,7 @@ import update_dependencies
 from Android import release
 from Android.release import configured_version, verify_native
 from Android.swift_core import source_fingerprint
-from Android.build import native_fingerprint, require_native_inputs
+from Android.build import extract_sources, native_fingerprint, require_native_inputs
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -82,6 +82,7 @@ class NativeInputTests(unittest.TestCase):
                 "0038-audio-level-meter.patch",
                 "0039-resume-interrupted-hls.patch",
                 "0040-retry-transient-hls-opens.patch",
+                "0046-reject-network-hls-fallback.patch",
                 "0012-display-untimed-bitmap-subtitles.patch",
                 "0013-open-sap-announcements.patch",
             ],
@@ -101,6 +102,7 @@ class NativeInputTests(unittest.TestCase):
                 "Build/Patches/ffmpeg/0015-preserve-dash-segment-list-sequence.patch",
                 "Build/Patches/ffmpeg/0016-pad-rtmpe-shared-secret.patch",
                 "Build/Patches/ffmpeg/0018-map-hls-timestamp-resets.patch",
+                "Build/Patches/ffmpeg/0019-scope-http-requests.patch",
             },
         )
         self.assertTrue(all(path.startswith("Build/Android/Patches/") for path in android_ffmpeg - apple_ffmpeg))
@@ -314,7 +316,7 @@ class NativeInputTests(unittest.TestCase):
             extracted = Path(temporary) / "extracted's checkout"
             with tarfile.open(root / ".build/android/releases/1.2.3/mpvui-android-1.2.3-sources.tar.gz") as archive:
                 self.assertIn("justfile", archive.getnames())
-                archive.extractall(extracted, filter="data")
+                extract_sources(archive, extracted)
             result = subprocess.run(
                 ["just", "--set", "python", sys.executable, "help"],
                 cwd=extracted / "Build",

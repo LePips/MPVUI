@@ -33,7 +33,18 @@ extension AppleAirPlayButton: View {
                     }
                 }
             )) {
-                Button("OK") { model.player.externalPlayback.clearLastError() }
+                if model.player.externalPlayback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired {
+                    Button("Allow for This Session") {
+                        let playback = model.player.externalPlayback
+                        Task {
+                            playback.allowsUnencryptedLocalStreaming = true
+                            try? await playback.start()
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } else {
+                    Button("OK") { model.player.externalPlayback.clearLastError() }
+                }
             } message: {
                 Text(model.player.externalPlayback.lastError?.message ?? "Unable to prepare AirPlay.")
             }

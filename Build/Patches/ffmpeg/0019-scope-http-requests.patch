@@ -1,0 +1,403 @@
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -85,6 +85,10 @@
+     HTTPAuthState proxy_auth_state;
+     char *http_proxy;
+     char *headers;
++    char *http_origin;
++    int https_only;
++    int same_origin;
++    char connection_origin[1024 + 32];
+     char *mime_type;
+     char *http_version;
+     char *user_agent;
+@@ -169,6 +173,8 @@
+     { "seekable", "control seekability of connection", OFFSET(seekable), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, D },
+     { "chunked_post", "use chunked transfer-encoding for posts", OFFSET(chunked_post), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, E },
+     { "http_proxy", "set HTTP proxy to tunnel through", OFFSET(http_proxy), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
++    { "http_origin", "original scheme, host and port for request credentials", OFFSET(http_origin), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
++    { "https_only", "require HTTPS for redirects and nested requests", OFFSET(https_only), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { "headers", "set custom HTTP headers, can override built in default headers", OFFSET(headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "content_type", "set a specific content type for the POST messages", OFFSET(content_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "user_agent", "override User-Agent header", OFFSET(user_agent), AV_OPT_TYPE_STRING, { .str = DEFAULT_USER_AGENT }, 0, 0, D },
+@@ -210,7 +216,7 @@
+ };
+ 
+ static int http_connect(URLContext *h, const char *path, const char *local_path,
+-                        const char *hoststr, const char *auth,
++                        const char *hoststr, const char *hostname, const char *auth,
+                         const char *proxyauth);
+ static int http_read_header(URLContext *h);
+ static int http_shutdown(URLContext *h, int flags);
+@@ -232,6 +238,7 @@
+     char *hashmark;
+     char hostname[1024], hoststr[1024], proto[10], tmp_host[1024];
+     char auth[1024], proxyauth[1024] = "";
++    char origin[sizeof(hostname) + 32];
+     char path1[MAX_URL_SIZE], sanitized_path[MAX_URL_SIZE + 1];
+     char buf[1024], urlbuf[MAX_URL_SIZE];
+     int port, use_proxy, err = 0;
+@@ -286,6 +293,38 @@
+     if (port < 0)
+         port = 80;
+ 
++    /* Compare the actual request destination before proxy rewriting. Keep the
++     * original scope through redirects, retries, seeks and child AVIO opens. */
++    ff_url_join(origin, sizeof(origin), proto, NULL, hostname, port, NULL);
++    if (s->hd && av_strcasecmp(origin, s->connection_origin))
++        ffurl_closep(&s->hd);
++    av_strlcpy(s->connection_origin, origin, sizeof(s->connection_origin));
++    if (!s->http_origin) {
++        s->http_origin = av_strdup(origin);
++        if (!s->http_origin) {
++            err = AVERROR(ENOMEM);
++            goto end;
++        }
++    }
++    s->same_origin = !av_strcasecmp(origin, s->http_origin);
++    if (!s->same_origin) {
++        /* Authenticate the new host by its own name, without presenting the
++         * original client's identity. Keep the CA store and peer verification. */
++        static const char *const scoped[] = {
++            "verifyhost", "cert_file", "key_file", "cert", "key", "cert_pem", "key_pem"
++        };
++        for (size_t i = 0; options && i < FF_ARRAY_ELEMS(scoped); i++) {
++            if (av_dict_get(*options, scoped[i], NULL, 0) &&
++                (err = av_dict_set(options, scoped[i], NULL, 0)) < 0)
++                goto end;
++        }
++        auth[0] = 0;
++        if (s->post_data) {
++            err = AVERROR(EACCES);
++            goto end;
++        }
++    }
++
+     hashmark = strchr(path1, '#');
+     if (hashmark)
+         *hashmark = '\0';
+@@ -321,7 +360,7 @@
+ end:
+     freeenv_utf8(env_http_proxy);
+     return err < 0 ? err : http_connect(
+-        h, path, local_path, hoststr, auth, proxyauth);
++        h, path, local_path, hoststr, tmp_host, auth, proxyauth);
+ }
+ 
+ static int http_should_reconnect(HTTPContext *s, int err)
+@@ -411,6 +450,11 @@
+     char *cached;
+ 
+ redo:
++    /* Check even cached redirects before opening a socket. */
++    if (av_strstart(s->location, "https://", NULL))
++        s->https_only = 1;
++    else if (s->https_only)
++        return AVERROR(EACCES);
+ 
+     cached = redirect_cache_get(s);
+     if (cached) {
+@@ -1012,7 +1056,7 @@
+     return av_small_strptime(date, "%d%b%Y%H%M%S", buf) ? 0 : AVERROR(EINVAL);
+ }
+ 
+-static int parse_set_cookie(const char *set_cookie, AVDictionary **dict)
++static int parse_set_cookie(const char *set_cookie, AVDictionary **dict, int *secure)
+ {
+     char *param, *next_param, *cstr, *back;
+     char *saveptr = NULL;
+@@ -1038,6 +1082,10 @@
+         next_param = NULL;
+         param += strspn(param, WHITESPACES);
+         if ((name = av_strtok(param, "=", &value))) {
++            /* A bare Secure attribute has no value for av_dict_set to retain. */
++            if (secure && av_dict_count(*dict) && !av_strncasecmp(name, "secure", 6) &&
++                !name[6 + strspn(name + 6, WHITESPACES)])
++                *secure = 1;
+             if (av_dict_set(dict, name, value, 0) < 0) {
+                 av_free(cstr);
+                 return -1;
+@@ -1056,7 +1104,7 @@
+     char *eql, *name;
+ 
+     // ensure the cookie is parsable
+-    if (parse_set_cookie(p, &new_params)) {
++    if (parse_set_cookie(p, &new_params, NULL)) {
+         av_dict_free(&new_params);
+         return -1;
+     }
+@@ -1084,7 +1132,7 @@
+             e2 = av_dict_get(*cookies, cookie_entry->key, NULL, 0);
+             if (e2 && e2->value) {
+                 AVDictionary *old_params = NULL;
+-                if (!parse_set_cookie(p, &old_params)) {
++                if (!parse_set_cookie(p, &old_params, NULL)) {
+                     e2 = av_dict_get(old_params, "expires", NULL, 0);
+                     if (e2 && e2->value) {
+                         struct tm old_tm = {0};
+@@ -1307,8 +1355,8 @@
+             av_free(s->mime_type);
+             s->mime_type = av_get_token((const char **)&p, ";");
+         } else if (!av_strcasecmp(tag, "Set-Cookie")) {
+-            if (parse_cookie(s, p, &s->cookie_dict))
+-                av_log(h, AV_LOG_WARNING, "Unable to parse '%s'\n", p);
++            if (s->same_origin && parse_cookie(s, p, &s->cookie_dict))
++                av_log(h, AV_LOG_WARNING, "Unable to parse response cookie\n");
+         } else if (!av_strcasecmp(tag, "Icy-MetaInt")) {
+             s->icy_metaint = strtoull(p, NULL, 10);
+         } else if (!av_strncasecmp(tag, "Icy-", 4)) {
+@@ -1368,15 +1416,16 @@
+     *cookies = NULL;
+     while ((cookie = av_strtok(next, "\n", &saveptr)) && !ret) {
+         AVDictionary *cookie_params = NULL;
++        int secure = 0;
+         const AVDictionaryEntry *cookie_entry, *e;
+ 
+         next = NULL;
+         // store the cookie in a dict in case it is updated in the response
+         if (parse_cookie(s, cookie, &s->cookie_dict))
+-            av_log(s, AV_LOG_WARNING, "Unable to parse '%s'\n", cookie);
++            av_log(s, AV_LOG_WARNING, "Unable to parse request cookie\n");
+ 
+         // continue on to the next cookie if this one cannot be parsed
+-        if (parse_set_cookie(cookie, &cookie_params))
++        if (parse_set_cookie(cookie, &cookie_params, &secure) || (secure && !s->https_only))
+             goto skip_cookie;
+ 
+         // if the cookie has no value, skip it
+@@ -1395,20 +1444,24 @@
+ 
+         // if no domain in the cookie assume it applied to this request
+         if ((e = av_dict_get(cookie_params, "domain", NULL, 0)) && e->value) {
+-            // find the offset comparison is on the min domain (b.com, not a.b.com)
+-            int domain_offset = strlen(domain) - strlen(e->value);
+-            if (domain_offset < 0)
++            const char *suffix = e->value + (e->value[0] == '.');
++            size_t n = strlen(suffix), len = strlen(domain);
++            if (!n || n > len || av_strcasecmp(domain + len - n, suffix))
+                 goto skip_cookie;
+-
+-            // match the cookie domain
+-            if (av_strcasecmp(&domain[domain_offset], e->value))
++            /* Require a complete DNS label. IP addresses must match exactly. */
++            if (n < len && (domain[len - n - 1] != '.' || strchr(domain, ':') ||
++                            strspn(domain, "0123456789.") == len))
+                 goto skip_cookie;
+         }
+ 
+-        // if a cookie path is provided, ensure the request path is within that path
++        /* Cookie paths are case sensitive and must end on a path boundary. */
+         e = av_dict_get(cookie_params, "path", NULL, 0);
+-        if (e && av_strncasecmp(path, e->value, strlen(e->value)))
+-            goto skip_cookie;
++        if (e && e->value[0]) {
++            size_t n = strlen(e->value);
++            if (strncmp(path, e->value, n) ||
++                (e->value[n - 1] != '/' && path[n] && path[n] != '/' && path[n] != '?'))
++                goto skip_cookie;
++        }
+ 
+         // cookie parameters match, so copy the value
+         if (!*cookies) {
+@@ -1458,7 +1511,6 @@
+             return err;
+         }
+ 
+-        av_log(h, AV_LOG_TRACE, "header='%s'\n", line);
+ 
+         err = process_line(h, line, s->line_count, &parsed_http_code);
+         if (err < 0) {
+@@ -1490,7 +1542,8 @@
+         s->initial_requests = 0; /* unable to use partial requests */
+ 
+     // add any new cookies into the existing cookie string
+-    cookie_string(s->cookie_dict, &s->cookies);
++    if (s->same_origin)
++        cookie_string(s->cookie_dict, &s->cookies);
+     av_dict_free(&s->cookie_dict);
+ 
+     return err;
+@@ -1528,7 +1581,7 @@
+ }
+ 
+ static int http_connect(URLContext *h, const char *path, const char *local_path,
+-                        const char *hoststr, const char *auth,
++                        const char *hoststr, const char *hostname, const char *auth,
+                         const char *proxyauth)
+ {
+     HTTPContext *s = h->priv_data;
+@@ -1539,6 +1592,7 @@
+     const char *method;
+     int send_expect_100 = 0;
+     int keep_alive = 1;
++    const char *headers = s->same_origin ? s->headers : NULL;
+ 
+     av_bprint_init_for_buffer(&request, s->buffer, sizeof(s->buffer));
+ 
+@@ -1585,19 +1639,20 @@
+     if (post && s->chunked_post)
+         av_bprintf(&request, "Transfer-Encoding: chunked\r\n");
+     /* set default headers if needed */
+-    if (!has_header(s->headers, "\r\nUser-Agent: "))
+-        av_bprintf(&request, "User-Agent: %s\r\n", s->user_agent);
+-    if (s->referer) {
++    if (!has_header(headers, "\r\nUser-Agent: "))
++        av_bprintf(&request, "User-Agent: %s\r\n",
++                   s->same_origin ? s->user_agent : DEFAULT_USER_AGENT);
++    if (s->same_origin && s->referer) {
+         /* set default headers if needed */
+-        if (!has_header(s->headers, "\r\nReferer: "))
++        if (!has_header(headers, "\r\nReferer: "))
+             av_bprintf(&request, "Referer: %s\r\n", s->referer);
+     }
+-    if (!has_header(s->headers, "\r\nAccept: "))
++    if (!has_header(headers, "\r\nAccept: "))
+         av_bprintf(&request, "Accept: */*\r\n");
+     // Note: we send the Range header on purpose, even when we're probing,
+     // since it allows us to detect more reliably if a (non-conforming)
+     // server supports seeking by analysing the reply headers.
+-    if (!has_header(s->headers, "\r\nRange: ") && !post && (s->off > 0 || s->end_off || s->seekable != 0)) {
++    if (!has_header(headers, "\r\nRange: ") && !post && (s->off > 0 || s->end_off || s->seekable != 0)) {
+         av_bprintf(&request, "Range: bytes=%"PRIu64"-", s->off);
+         if ((s->initial_requests || s->request_size) && s->seekable != 0) {
+             uint64_t req_size = s->initial_requests ? s->initial_request_size : s->request_size;
+@@ -1612,42 +1667,40 @@
+             av_bprintf(&request, "%"PRId64, s->end_off - 1);
+         av_bprintf(&request, "\r\n");
+     }
+-    if (send_expect_100 && !has_header(s->headers, "\r\nExpect: "))
++    if (send_expect_100 && !has_header(headers, "\r\nExpect: "))
+         av_bprintf(&request, "Expect: 100-continue\r\n");
+ 
+-    if (!has_header(s->headers, "\r\nConnection: ")) {
++    if (!has_header(headers, "\r\nConnection: ")) {
+         keep_alive = s->multiple_requests;
+         av_bprintf(&request, "Connection: %s\r\n", keep_alive ? "keep-alive" : "close");
+     }
+ 
+-    if (!has_header(s->headers, "\r\nHost: "))
++    if (!has_header(headers, "\r\nHost: "))
+         av_bprintf(&request, "Host: %s\r\n", hoststr);
+-    if (!has_header(s->headers, "\r\nContent-Length: ") && s->post_data)
++    if (!has_header(headers, "\r\nContent-Length: ") && s->post_data)
+         av_bprintf(&request, "Content-Length: %d\r\n", s->post_datalen);
+ 
+-    if (!has_header(s->headers, "\r\nContent-Type: ") && s->content_type)
++    if (!has_header(headers, "\r\nContent-Type: ") && s->same_origin && s->content_type)
+         av_bprintf(&request, "Content-Type: %s\r\n", s->content_type);
+-    if (!has_header(s->headers, "\r\nCookie: ") && s->cookies) {
++    if (!has_header(headers, "\r\nCookie: ") && s->same_origin && s->cookies) {
+         char *cookies = NULL;
+-        if (!get_cookies(s, &cookies, path, hoststr) && cookies) {
++        if (!get_cookies(s, &cookies, local_path, hostname) && cookies) {
+             av_bprintf(&request, "Cookie: %s\r\n", cookies);
+             av_free(cookies);
+         }
+     }
+-    if (!has_header(s->headers, "\r\nIcy-MetaData: ") && s->icy)
++    if (!has_header(headers, "\r\nIcy-MetaData: ") && s->icy)
+         av_bprintf(&request, "Icy-MetaData: 1\r\n");
+ 
+     /* now add in custom headers */
+-    if (s->headers)
+-        av_bprintf(&request, "%s", s->headers);
++    if (headers)
++        av_bprintf(&request, "%s", headers);
+ 
+     if (authstr)
+         av_bprintf(&request, "%s", authstr);
+     if (proxyauthstr)
+         av_bprintf(&request, "Proxy-%s", proxyauthstr);
+     av_bprintf(&request, "\r\n");
+-
+-    av_log(h, AV_LOG_DEBUG, "request: %s\n", request.str);
+ 
+     if (!av_bprint_is_complete(&request)) {
+         av_log(h, AV_LOG_ERROR, "overlong headers\n");
+@@ -2133,8 +2186,9 @@
+             return s->off;
+     }
+ 
+-    /* if the location changed (redirect), revert to the original uri */
+-    if (strcmp(s->uri, s->location)) {
++    /* After an HTTP upgrade, continue seeking on the HTTPS URL. */
++    if (strcmp(s->uri, s->location) &&
++        !(s->https_only && av_strstart(s->uri, "http://", NULL))) {
+         char *new_uri;
+         new_uri = av_strdup(s->uri);
+         if (!new_uri)
+@@ -2190,6 +2244,8 @@
+             s->buf_ptr = s->buffer;
+             s->buf_end = s->buffer + old_buf_size;
+             s->hd      = old_hd;
++            /* The failed request may have followed a redirect. */
++            s->connection_origin[0] = 0;
+             s->off     = old_off;
+         }
+         av_dict_free(&options);
+@@ -2221,10 +2277,18 @@
+     return ffurl_get_short_seek(s->hd);
+ }
+ 
++/* Make the TLS CA option visible to ffio_copy_url_options. */
++static void *http_child_next(void *obj, void *prev)
++{
++    HTTPContext *s = obj;
++    return prev ? NULL : s->hd;
++}
++
+ #define HTTP_CLASS(flavor)                          \
+ static const AVClass flavor ## _context_class = {   \
+     .class_name = # flavor,                         \
+     .item_name  = av_default_item_name,             \
++    .child_next = http_child_next,                  \
+     .option     = http_options,                     \
+     .version    = LIBAVUTIL_VERSION_INT,            \
+ }
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -994,13 +994,17 @@
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
++        "http_origin", "https_only", "ca_file", "tls_verify",
+         "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+ 
+     while (*opt) {
+-        if (av_opt_get(pb, *opt, AV_OPT_SEARCH_CHILDREN, &buf) >= 0) {
++        ret = av_opt_get(pb, *opt, AV_OPT_SEARCH_CHILDREN, &buf);
++        if (ret == AVERROR(ENOMEM))
++            return ret;
++        if (ret >= 0) {
+             if (buf[0] != '\0') {
+                 ret = av_dict_set(avio_opts, *opt, buf, AV_DICT_DONT_STRDUP_VAL);
+                 if (ret < 0)
+@@ -1012,7 +1016,7 @@
+         opt++;
+     }
+ 
+-    return ret;
++    return 0;
+ }
+ 
+ static void update_checksum(AVIOContext *s)
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -899,6 +899,11 @@
+ 
+     if (av_opt_get(in, "location", AV_OPT_SEARCH_CHILDREN, &new_url) >= 0)
+         url = new_url;
++
++    /* A variant can upgrade an initially cleartext master playlist. */
++    if (av_strstart(url, "https://", NULL) &&
++        (ret = av_dict_set(&c->avio_opts, "https_only", "1", 0)) < 0)
++        goto fail;
+ 
+     ff_get_chomp_line(in, line, sizeof(line));
+     if (strcmp(line, "#EXTM3U")) {

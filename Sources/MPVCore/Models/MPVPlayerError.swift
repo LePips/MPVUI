@@ -66,7 +66,7 @@ public enum MPVPlayerError: LocalizedError, Equatable, Sendable {
 
     /// A diagnostic message describing the failure.
     public var message: String {
-        switch self {
+        let diagnostic = switch self {
         case .clientCreationFailed:
             "Unable to create the mpv client."
         case let .nativeVideoOutputUnavailable(reason):
@@ -111,5 +111,7 @@ public enum MPVPlayerError: LocalizedError, Equatable, Sendable {
         case .pictureInPictureTimedOut(operation: .restoreInterface):
             "The playback interface did not finish restoring before Picture in Picture closed."
         }
+
+        return MPVDiagnosticPrivacy.redact(diagnostic)
     }
 }

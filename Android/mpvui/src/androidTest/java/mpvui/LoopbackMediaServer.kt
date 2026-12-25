@@ -1,16 +1,29 @@
 package mpvui
 
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
+import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import javax.net.ServerSocketFactory
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import kotlin.concurrent.thread
+
+internal fun loopbackTLSContext(): SSLContext {
+    val password = "loopback-only".toCharArray()
+    val identity = KeyStore.getInstance("PKCS12")
+    InstrumentationRegistry.getInstrumentation().context.assets.open("tls-loopback.p12").use { identity.load(it, password) }
+    val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+    keys.init(identity, password)
+    return SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
+}
 
 internal class LoopbackMediaServer(
     resources: Map<String, ByteArray> = emptyMap(),
@@ -33,6 +46,9 @@ internal class LoopbackMediaServer(
         rawStream != null -> if (server is SSLServerSocket) "tls" else "tcp"
         else -> if (server is SSLServerSocket) "https" else "http"
     }
+    @Volatile var acceptedConnection = false
+        private set
+    private val authenticated = ConcurrentHashMap.newKeySet<String>()
     private val requests = ConcurrentHashMap.newKeySet<String>()
     private val rangedRequests = ConcurrentHashMap<String, MutableSet<Int>>()
     private val requestPragmas = ConcurrentHashMap<String, MutableSet<String>>()
@@ -49,6 +65,7 @@ internal class LoopbackMediaServer(
             } catch (_: IOException) {
                 break
             }
+            acceptedConnection = true
             clients.add(socket)
             responses.execute {
                 try {
@@ -64,6 +81,8 @@ internal class LoopbackMediaServer(
 
     fun url(filename: String, userInfo: String? = null): String =
         URI(scheme, userInfo, "127.0.0.1", server.localPort, "/$filename", null, null).toASCIIString()
+
+    fun receivedAuthorization(filename: String): Boolean = authenticated.contains(filename)
 
     fun requested(filename: String): Boolean = requests.contains(filename)
 
@@ -124,6 +143,7 @@ internal class LoopbackMediaServer(
         }
 
         val name = request[1].substringBefore('?').removePrefix("/")
+        if (credentials != null) authenticated.add(name)
         if (authorization != null && credentials != authorization) {
             failureResponses.add(401)
             output.write(("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Playback fixture\"\r\n" +
@@ -133,7 +153,8 @@ internal class LoopbackMediaServer(
         val target = redirects[name]
         if (target != null) {
             requests.add(name)
-            output.write("HTTP/1.1 302 Found\r\nLocation: /$target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            val location = if (target.contains("://") || target.startsWith("/")) target else "/$target"
+            output.write("HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             return
         }
         val version = versions[name]?.lastOrNull { requests.containsAll(it.afterRequests) }

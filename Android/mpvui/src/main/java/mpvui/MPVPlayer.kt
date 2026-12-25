@@ -61,7 +61,7 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
                             if (!closed.get()) try { receive(event) }
                             catch (error: Exception) {
                                 mutableState.value = mutableState.value.copy(state = PlaybackState.FAILED,
-                                    error = PlayerError.PlaybackFailed(-1, "Invalid core event: ${error.message}"))
+                                    error = PlayerError.PlaybackFailed(-1, "Invalid core event: ${error.javaClass.simpleName}"))
                             }
                         }.get() }
                         catch (_: RejectedExecutionException) { break }
@@ -71,7 +71,7 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
             } catch (error: Throwable) {
                 if (error !is Exception && error !is LinkageError) throw error
                 mutableState.value = PlaybackSnapshot(state = PlaybackState.FAILED,
-                    error = PlayerError.InitializationFailed("Create shared session", -1, error.message.orEmpty()))
+                    error = PlayerError.InitializationFailed("Create shared session", -1, error.javaClass.simpleName))
             }
         }
     }
@@ -80,7 +80,7 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
         if (closed.get()) return
         try { worker.execute {
             if (!closed.get() && handle != 0L) try { action() }
-            catch (error: Exception) { mutableLogs.tryEmit(LogMessage("mpvui/bridge", LogLevel.ERROR, error.message.orEmpty())) }
+            catch (error: Exception) { mutableLogs.tryEmit(LogMessage("mpvui/bridge", LogLevel.ERROR, error.javaClass.simpleName)) }
         } } catch (_: RejectedExecutionException) { /* Closing owns the queue. */ }
     }
     private fun send(kind: Int, flags: Int = 0, track: TrackIdentifier? = null, role: Int = 0,

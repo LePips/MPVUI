@@ -10,8 +10,9 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
-import tarfile
 import sys
+import tarfile
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_inputs import LOCK_PATH, fingerprint, inputs_for, load
@@ -64,12 +65,58 @@ def download(item):
     cache = WORK / "downloads" / item["url"].rsplit("/", 1)[1]
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists() or digest(cache) != item["sha256"]:
-        temporary = cache.with_suffix(cache.suffix + ".tmp")
-        run("curl", "-fLsS", "--retry", "3", item["url"], "-o", temporary)
-        if digest(temporary) != item["sha256"]:
-            raise RuntimeError(f"Checksum mismatch: {item['url']}")
-        temporary.replace(cache)
+        with tempfile.TemporaryDirectory(dir=cache.parent) as temporary:
+            candidate = Path(temporary) / cache.name
+            run("curl", "-fLsS", "--proto", "=https", "--retry", "3", item["url"], "-o", candidate)
+            if digest(candidate) != item["sha256"]:
+                raise RuntimeError(f"Checksum mismatch: {item['url']}")
+            candidate.replace(cache)
     return cache
+
+
+def extract_sources(source, destination, strip_components=0):
+    """Extract source files and local links without restoring owners, devices or privileged modes."""
+    destination = destination.resolve()
+    for member in source.getmembers():
+        path = Path(member.name)
+        if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir() or member.issym()):
+            raise ValueError(f"Unsafe archive entry: {member.name}")
+        if len(path.parts) <= strip_components:
+            continue
+        member.name = str(Path(*path.parts[strip_components:]))
+        target_path = destination / member.name
+        if member.issym():
+            link = Path(member.linkname)
+            if link.is_absolute() or ".." in link.parts:
+                raise ValueError(f"Unsafe archive link: {member.name}")
+        if target_path.is_symlink() or not target_path.resolve().is_relative_to(destination):
+            raise ValueError(f"Unsafe archive path: {member.name}")
+        source.extract(member, destination, set_attrs=False)
+        if member.isfile():
+            target_path.chmod(member.mode & 0o755)
+            os.utime(target_path, (member.mtime, member.mtime))
+
+
+def extract_archive(target, archive, checksum):
+    """Replace generated sources when the verified archive changes, even on a warm build."""
+    stamp = target.parent.parent / ".mpvui-archives" / target.name
+    if target.is_dir() and not target.is_symlink() and stamp.is_file() and stamp.read_text().strip() == checksum:
+        return
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+        staged = Path(temporary) / "source"
+        staged.mkdir()
+        with tarfile.open(archive) as source:
+            extract_sources(source, staged, strip_components=1)
+        # Mark only the completely extracted tree. An interrupted replacement must be retried.
+        stamp.unlink(missing_ok=True)
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+        staged.replace(target)
+        stamp.write_text(checksum + "\n")
 
 
 def prepare(lock, sdk, ndk):
@@ -81,19 +128,8 @@ def prepare(lock, sdk, ndk):
     archives = list(lock["archives"].items())
     with ThreadPoolExecutor(max_workers=4) as pool:
         downloads = list(pool.map(download, [value for _, value in archives]))
-    for (name, _), archive in zip(archives, downloads):
-        target = scripts / "deps" / name
-        if target.exists():
-            continue
-        target.mkdir(parents=True)
-        with tarfile.open(archive) as source:
-            # Downloaded archives are checksum pinned, strip their enclosing directory.
-            for member in source.getmembers():
-                parts = Path(member.name).parts[1:]
-                if not parts:
-                    continue
-                member.name = str(Path(*parts))
-                source.extract(member, target, filter="data")
+    for (name, item), archive in zip(archives, downloads):
+        extract_archive(scripts / "deps" / name, archive, item["sha256"])
     patched_sources = lock["sources"] + [{"id": name, **source} for name, source in lock["git"].items() if "patches" in source]
     for locked_source in patched_sources:
         source = scripts / "deps" / locked_source["id"]

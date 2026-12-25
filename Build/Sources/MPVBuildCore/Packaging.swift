@@ -417,7 +417,7 @@ struct Packager {
         var libraries = [("mpv", mpvRoot.appendingPathComponent("lib/libmpv.a"))]
         libraries += FFmpegRecipe.libraries.map { ($0, ffRoot.appendingPathComponent("lib/lib" + $0 + ".a")) }
 
-        let builder = DependencyBuilder(inputs: graph.inputs, runner: graph.runner, store: graph.store)
+        let builder = DependencyBuilder(inputs: graph.inputs, runner: graph.runner, store: graph.store, apple: graph.native.apple, jobs: 1)
 
         for dependency in graph.native.apple.dependencies.filter({ $0.slices.contains(slice.id) }).sorted(by: { $0.id < $1.id }) {
             let root = try builder.materialize(dependency, slice: slice, arch: arch)
@@ -427,7 +427,7 @@ struct Packager {
                 "Combined dependency differs from mpv build input: \(dependency.id)"
             )
 
-            libraries += dependency.runtime.sorted { $0.target < $1.target }.map { (
+            libraries += dependency.libraries.sorted { $0.target < $1.target }.map { (
                 $0.target,
                 root.appendingPathComponent("lib/" + $0.library)
             ) }

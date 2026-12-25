@@ -13,30 +13,81 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update:
+  resolve:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: '1.59.0'
+      - name: Verify each component independently
+        id: updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/update"
+          body="$RUNNER_TEMP/update/body.txt"
+          lock=Build/Inputs.lock.json
+          cp "$lock" "$RUNNER_TEMP/verified.json"
+          python3 Build/update_dependencies.py --list | jq -r '.[] | select(. != "recipes")' > "$RUNNER_TEMP/components"
+          while read -r component; do
+            if just update -- --component "$component" --report "$RUNNER_TEMP/component.txt"; then
+              cp "$lock" "$RUNNER_TEMP/verified.json"
+              cat "$RUNNER_TEMP/component.txt" >> "$body"
+            else
+              cp "$RUNNER_TEMP/verified.json" "$lock"
+              echo "::error::Could not verify $component. Kept its current pin."
+              echo "- $component stays pinned pending manual review." >> "$body"
+              echo "blocked=true" >> "$GITHUB_OUTPUT"
+            fi
+          done < "$RUNNER_TEMP/components"
+          if ! git diff --quiet -- "$lock"; then
+            cp "$lock" "$RUNNER_TEMP/update/"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: bundle
+        if: steps.updates.outputs.changed == 'true'
+        with:
+          name: native-inputs
+          path: ${{ runner.temp }}/update
+          if-no-files-found: error
+          retention-days: 1
+      - name: Report blocked components after staging verified updates
+        if: steps.updates.outputs.blocked == 'true'
+        run: exit 1
+
+  propose:
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.outputs.artifact != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
-      - uses: extractions/setup-just@v4
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          just-version: '1.59.0'
-      - name: Resolve releases and verify update
-        id: updates
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: just update -- --all --report .build/dependency-update.md
+          name: native-inputs
+          path: ${{ runner.temp }}/update
+      - name: Stage only the input lock
+        run: cp "$RUNNER_TEMP/update/Inputs.lock.json" Build/Inputs.lock.json
       - name: Open or refresh PR
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           branch: automation/dependencies/all
-          title: ${{ steps.updates.outputs.title }}
-          commit-message: ${{ steps.updates.outputs.title }}
-          body-path: .build/dependency-update.md
+          base: ${{ github.event.repository.default_branch }}
+          title: Update native dependencies
+          commit-message: Update native dependencies
+          body-path: ${{ runner.temp }}/update/body.txt
           draft: false
           add-paths: Build/Inputs.lock.json

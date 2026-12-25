@@ -136,6 +136,26 @@ package extension MPVSession {
                         || $0.key.hasPrefix("sub-") || $0.key.hasPrefix("secondary-sub-")
                 }
 
+                // Trust settings and credentials may have changed since the player was created.
+                // Keep implicit defaults out of the snapshot so they don't force local packaging.
+                for name in ["tls-verify", "tls-ca-file", "referrer", "cookies", "cookies-file", "user-agent"] {
+                    let value = handle == nil
+                        ? desiredProperties[name] ?? options[name]
+                        : getString("options/\(name)")
+                    if options[name] == nil, desiredProperties[name] == nil {
+                        if name == "tls-verify", value == "yes" {
+                            continue
+                        }
+                        if name == "cookies", value == "no" {
+                            continue
+                        }
+                        if name == "user-agent", value == "libmpv" {
+                            continue
+                        }
+                    }
+                    options[name] = value?.isEmpty == false ? value : nil
+                }
+
                 for name in [
                     "vid",
                     "aid",
@@ -157,10 +177,16 @@ package extension MPVSession {
                     }
                 }
 
-                var packaging = MPVMediaPackagingOptions(
-                    mpv: options,
-                    httpHeaders: getNode("options/http-header-fields")?.arrayValue?.compactMap(\.stringValue)
-                )
+                let headers = getNode("options/http-header-fields")?.arrayValue?.compactMap(\.stringValue).filter { !$0.isEmpty }
+                if handle != nil {
+                    // mpv separates list items with commas. Keep literal commas inside header values.
+                    options["http-header-fields"] = headers.flatMap { fields in
+                        fields.isEmpty ? nil : fields.map { $0.replacingOccurrences(of: ",", with: "\\,") }.joined(separator: ",")
+                    }
+                } else if let pending = desiredProperties["http-header-fields"] {
+                    options["http-header-fields"] = pending.isEmpty ? nil : pending
+                }
+                var packaging = MPVMediaPackagingOptions(mpv: options, httpHeaders: headers)
 
                 let tracks = getNode("track-list")?.arrayValue ?? []
 

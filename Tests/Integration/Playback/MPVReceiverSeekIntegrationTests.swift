@@ -288,11 +288,13 @@ struct MPVReceiverSeekIntegrationTests {
         let external = fixture.player.externalPlayback(using: { receiver })
         try await fixture.loadPaused(TestPaths.multitrackMedia, at: .seconds(8))
         player.disableTrack(.subtitle)
+        external.allowsUnencryptedLocalStreaming = true
         try await external.start()
         let first = try #require(receiver.currentItem)
         receiver.setRouteActive(true)
         let result = try await player.seekAndWait(to: .seconds(2), precision: .keyframes, timeout: .seconds(30))
         #expect(receiver.currentItem !== first && receiver.pendingCount == 1)
+        #expect(external.allowsUnencryptedLocalStreaming)
         #expect(abs(result.position.seconds - 2) < 0.2)
         #expect(external.isPrepared && player.isPaused)
     }

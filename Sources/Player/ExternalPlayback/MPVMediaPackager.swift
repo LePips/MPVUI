@@ -128,7 +128,7 @@ final class MPVMediaPackager: @unchecked Sendable {
                     } else {
                         error.localizedDescription
                     }
-                    continuation.yield(.failed(message))
+                    continuation.yield(.failed(MPVDiagnosticPrivacy.redact(message)))
                 }
             }
         }

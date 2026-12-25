@@ -93,7 +93,12 @@ def apple_benchmark(options):
 MPVBUILD = "Build/mpvbuild"
 MEDIA = python("command", "Build/Tests/prepare_test_media.py", args=False)
 TOOLS = fixed(
-    Step("test", ("swift", "test", "--package-path", "Build", "--scratch-path", ".build/build-tools", "--no-parallel"), args=False),
+    # The build tools use Swift Testing exclusively. Avoid loading an empty XCTest bundle.
+    Step(
+        "test",
+        ("swift", "test", "--package-path", "Build", "--scratch-path", ".build/build-tools", "--no-parallel", "--disable-xctest"),
+        args=False,
+    ),
     python("test", "-m", "unittest", "discover", "-s", "Build/Tests", "-p", "test_*.py"),
 )
 SHARED_SUITES = {"tools": ("Build, test, and benchmark script tests", TOOLS)}

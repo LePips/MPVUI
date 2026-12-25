@@ -1,0 +1,14 @@
+diff --git a/demux/demux_playlist.c b/demux/demux_playlist.c
+--- a/demux/demux_playlist.c
++++ b/demux/demux_playlist.c
+@@ -698,6 +698,10 @@
+     p->s = demuxer->stream;
+     p->utf16 = stream_skip_bom(p->s);
+     bool ok = fmt->parse(p) >= 0 && !p->error;
++    // libavformat owns HLS and enforces its request origin and TLS policy.
++    // Retrying a rejected playlist as unrelated files would reset both.
++    if (p->real_stream->is_network && p->format && !strcmp(p->format, "hls"))
++        ok = false;
+     if (p->add_base) {
+         bstr proto = mp_split_proto(bstr0(demuxer->filename), NULL);
+         // Don't add base path to self-expanding protocols

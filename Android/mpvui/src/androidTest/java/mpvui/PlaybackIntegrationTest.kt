@@ -39,15 +39,12 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import javax.net.ServerSocketFactory
-import javax.net.ssl.KeyManagerFactory
-import javax.net.ssl.SSLContext
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
@@ -4755,17 +4752,8 @@ class PlaybackIntegrationTest {
         awaitPrimaryColor(activity, label, 0)
     }
 
-    private fun loopbackTLSContext(): SSLContext {
-        val password = "loopback-only".toCharArray()
-        val identity = KeyStore.getInstance("PKCS12")
-        instrumentation.context.assets.open("tls-loopback.p12").use { identity.load(it, password) }
-        val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-        keys.init(identity, password)
-        return SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
-    }
-
     @Test fun httpsPlaybackVerifiesTrustAndCredentialsAndSeeksWithByteRanges() = session(
-        mapOf("vd" to "h264,-", "tls-verify" to "yes", "network-timeout" to "4", "cache" to "no", "ytdl" to "no"),
+        mapOf("vd" to "h264,-", "network-timeout" to "4", "cache" to "no", "ytdl" to "no"),
     ) { player, activity ->
         val name = "tls-ranges.mp4"
         val credentials = "fixture:loopback"
@@ -4787,6 +4775,7 @@ class PlaybackIntegrationTest {
 
             val source = server.url(name, credentials)
             expectRejected(source, "untrusted certificate")
+            assertTrue(server.acceptedConnection)
             assertFalse(server.requested(name))
 
             player.setProperty("options/tls-ca-file", fixture("tls-loopback.pem"))
@@ -4816,15 +4805,84 @@ class PlaybackIntegrationTest {
         }
     }
 
+    @Test fun httpsRedirectChecksTheDestinationHostnameDespiteAnOriginalOverride() = session(
+        mapOf("tls-ca-file" to fixture("tls-loopback.pem"), "stream-lavf-o" to "verifyhost=127.0.0.1",
+            "network-timeout" to "4", "ytdl" to "no"),
+    ) { player, _ ->
+        val name = "tls-ranges.mp4"
+        val factory = loopbackTLSContext().serverSocketFactory
+        LoopbackMediaServer(mapOf(name to fixtureBytes(name)), socketFactory = factory).use { target ->
+            val wrongHost = target.url(name).replace("127.0.0.1", "localhost")
+            LoopbackMediaServer(socketFactory = factory, redirects = mapOf(name to wrongHost)).use { origin ->
+                player.load(origin.url(name), autoPlay = false)
+                await("redirect rejects the mismatched hostname") {
+                    player.state.value.let { it.error != null || it.hasVideoFrame }
+                }
+                assertNotNull(player.state.value.error)
+                assertTrue(origin.requested(name))
+                assertTrue(target.acceptedConnection)
+                assertFalse(target.requested(name))
+            }
+        }
+    }
+
+    @Test fun httpsRedirectsAndPlaylistsKeepCredentialsOnTheOriginalOrigin() = verifyHTTPOrigin(secure = true)
+
+    @Test fun httpsRedirectsAndPlaylistsRejectCleartextBeforeConnecting() = verifyHTTPOrigin(secure = false)
+
+    private fun verifyHTTPOrigin(secure: Boolean) {
+        val factory = loopbackTLSContext().serverSocketFactory
+        val token = "Bearer fixture"
+        val options = mapOf(
+            "tls-ca-file" to fixture("tls-loopback.pem"), "http-header-fields" to "Authorization: $token",
+            "network-timeout" to "4", "ytdl" to "no",
+        )
+        fun verify(stream: JSONObject?) {
+            val entry = stream?.getString("file") ?: "redirect.mp4"
+            val parts = if (stream == null) listOf("tls-ranges.mp4") else streamParts(stream)
+            val destinationFactory = if (secure) factory else ServerSocketFactory.getDefault()
+            LoopbackMediaServer(parts.associateWith(::fixtureBytes), socketFactory = destinationFactory).use { destination ->
+                val redirects = if (stream == null) mapOf(entry to destination.url(parts.first())) else emptyMap()
+                val resources = if (stream == null) emptyMap() else {
+                    // Preserve DASH template variables while changing the segment origin.
+                    val prefix = "codecs-http-" + stream.getString("format") + "-"
+                    val manifest = fixtureBytes(entry).decodeToString().replace(prefix, destination.url(prefix))
+                    mapOf(entry to manifest.toByteArray())
+                }
+                LoopbackMediaServer(
+                    resources, socketFactory = factory, authorization = token, redirects = redirects,
+                ).use { origin ->
+                    session(options) { player, _ ->
+                        player.load(origin.url(entry), autoPlay = false)
+                        await("$entry opens securely or fails", details = { player.state.value }) {
+                            player.state.value.let { it.error != null || it.hasVideoFrame }
+                        }
+                        assertTrue(entry, origin.requested(entry))
+                        if (secure) {
+                            assertNull(entry, player.state.value.error)
+                            assertTrue(entry, parts.any(destination::requested))
+                        } else {
+                            assertNotNull(entry, player.state.value.error)
+                            assertFalse(entry, destination.acceptedConnection)
+                        }
+                        assertFalse(entry, parts.any(destination::receivedAuthorization))
+                    }
+                }
+            }
+        }
+        verify(null)
+        localMediaCases("networkStreams").forEach(::verify)
+    }
+
     @Test fun httpsFollowsARedirectAndSeeksInTheFinalResource() = session(
         mapOf("vd" to "h264,-", "tls-verify" to "yes", "tls-ca-file" to fixture("tls-loopback.pem"),
-            "cache" to "no", "network-timeout" to "4"),
+            "http-header-fields" to "Authorization: Bearer fixture", "cache" to "no", "network-timeout" to "4"),
     ) { player, activity ->
         val name = "tls-ranges.mp4"
         val redirect = "tls-redirect.mp4"
         LoopbackMediaServer(
             mapOf(name to fixtureBytes(name)), socketFactory = loopbackTLSContext().serverSocketFactory,
-            redirects = mapOf(redirect to name),
+            authorization = "Bearer fixture", redirects = mapOf(redirect to name),
         ).use { server ->
             player.load(server.url(redirect), autoPlay = false)
             await("HTTPS redirect presents the first frame", details = { player.state.value }) {

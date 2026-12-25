@@ -352,7 +352,7 @@ extension CoreValue {
             fields.merge(
                 [
                     "type": .string("initializationFailed"),
-                    "context": .string(context),
+                    "context": .string(MPVDiagnosticPrivacy.redact(context)),
                     "code": .integer(Int64(code))
                 ]
             ) { _, new in new }
@@ -368,7 +368,7 @@ extension CoreValue {
             fields.merge(
                 [
                     "type": .string("commandFailed"),
-                    "context": .string(context),
+                    "context": .string(MPVDiagnosticPrivacy.redact(context)),
                     "code": .integer(Int64(code))
                 ]
             ) { _, new in new }

@@ -108,6 +108,17 @@ struct Dependency: Codable {
     let consumers: [String]
     let slices: [String]
     let runtime: [RuntimeAsset]
+
+    var buildsFromSource: Bool {
+        kind == "autotools-source"
+    }
+
+    var libraries: [(target: String, library: String)] {
+        if buildsFromSource {
+            return [(id, id == "gnutls" ? "libgnutls.a" : "libtasn1.a")]
+        }
+        return runtime.map { ($0.target, $0.library) }
+    }
 }
 
 struct Slice: Codable, Equatable {
@@ -390,8 +401,12 @@ struct NativeLock: Codable {
         }
 
         for dependency in apple.dependencies {
-            try require(dependency.kind == "prebuilt-sdk", "Unsupported dependency asset kind")
-            try require(!dependency.runtime.isEmpty, "Dependency \(dependency.id) has no runtime relationship")
+            if ["gnutls", "libtasn1"].contains(dependency.id) {
+                try require(dependency.buildsFromSource && dependency.runtime.isEmpty, "Expected locked TLS source archive")
+            } else {
+                try require(dependency.kind == "prebuilt-sdk", "Unsupported dependency asset kind")
+                try require(!dependency.runtime.isEmpty, "Dependency \(dependency.id) has no runtime relationship")
+            }
             try hex(dependency.sha256)
             try https(dependency.url)
             try require(Set(dependency.slices).isSubset(of: Set(apple.slices.map(\.id))), "Invalid dependency coverage")
@@ -402,7 +417,7 @@ struct NativeLock: Codable {
             }
         }
 
-        try unique(apple.dependencies.flatMap { $0.runtime.map(\.target) }, "runtime targets")
+        try unique(apple.dependencies.flatMap { $0.libraries.map(\.target) }, "runtime targets")
         try unique(apple.toolchain.bootstrapAssets.map(\.id), "bootstrap tools")
 
         for asset in apple.toolchain.bootstrapAssets {

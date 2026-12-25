@@ -18,8 +18,14 @@ struct DependencyBuilder: Sendable {
     let inputs: InputStore
     let runner: Runner
     let store: ManagedStore
+    let apple: AppleInputs
+    let jobs: Int
 
     func materialize(_ dependency: Dependency, slice: Slice, arch: String) throws -> URL {
+        if dependency.buildsFromSource {
+            return try buildTLSDependency(dependency, slice: slice, arch: arch)
+        }
+
         let sdk = try inputs.extracted(url: dependency.url, sha: dependency.sha256)
 
         let implementation = try Dictionary(uniqueKeysWithValues: ["Dependencies.swift", "Model.swift", "MachO.swift", "Archive.swift"]

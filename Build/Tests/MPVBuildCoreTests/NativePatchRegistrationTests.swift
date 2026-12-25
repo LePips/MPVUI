@@ -20,6 +20,26 @@ struct NativePatchRegistrationTests {
     }
 
     @Test
+    func `native TLS libraries include the audited fixes on every target`() throws {
+        let native = try lock()
+        let tls = try #require(native.apple.dependencies.first { $0.id == "gnutls" })
+        #expect(tls.version.compare("3.8.13", options: .numeric) != .orderedAscending)
+        #expect(tls.url.hasSuffix("/gnutls-\(tls.version).tar.xz"))
+        for name in ["gnutls", "libtasn1"] {
+            let source = try #require(native.apple.dependencies.first { $0.id == name })
+            #expect(source.buildsFromSource && source.runtime.isEmpty)
+            #expect(Set(source.slices) == Set(native.apple.slices.map(\.id)))
+            #expect(source.libraries.map(\.target) == [name])
+            #expect(source.consumers.contains("ffmpeg"))
+        }
+
+        let mbed = try #require(native.android.archives["mbedtls"])
+        let filename = try #require(URL(string: mbed.url)?.lastPathComponent)
+        #expect(filename.hasPrefix("mbedtls-3.6."))
+        #expect(filename.compare("mbedtls-3.6.8.tar.bz2", options: .numeric) != .orderedAscending)
+    }
+
+    @Test
     func `encoding the shared lock preserves both platform sections`() throws {
         let original = try Data(contentsOf: root.appendingPathComponent("Build/Inputs.lock.json"))
 
@@ -54,6 +74,7 @@ struct NativePatchRegistrationTests {
             "Build/Patches/ffmpeg/0015-preserve-dash-segment-list-sequence.patch",
             "Build/Patches/ffmpeg/0016-pad-rtmpe-shared-secret.patch",
             "Build/Patches/ffmpeg/0018-map-hls-timestamp-resets.patch",
+            "Build/Patches/ffmpeg/0019-scope-http-requests.patch",
         ])
         #expect(androidPatches.subtracting(applePatches).allSatisfy { $0.hasPrefix("Build/Android/") })
     }

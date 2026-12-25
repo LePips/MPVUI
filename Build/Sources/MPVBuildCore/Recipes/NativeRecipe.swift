@@ -96,7 +96,9 @@ struct RecipeContext: Sendable {
 
         // Samba's per-target pkg-config bundles do not consistently carry its private static dependencies.
         // Keep the same explicit GnuTLS/GMP/nettle and Apple system linkage as the imported recipes.
-        for (id, libraries) in [("gmp", ["gmp"]), ("nettle", ["nettle", "hogweed"]), ("gnutls", ["gnutls"])] where dependencies[id] != nil {
+        for (id, libraries) in [("gmp", ["gmp"]), ("nettle", ["nettle", "hogweed"]), ("gnutls", ["gnutls"]), ("libtasn1", ["tasn1"])]
+            where dependencies[id] != nil
+        {
             result += libraries.map { "-l" + $0 }
         }
 

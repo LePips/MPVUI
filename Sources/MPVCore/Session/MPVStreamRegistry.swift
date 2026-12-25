@@ -80,7 +80,7 @@ final class MPVStreamRegistry: @unchecked Sendable {
             let first = lock.withLock {
                 guard firstFailure == nil else { return false }
 
-                firstFailure = message
+                firstFailure = MPVDiagnosticPrivacy.redact(message)
                 return true
             }
             if first {

@@ -72,7 +72,11 @@ struct Reproducibility {
         }
 
         for dependency in graph.native.apple.dependencies where !Set(dependency.slices).isDisjoint(with: slices.map(\.id)) {
-            _ = try graph.inputs.extracted(url: dependency.url, sha: dependency.sha256)
+            if dependency.buildsFromSource {
+                _ = try graph.inputs.fetch(url: dependency.url, sha: dependency.sha256, zip: false)
+            } else {
+                _ = try graph.inputs.extracted(url: dependency.url, sha: dependency.sha256)
+            }
 
             for asset in dependency.runtime {
                 _ = try graph.inputs.extracted(url: asset.url, sha: asset.sha256)
