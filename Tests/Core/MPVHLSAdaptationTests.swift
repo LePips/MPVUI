@@ -33,6 +33,36 @@ struct MPVHLSAdaptationTests {
     }
 
     @Test
+    func `only ambiguity at the closest compatible rate prevents a switch`() {
+        func selection(_ tracks: [MPVMediaTrack]) -> MPVHLSAdaptation.Selection? {
+            var policy = MPVHLSAdaptation()
+            return policy.select(
+                tracks: tracks,
+                state: .buffering,
+                newCacheStall: true,
+                buffer: .empty,
+                playbackRate: 1,
+                automaticAudio: true
+            )
+        }
+
+        let tracks = variants(selected: 3)
+        let extras: [MPVMediaTrack] = [
+            .init(id: 4, type: .video, codec: "hevc", hlsBitrate: 250_000),
+            .init(id: 5, type: .video, codec: "h264", isExternal: true, hlsBitrate: 250_000),
+            .init(id: 6, type: .video, codec: "h264", isStillImage: true, hlsBitrate: 250_000),
+            .init(id: 7, type: .audio, language: "fr", codec: "aac", isCommentary: true, hlsBitrate: 200_000),
+        ]
+        let unambiguous = [tracks[0]] + tracks + extras
+        let step = selection(unambiguous)
+        #expect(step?.video == 2 && step?.audio == 5)
+        #expect(selection(Array(unambiguous.reversed())) == step)
+        #expect(selection(unambiguous + [tracks[2]]) == nil)
+        #expect(selection(unambiguous + [.init(id: 1, type: .subtitle, isSelected: true, hlsBitrate: 300_000)]) == nil)
+        #expect(selection(tracks.filter { $0.mpvID != 5 }) == nil)
+    }
+
+    @Test
     func `pinned and ambiguous audio`() {
         let tracks = variants(selected: 2)
         for auto in [true, false] {

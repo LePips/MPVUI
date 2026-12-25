@@ -260,6 +260,114 @@ struct MPVExternalTrackTests {
         #expect(session.queue.sync { session.externalTrackRequests.isEmpty && session.externalTracks.isEmpty })
     }
 
+    @Test
+    func `imports queued during replay keep both subtitle roles`() async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        defer { session.close() }
+        try session.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: false, startTime: nil, generation: 1)
+        try await eventually("audio is ready") { session.snapshot.isPlaybackReady }
+        let first = MPVMediaSource(data: Data(Self.cue.utf8), filename: "first.srt")
+        let second = MPVMediaSource(data: Data(Self.cue.utf8), filename: "second.srt")
+        _ = try await session.loadExternalTrack(.init(source: first, type: .subtitle))
+        session.stop()
+        try await eventually("stopped") { session.snapshot.state == .stopped }
+        let queued: Task<MPVExternalTrackLoadResult, any Error>
+        do {
+            session.eventDrainSource.suspend()
+            defer { session.eventDrainSource.resume() }
+            session.play()
+            queued = Task { try await session.loadExternalTrack(.init(source: second, type: .subtitle, selection: .secondarySubtitle)) }
+            try await eventually("import precedes discovery") { session.queue.sync { session.externalTrackRequests.count == 1 } }
+        }
+        _ = try await queued.value
+        try await eventually("both resources are loaded") {
+            session.snapshot.mediaInformation.tracks.filter { $0.type == .subtitle }.count == 2 &&
+                session.queue.sync { session.activeExternalTrackRequest == nil }
+        }
+        let tracks = session.snapshot.mediaInformation.tracks
+        #expect(tracks.first { $0.subtitleRole == .primary }?.externalURL == first.url)
+        #expect(tracks.first { $0.subtitleRole == .secondary }?.externalURL == second.url)
+    }
+
+    @Test(arguments: ["cancel", "disable", "replace"])
+    func `queued subtitle selections respect cancellation and explicit changes`(action: String) async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        let gate = GatedSubtitleStream()
+        defer {
+            gate.cancel()
+            session.close()
+        }
+        try session.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: false, startTime: nil, generation: 1)
+        try await eventually("audio is ready") { session.snapshot.isPlaybackReady }
+        session.selectSubtitle(nil)
+        let first = MPVMediaSource(filename: "first.srt") { gate }
+        let second = MPVMediaSource(data: Data(Self.cue.utf8), filename: "second.srt")
+        let active = Task { try await session.loadExternalTrack(.init(source: first, type: .subtitle)) }
+        try await eventually("first subtitle is blocked") { gate.isWaiting }
+        let queued = Task { try await session.loadExternalTrack(.init(source: second, type: .subtitle)) }
+        try await eventually("second subtitle is queued") { session.queue.sync { session.externalTrackRequests.count == 1 } }
+
+        if action == "disable" {
+            session.selectSubtitle(nil)
+        }
+        if action != "replace" {
+            queued.cancel()
+            await #expect(throws: CancellationError.self) { try await queued.value }
+        }
+        gate.release()
+        let firstResult = try await active.value
+        #expect(firstResult.tracks.first?.isSelected == (action == "cancel"))
+        if action == "replace" {
+            let secondResult = try await queued.value
+            #expect(secondResult.tracks.first?.subtitleRole == .primary)
+        } else {
+            #expect(!session.snapshot.mediaInformation.tracks.contains { $0.externalURL == second.url })
+        }
+    }
+
+    @Test(arguments: ["move", "explicit", "queued"])
+    func `queued subtitle moves preserve newer choices in the other role`(action: String) async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        let gate = GatedSubtitleStream()
+        defer {
+            gate.cancel()
+            session.close()
+        }
+        try session.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: false, startTime: nil, generation: 1)
+        try await eventually("audio is ready") { session.snapshot.isPlaybackReady }
+        let first = MPVMediaSource(data: Data(Self.cue.utf8), filename: "first.srt")
+        let second = MPVMediaSource(filename: "second.srt") { gate }
+        let initial = try await session.loadExternalTrack(.init(
+            source: first,
+            type: .subtitle,
+            selection: action == "move" ? .secondarySubtitle : .unselected
+        ))
+        let track = try #require(initial.tracks.first)
+        let active = Task { try await session.loadExternalTrack(.init(source: second, type: .subtitle, selection: .unselected)) }
+        try await eventually("second subtitle is blocked") { gate.isWaiting }
+        let move = Task { try await session.loadExternalTrack(.init(source: first, type: .subtitle)) }
+        try await eventually("move is queued") { session.queue.sync { session.externalTrackRequests.count == 1 } }
+        let select: Task<MPVExternalTrackLoadResult, any Error>?
+        if action == "explicit" {
+            select = nil
+            session.selectSubtitle(track.id, for: .secondary)
+            try await eventually("explicit choice is active") {
+                session.snapshot.mediaInformation.tracks.contains { $0.id == track.id && $0.subtitleRole == .secondary }
+            }
+        } else {
+            let source = action == "move" ? second : first
+            select = Task { try await session.loadExternalTrack(.init(source: source, type: .subtitle, selection: .secondarySubtitle)) }
+            try await eventually("secondary selection is queued") { session.queue.sync { session.externalTrackRequests.count == 2 } }
+        }
+        gate.release()
+        _ = try await active.value
+        _ = try await move.value
+        _ = try await select?.value
+        let tracks = session.snapshot.mediaInformation.tracks
+        #expect(tracks.first { $0.subtitleRole == .primary }?.externalURL == (action == "move" ? first.url : nil))
+        #expect(tracks.first { $0.subtitleRole == .secondary }?.externalURL == (action == "move" ? second.url : first.url))
+    }
+
     @Test(arguments: ["cancel", "overflow", "selection", "rejected", "alias"])
     func `slow native loading leaves controls responsive and honors cancellation or newer selection`(action: String) async throws {
         let stream = GatedSubtitleStream()

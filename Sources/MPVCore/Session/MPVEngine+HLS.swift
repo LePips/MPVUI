@@ -36,14 +36,29 @@ package struct MPVHLSAdaptation {
               let rate = current.hlsBitrate
         else { return nil }
 
-        let alternatives = tracks.filter {
-            $0.type == .video && !$0.isExternal && !$0.isStillImage &&
-                $0.codec == current.codec && $0.language == current.language && $0.hlsBitrate != nil
+        // A cache update needs only the nearest compatible rate and whether
+        // it identifies a single stream. A closer rate supersedes earlier ties.
+        var next: Int64?
+        var videoID: Int?
+        for track in tracks {
+            guard track.type == .video, !track.isExternal, !track.isStillImage,
+                  track.codec == current.codec, track.language == current.language,
+                  let candidate = track.hlsBitrate,
+                  newCacheStall ? candidate < rate : candidate > rate else { continue }
+
+            if let next {
+                if candidate == next {
+                    videoID = nil
+                    continue
+                }
+                if newCacheStall ? candidate < next : candidate > next {
+                    continue
+                }
+            }
+            next = candidate
+            videoID = track.mpvID
         }
-        let rates = alternatives.compactMap(\.hlsBitrate)
-        let next = newCacheStall ? rates.filter { $0 < rate }.max() : rates.filter { $0 > rate }.min()
-        guard let next, let video = alternatives.first(where: { $0.hlsBitrate == next }),
-              rates.count(where: { $0 == next }) == 1,
+        guard let next, let videoID,
               !tracks.contains(where: { $0.isSelected && !$0.isExternal && $0.type == .subtitle && $0.hlsBitrate == rate })
         else {
             healthySince = nil
@@ -77,20 +92,21 @@ package struct MPVHLSAdaptation {
         {
             guard automaticAudio else { return nil }
 
-            let matches = tracks.filter {
-                $0.type == .audio && !$0.isExternal && $0.hlsBitrate == next &&
-                    $0.language == audio.language && $0.title == audio.title && $0.codec == audio.codec &&
-                    $0.isCommentary == audio.isCommentary && $0.isVisualImpaired == audio.isVisualImpaired &&
-                    $0.isHearingImpaired == audio.isHearingImpaired
-            }
-            guard matches.count == 1 else { return nil }
+            for track in tracks where track.type == .audio && !track.isExternal && track.hlsBitrate == next &&
+                track.language == audio.language && track.title == audio.title && track.codec == audio.codec &&
+                track.isCommentary == audio.isCommentary && track.isVisualImpaired == audio.isVisualImpaired &&
+                track.isHearingImpaired == audio.isHearingImpaired
+            {
+                guard audioID == nil else { return nil }
 
-            audioID = matches[0].mpvID
+                audioID = track.mpvID
+            }
+            guard audioID != nil else { return nil }
         }
         healthySince = nil
         lastBurst = nil
         lastChange = now
-        return Selection(video: video.mpvID, audio: audioID)
+        return Selection(video: videoID, audio: audioID)
     }
 }
 

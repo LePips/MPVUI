@@ -332,7 +332,7 @@ package extension MPVSession {
         }
     }
 
-    func setPropertyImmediatelyOrDefer(_ name: String, to value: String) {
+    func setPropertyImmediatelyOrDefer(_ name: String, to value: String, supersedesSelection: Bool = true) {
         dispatchPrecondition(condition: .onQueue(queue))
 
         // Reject before retaining desired settings as well as before the C call.
@@ -359,7 +359,7 @@ package extension MPVSession {
             desiredProperties[property] = value
         }
 
-        if ["vid", "aid", "sid", "secondary-sid"].contains(property) {
+        if supersedesSelection, ["vid", "aid", "sid", "secondary-sid"].contains(property) {
             trackSelectionRevisions[property, default: 0] &+= 1
         }
 

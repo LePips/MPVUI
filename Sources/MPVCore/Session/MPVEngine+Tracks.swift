@@ -83,6 +83,7 @@ package extension MPVSession {
         let generation: UInt64
         let track: ExternalTrack
         let cancellation: MPVOperationCancellation
+        let restoring: Bool
         let selections: [String: Int]
         let selectionRevisions: [String: UInt64]
         var continuation: CheckedContinuation<MPVExternalTrackLoadResult, any Error>?
@@ -94,6 +95,7 @@ package extension MPVSession {
             generation: UInt64,
             track: ExternalTrack,
             cancellation: MPVOperationCancellation,
+            restoring: Bool,
             selections: [String: Int],
             selectionRevisions: [String: UInt64],
             continuation: CheckedContinuation<MPVExternalTrackLoadResult, any Error>?
@@ -101,6 +103,7 @@ package extension MPVSession {
             self.generation = generation
             self.track = track
             self.cancellation = cancellation
+            self.restoring = restoring
             self.selections = selections
             self.selectionRevisions = selectionRevisions
             self.continuation = continuation
@@ -332,7 +335,6 @@ package extension MPVSession {
             }
         } else if source.selection != .unselected {
             let name = source.selection == .secondarySubtitle ? "secondary-sid" : Self.selectionProperty(for: source.type)
-            trackSelectionRevisions[name, default: 0] &+= 1
             selections[name] = 0
         }
 
@@ -340,12 +342,19 @@ package extension MPVSession {
             generation: currentGeneration,
             track: track,
             cancellation: cancellation,
+            restoring: restoring,
             selections: selections,
             selectionRevisions: trackSelectionRevisions,
             continuation: continuation
         )
-        externalTrackRequests.append(request)
-        startNextExternalTrackRequest()
+        if restoring {
+            // Recreate the previous track layout before a new import can claim
+            // an ID still referenced by a retained selection.
+            insertAfterRestorations(request)
+        } else {
+            externalTrackRequests.append(request)
+            startNextExternalTrackRequest()
+        }
     }
 
     func startNextExternalTrackRequest() {
@@ -418,7 +427,7 @@ package extension MPVSession {
             request.retryAfterReload = false
             request.previousIDs = nil
             request.previousSelections.removeAll()
-            externalTrackRequests.insert(request, at: 0)
+            insertAfterRestorations(request)
             return
         }
 
@@ -432,9 +441,7 @@ package extension MPVSession {
                 .firstIndex(where: { !$0.isLoaded && $0.url == request.track.url && $0.type == request.track.type })
             {
                 // A replay that cannot restore a resource keeps its available selection.
-                for name in request.selections.keys
-                    where trackSelectionRevisions[name, default: 0] == request.selectionRevisions[name, default: 0]
-                {
+                for name in request.selections.keys where shouldApplySelection(name, for: request) {
                     if let desired = desiredProperties[name] {
                         let fallback = selectionWhileRestoring(desired, for: name)
                         desiredProperties[name] = fallback
@@ -487,7 +494,7 @@ package extension MPVSession {
         for name in ["vid", "aid", "sid", "secondary-sid"] {
             guard let index = request.selections[name],
                   let type = Self.selectionType(for: name),
-                  trackSelectionRevisions[name, default: 0] == request.selectionRevisions[name, default: 0]
+                  shouldApplySelection(name, for: request)
             else {
                 continue
             }
@@ -496,9 +503,9 @@ package extension MPVSession {
             guard candidates.indices.contains(index) else { continue }
 
             if type == .subtitle {
-                selectSubtitleImmediatelyOrDefer(candidates[index].id, for: name == "sid" ? .primary : .secondary)
+                selectSubtitleImmediatelyOrDefer(candidates[index].id, for: name == "sid" ? .primary : .secondary, from: request)
             } else {
-                setPropertyImmediatelyOrDefer(name, to: String(candidates[index].mpvID))
+                setPropertyImmediatelyOrDefer(name, to: String(candidates[index].mpvID), supersedesSelection: false)
             }
         }
         refreshMediaInformation()
@@ -638,6 +645,21 @@ package extension MPVSession {
         }
     }
 
+    private func insertAfterRestorations(_ request: ExternalTrackRequest) {
+        let index = externalTrackRequests.firstIndex { !$0.restoring } ?? externalTrackRequests.endIndex
+        externalTrackRequests.insert(request, at: index)
+    }
+
+    // Only explicit selections advance the revision. A later import takes
+    // precedence while queued, but canceling it leaves earlier choices intact.
+    private func shouldApplySelection(_ name: String, for request: ExternalTrackRequest) -> Bool {
+        guard trackSelectionRevisions[name, default: 0] == request.selectionRevisions[name, default: 0] else { return false }
+
+        return !externalTrackRequests.contains {
+            !$0.restoring && $0.generation == currentGeneration && $0.selections[name] != nil && !$0.cancellation.isCancelled
+        }
+    }
+
     private func switchFromFailedTrack(
         _ type: MPVTrackType,
         failedIDs: Set<MPVMediaTrackIdentifier>,
@@ -684,7 +706,8 @@ package extension MPVSession {
 
     private func selectSubtitleImmediatelyOrDefer(
         _ id: MPVMediaTrackIdentifier?,
-        for role: MPVSubtitleRole = .primary
+        for role: MPVSubtitleRole = .primary,
+        from request: ExternalTrackRequest? = nil
     ) {
         dispatchPrecondition(condition: .onQueue(queue))
 
@@ -695,13 +718,18 @@ package extension MPVSession {
             let selected = getString(other) ?? desiredProperties[other]
 
             if selected == String(id.mpvID) {
-                setPropertyImmediatelyOrDefer(other, to: "no")
+                // A delayed import cannot move a track out of a role the user just chose.
+                if let request, trackSelectionRevisions[other, default: 0] != request.selectionRevisions[other, default: 0] {
+                    return
+                }
+                setPropertyImmediatelyOrDefer(other, to: "no", supersedesSelection: request == nil)
             }
         }
 
         setPropertyImmediatelyOrDefer(
             role.selectionProperty,
-            to: id.map { String($0.mpvID) } ?? "no"
+            to: id.map { String($0.mpvID) } ?? "no",
+            supersedesSelection: request == nil
         )
     }
 
