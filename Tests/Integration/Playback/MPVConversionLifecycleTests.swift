@@ -144,4 +144,29 @@ struct MPVConversionLifecycleTests {
         await stream.stop()
         await stream.stop()
     }
+
+    @Test
+    func `a second start cannot overwrite the active HLS preparation plan`() async throws {
+        let stream = try MPVHLSStream(startTime: .zero)
+        let source = TestPaths.baselineMedia
+        var options = MPVMediaPackagingOptions(mpv: ["mpvui-invalid-option": "yes"])
+        options.renderingReasons = [.inputOptions]
+        var duplicate: Task<URL, Error>?
+        do {
+            _ = try await stream.start(source: source, packaging: options, advertisedHost: "127.0.0.1") { _ in
+                duplicate = Task {
+                    try await stream.start(source: source, packaging: options, toneMapHDR: true, advertisedHost: "127.0.0.1") { _ in
+                        Issue.record("Duplicate start published a new plan")
+                    }
+                }
+            }
+            Issue.record("Invalid renderer option unexpectedly succeeded")
+        } catch {
+            #expect(error is MPVHTTPMediaServer.ServerError)
+        }
+        await stream.stop()
+        let task = try #require(duplicate)
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(stream.preparationPlan?.requiresForeground == false)
+    }
 }

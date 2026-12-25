@@ -16,6 +16,30 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         }
     }
 
+    // Retain the open segment across sends, even if the packager rolls it out of the playlist.
+    private enum Body: Sendable {
+
+        case bytes(Data)
+        case segment(FileHandle, remaining: Int)
+
+        func nextChunk() -> (data: Data, rest: Body)? {
+            let limit = 256 * 1024
+            switch self {
+            case let .bytes(data):
+                guard !data.isEmpty else { return nil }
+
+                return (data.prefix(limit), .bytes(data.dropFirst(limit)))
+
+            case let .segment(file, remaining):
+                guard remaining > 0, let data = try? file.read(upToCount: min(remaining, limit)), !data.isEmpty else { return nil }
+
+                return (data, .segment(file, remaining: remaining - data.count))
+            }
+        }
+    }
+
+    private static let headerDelimiter = Data("\r\n\r\n".utf8)
+    private static let firstMediaSequence = Data("\n#EXT-X-MEDIA-SEQUENCE:0\n".utf8)
     private let directory: URL
     private let token = UUID().uuidString
     private let queue = DispatchQueue(label: "com.lepips.MPVUI.media-server", qos: .utility)
@@ -34,29 +58,40 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
     }
 
     static func response(to request: Data, directory: URL, token: String) -> Data {
-        let parts = responseParts(to: request, directory: directory, token: token)
-        return parts.header + parts.body
+        var (response, body) = responseParts(to: requestHeader(in: request) ?? request, directory: directory, token: token)
+        while let (data, rest) = body.nextChunk() {
+            response.append(data)
+            body = rest
+        }
+        return response
     }
 
     static func byteRange(_ value: String, count: Int) -> Range<Int>? {
-        guard count > 0, value.hasPrefix("bytes=") else { return nil }
+        func decimal(_ text: Substring) -> Int? {
+            guard text.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
 
-        let bounds = value.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            return Int(text)
+        }
+
+        let unit = "bytes="
+        guard count > 0, value.prefix(unit.count).lowercased() == unit else { return nil }
+
+        let bounds = value.dropFirst(unit.count).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
         guard bounds.count == 2 else { return nil }
 
         if bounds[0].isEmpty {
-            guard let suffix = Int(bounds[1]), suffix > 0 else { return nil }
+            guard let suffix = decimal(bounds[1]), suffix > 0 else { return nil }
 
             return max(0, count - suffix) ..< count
         }
 
-        guard let start = Int(bounds[0]), start >= 0, start < count else { return nil }
+        guard let start = decimal(bounds[0]), start < count else { return nil }
 
         if bounds[1].isEmpty {
             return start ..< count
         }
 
-        guard let end = Int(bounds[1]), end >= start else { return nil }
+        guard let end = decimal(bounds[1]), end >= start else { return nil }
 
         return start ..< (min(end, count - 1) + 1)
     }
@@ -103,20 +138,26 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         throw ServerError("Connect to Wi-Fi or Ethernet so the AirPlay receiver can reach the converted stream.")
     }
 
-    private static func responseParts(to request: Data, directory: URL, token: String) -> (header: Data, body: Data) {
+    // Each connection serves one request. The same read can include body bytes or another request.
+    private static func requestHeader(in bytes: Data) -> Data? {
+        guard let delimiter = bytes.range(of: headerDelimiter) else { return nil }
+
+        return bytes[..<delimiter.lowerBound]
+    }
+
+    private static func responseParts(to request: Data, directory: URL, token: String) -> (header: Data, body: Body) {
         func response(
             _ status: String,
             headers: [String: String] = [:],
-            body: Data = Data(),
-            head: Bool = false
-        ) -> (header: Data, body: Data) {
+            body: Body = .bytes(Data())
+        ) -> (header: Data, body: Body) {
             var fields = headers
             fields["Connection"] = "close"
-            fields["Content-Length"] = fields["Content-Length"] ?? String(body.count)
+            fields["Content-Length"] = fields["Content-Length"] ?? "0"
 
             let header = "HTTP/1.1 \(status)\r\n" + fields.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)\r\n" }.joined() + "\r\n"
 
-            return (Data(header.utf8), head ? Data() : body)
+            return (Data(header.utf8), body)
         }
 
         guard let text = String(data: request, encoding: .utf8) else {
@@ -131,10 +172,10 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         }
 
         let head = first[0] == "HEAD"
-        let path = String(first[1]).components(separatedBy: "?")[0]
+        let path = first[1].prefix { $0 != "?" }
         let prefix = "/\(token)/"
         guard path.hasPrefix(prefix) else {
-            return response("404 Not Found", head: head)
+            return response("404 Not Found")
         }
 
         let filename = String(path.dropFirst(prefix.count))
@@ -143,25 +184,34 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             of: #"^(stream[0-9]+\.ts|media[0-9]+\.m4s)$"#,
             options: .regularExpression
         ) != nil else {
-            return response("404 Not Found", head: head)
+            return response("404 Not Found")
         }
 
-        let file = directory.appendingPathComponent(filename)
+        let descriptor = open(directory.appendingPathComponent(filename).path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return response("404 Not Found") }
 
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              let size = attributes[.size] as? Int,
-              size <= 512 * 1024 * 1024,
-              var data = try? Data(contentsOf: file, options: .mappedIfSafe)
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              (0 ... 512 * 1024 * 1024).contains(info.st_size)
         else {
-            return response("404 Not Found", head: head)
+            return response("404 Not Found")
         }
 
-        // The renderer's first segment starts at the source position requested for this handoff.
-        // Tell HLS clients to open it there while the unfinished playlist still looks live.
-        if filename == "stream.m3u8", let firstWindow = data.range(of: Data("\n#EXT-X-MEDIA-SEQUENCE:0\n".utf8)) {
-            data.insert(contentsOf: "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".utf8, at: firstWindow.upperBound)
+        // Only the renderer playlist can change length before it reaches the client.
+        var playlist: Data?
+        if filename == "stream.m3u8", info.st_size > 0 {
+            guard var contents = try? file.read(upToCount: Int(info.st_size)), contents.count == info.st_size else {
+                return response("404 Not Found")
+            }
+
+            // Start at the requested position while the unfinished playlist still looks live.
+            if let firstWindow = contents.range(of: firstMediaSequence) {
+                contents.insert(contentsOf: "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".utf8, at: firstWindow.upperBound)
+            }
+            playlist = contents
         }
+        let count = playlist?.count ?? Int(info.st_size)
 
         var headers = [
             "Content-Type": filename.hasSuffix("m3u8") ? "application/vnd.apple.mpegurl" : filename
@@ -170,21 +220,40 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             "Cache-Control": "no-store",
         ]
 
-        let ranges = lines.dropFirst().filter { $0.lowercased().hasPrefix("range:") }
-
-        if !ranges.isEmpty {
-            guard ranges.count == 1,
-                  let range = byteRange(String(ranges[0].dropFirst(6)).trimmingCharacters(in: .whitespaces), count: data.count)
+        var ranges = lines.dropFirst().lazy.filter { $0.prefix(6).lowercased() == "range:" }.makeIterator()
+        let range: Range<Int>
+        let status: String
+        if let firstRange = ranges.next() {
+            guard ranges.next() == nil,
+                  let requested = byteRange(firstRange.dropFirst(6).trimmingCharacters(in: .whitespaces), count: count)
             else {
-                headers["Content-Range"] = "bytes */\(data.count)"
-                return response("416 Range Not Satisfiable", headers: headers, head: head)
+                headers["Content-Range"] = "bytes */\(count)"
+                return response("416 Range Not Satisfiable", headers: headers)
             }
 
-            headers["Content-Range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(data.count)"
-            return response("206 Partial Content", headers: headers, body: data[range], head: head)
+            status = "206 Partial Content"
+            range = requested
+            headers["Content-Range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(count)"
+        } else {
+            status = "200 OK"
+            range = 0 ..< count
         }
 
-        return response("200 OK", headers: headers, body: data, head: head)
+        headers["Content-Length"] = String(range.count)
+        if head || range.isEmpty {
+            return response(status, headers: headers)
+        }
+        if let playlist {
+            return response(status, headers: headers, body: .bytes(playlist[range]))
+        }
+        if range.lowerBound > 0 {
+            do {
+                try file.seek(toOffset: UInt64(range.lowerBound))
+            } catch {
+                return response("404 Not Found")
+            }
+        }
+        return response(status, headers: headers, body: .segment(file, remaining: range.count))
     }
 
     func start(advertisedHost: String? = nil) async throws -> URL {
@@ -314,8 +383,8 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
                 bytes.append(data)
             }
 
-            if bytes.range(of: Data("\r\n\r\n".utf8)) != nil {
-                self.respond(id, request: bytes)
+            if let header = Self.requestHeader(in: bytes) {
+                self.respond(id, request: header)
             } else if complete || error != nil || bytes.count >= 16384 {
                 self.close(id)
             } else {
@@ -334,26 +403,22 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
                 return
             }
 
-            self?.sendBody(id, body: response.body, offset: response.body.startIndex)
+            self?.sendBody(id, body: response.body)
         })
     }
 
-    // Send large segments one chunk at a time to limit queued network data.
-    // Retain the file data until sending finishes, even if packaging deletes the segment.
-    private func sendBody(_ id: UUID, body: Data, offset: Int) {
+    private func sendBody(_ id: UUID, body: Body) {
         guard let connection = connections[id] else { return }
-        guard offset < body.endIndex else { close(id)
+        guard let (data, rest) = body.nextChunk() else { close(id)
             return
         }
 
-        let end = min(offset + 256 * 1024, body.endIndex)
-
-        connection.send(content: body[offset ..< end], completion: .contentProcessed { [weak self] error in
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard error == nil else { self?.close(id)
                 return
             }
 
-            self?.sendBody(id, body: body, offset: end)
+            self?.sendBody(id, body: rest)
         })
     }
 

@@ -24,10 +24,10 @@ struct MPVHTTPMediaServerTests {
         await server.stop()
     }
 
-    @Test(arguments: ["bytes=0-3", "bytes=0-999", "bytes=4-", "bytes=-3"])
+    @Test(arguments: ["bytes=0-3", "ByTeS=0-3", "bytes=0-999", "bytes=4-", "bytes=-3"])
     func `single ranges are clipped to available bytes`(_ value: String) {
         let expected: Range<Int> = switch value {
-        case "bytes=0-3": 0 ..< 4
+        case "bytes=0-3", "ByTeS=0-3": 0 ..< 4
         case "bytes=0-999": 0 ..< 10
         case "bytes=4-": 4 ..< 10
         default: 7 ..< 10
@@ -36,9 +36,38 @@ struct MPVHTTPMediaServerTests {
         #expect(MPVHTTPMediaServer.byteRange(value, count: 10) == expected)
     }
 
-    @Test(arguments: ["bytes=10-", "bytes=4-2", "bytes=-0", "bytes=0-1,3-4", "bytes=0-999999999999999999999999", "items=0-1"])
+    @Test(arguments: [
+        "bytes=10-",
+        "bytes=4-2",
+        "bytes=-0",
+        "bytes=0-1,3-4",
+        "bytes=0-999999999999999999999999",
+        "items=0-1",
+        "bytes=+2-4",
+        "bytes=2-+4",
+        "bytes=-+3"
+    ])
     func `invalid ranges are rejected`(_ value: String) {
         #expect(MPVHTTPMediaServer.byteRange(value, count: 10) == nil)
+    }
+
+    @Test
+    func `only the first request header determines the response`() throws {
+        let files = try TemporaryTestDirectory()
+        defer { files.remove() }
+
+        _ = try files.write("stream0.ts", contents: "0123456789")
+        let get = "GET /session/stream0.ts HTTP/1.1\r\n"
+        let full = Data((get + "\r\n").utf8)
+        let partial = Data((get + "Range: bytes=2-4\r\n\r\n").utf8)
+
+        func response(_ bytes: Data) -> Data {
+            MPVHTTPMediaServer.response(to: bytes, directory: files.url, token: "session")
+        }
+
+        #expect(response(full + partial) == response(full))
+        #expect(response(partial + partial) == response(partial))
+        #expect(response(full + Data([0xFF])) == response(full))
     }
 
     @Test
@@ -79,6 +108,12 @@ struct MPVHTTPMediaServerTests {
 
         #expect(head.contains("Content-Length: 10\r\n"))
         #expect(head.hasSuffix("\r\n\r\n"))
+
+        let partialHead = request("/session/stream0.ts", method: "HEAD", range: "bytes=2-4")
+        #expect(partialHead == String(partial.dropLast(3)))
+        let invalidHead = request("/session/stream0.ts", method: "HEAD", range: "bytes=10-")
+        #expect(invalidHead.contains("Content-Range: bytes */10\r\n"))
+        #expect(invalidHead.contains("Content-Length: 0\r\n"))
 
         let playlist = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nstream0.ts\n"
         let url = directory.appendingPathComponent("stream.m3u8")
@@ -175,7 +210,10 @@ struct MPVHTTPMediaServerTests {
         let files = try TemporaryTestDirectory()
         defer { files.remove() }
 
-        let bytes = Data(repeating: 0x5A, count: 700_000)
+        var bytes = Data(repeating: 0x5A, count: 700_000)
+        bytes[513] = 0x11
+        bytes[513 + 256 * 1024] = 0x22
+        bytes[600_000] = 0x33
         try bytes.write(to: files.url.appendingPathComponent("stream0.ts"))
 
         let server = MPVHTTPMediaServer(directory: files.url)
@@ -186,6 +224,13 @@ struct MPVHTTPMediaServerTests {
             let (body, response) = try await URLSession.shared.data(from: media)
             #expect((response as? HTTPURLResponse)?.statusCode == 200)
             #expect(body == bytes)
+
+            var request = URLRequest(url: media)
+            request.setValue("bytes=513-600000", forHTTPHeaderField: "Range")
+            let (partial, rangeResponse) = try await URLSession.shared.data(for: request)
+            #expect((rangeResponse as? HTTPURLResponse)?.statusCode == 206)
+            #expect(rangeResponse.expectedContentLength == 599_488)
+            #expect(partial == bytes[513 ... 600_000])
 
             do {
                 _ = try await server.start(advertisedHost: "127.0.0.1")

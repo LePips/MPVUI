@@ -152,6 +152,24 @@ public final class MPVExternalPlaybackController {
         }
     }
 
+    // A direct item lets AVKit choose the streams again. Package the original
+    // when that could restore a disabled track or change the audio language.
+    static func requiresTrackPackaging(_ tracks: [MPVMediaTrack], options: MPVMediaPackagingOptions) -> Bool {
+        var hasAudio = false
+        for track in tracks where !track.isExternal {
+            if track.type == .video, !track.isStillImage, options.videoIndex == -2 {
+                return true
+            }
+            if track.type == .audio {
+                if options.audioIndex == -2 || hasAudio {
+                    return true
+                }
+                hasAudio = true
+            }
+        }
+        return false
+    }
+
     /// Clears the most recent media preparation or external playback error.
     public func clearLastError() {
         lastError = nil
@@ -1001,17 +1019,10 @@ public final class MPVExternalPlaybackController {
     }
 
     private func canPlayDirectly(_ asset: AVURLAsset, options: MPVMediaPackagingOptions, isAlternate: Bool) async throws -> Bool {
-        let hasVideo = player?.videoTracks.contains { !$0.isStillImage } == true
+        let tracks = player?.mediaInformation.tracks ?? []
+        let hasVideo = tracks.contains { $0.type == .video && !$0.isStillImage }
         if !isAlternate {
-            // A direct item opens the whole file using AVKit's track selection. Package
-            // the requested streams when opening the original could re-enable a disabled track.
-            if options.videoIndex == -2, hasVideo {
-                return false
-            }
-            if options.audioIndex == -2, player?.audioTracks.contains(where: { !$0.isExternal }) == true {
-                return false
-            }
-            if !hasVideo, let player, player.audioTracks.filter({ !$0.isExternal }).count > 1 {
+            if Self.requiresTrackPackaging(tracks, options: options) {
                 return false
             }
             if options.requiresRenderer || options.mpv.keys.contains(where: { MPVMediaPackagingOptions.sourceOptionNames.contains($0) }) {

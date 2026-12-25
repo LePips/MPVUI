@@ -526,6 +526,20 @@ struct MPVExternalPlaybackTests {
         #expect(enabledAudio.isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func `movie handoff packages a choice between embedded audio tracks`(hasVideo: Bool) {
+        var tracks = [MPVMediaTrack(id: 1, type: .audio, isSelected: true)]
+        if hasVideo {
+            tracks.append(.init(id: 1, type: .video, isSelected: true))
+        }
+        let options = MPVMediaPackagingOptions()
+        #expect(!MPVExternalPlaybackController.requiresTrackPackaging(tracks, options: options))
+        tracks.append(.init(id: 2, type: .audio, isExternal: true))
+        #expect(!MPVExternalPlaybackController.requiresTrackPackaging(tracks, options: options))
+        tracks.append(.init(id: 3, type: .audio))
+        #expect(MPVExternalPlaybackController.requiresTrackPackaging(tracks, options: options))
+    }
+
     @Test
     func `audio only handoff plays the selected track in a multilingual music file`() async throws {
         let source = try TestPaths.testMedia("audio-multitrack.m4a")

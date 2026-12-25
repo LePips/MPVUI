@@ -14,15 +14,15 @@ final class MPVHLSStream {
     private(set) var preparationPlan: MPVExternalPlaybackPlan?
     private(set) var failure: String?
     private var requiresForeground = false
-    private var usesRenderer = false
-    private let packager = MPVMediaPackager()
+    private var packager: MPVMediaPackager?
+    private var transcoder: MPVMediaTranscoder?
     private let directory: URL
-    private let transcoder = MPVMediaTranscoder()
     private let server: MPVHTTPMediaServer
     private var updatesTask: Task<Void, Never>?
     private var encodedPosition: Double
     private var playbackPosition: Double
     private var isThrottled = false
+    private var hasStarted = false
     private var isFinished = false
     private var isStopped = false
     private var isInactive = false
@@ -47,13 +47,15 @@ final class MPVHLSStream {
     }
 
     nonisolated deinit {
+        guard !isStopped else { return }
+
         updatesTask?.cancel()
         performMainActorCleanup { [_applicationObservers, transcoder, packager, server, directory] in
             _applicationObservers.wrappedValue.forEach { NotificationCenter.default.removeObserver($0) }
             _applicationObservers.release()
             Task {
-                await packager.stop()
-                await transcoder.stop()
+                await packager?.stop()
+                await transcoder?.stop()
                 await server.stop()
                 try? FileManager.default.removeItem(at: directory)
             }
@@ -76,8 +78,11 @@ final class MPVHLSStream {
         advertisedHost: String? = nil,
         onPreparation: @escaping @MainActor (MPVExternalPlaybackPlan) -> Void = { _ in }
     ) async throws -> URL {
-        usesRenderer = packaging.requiresRenderer
+        try Task.checkCancellation()
+        guard !isStopped, !hasStarted else { throw CancellationError() }
 
+        hasStarted = true
+        let usesRenderer = packaging.requiresRenderer
         if usesRenderer {
             let plan = MPVExternalPlaybackPlan(rendering: packaging, toneMapsHDR: toneMapHDR)
             preparationPlan = plan
@@ -85,16 +90,17 @@ final class MPVHLSStream {
             onPreparation(plan)
         }
 
-        observeApplicationState()
-
         let url = try await server.start(advertisedHost: advertisedHost)
 
         try Task.checkCancellation()
         guard !isStopped else { throw CancellationError() }
 
+        observeApplicationState()
         let playlist = directory.appendingPathComponent(usesRenderer ? "stream.m3u8" : "media.m3u8")
 
         if usesRenderer {
+            let transcoder = MPVMediaTranscoder()
+            self.transcoder = transcoder
             let updates = transcoder.updates
 
             updatesTask = Task { [weak self] in
@@ -124,6 +130,8 @@ final class MPVHLSStream {
                 initiallyPaused: requiresForeground && isInactive
             ))
         } else {
+            let packager = MPVMediaPackager()
+            self.packager = packager
             let updates = packager.updates
 
             updatesTask = Task { [weak self] in
@@ -134,10 +142,11 @@ final class MPVHLSStream {
                     case let .prepared(info):
                         self.packagingInfo = info
                         self.startTime = .seconds(info.startTime)
-                        self.preparationPlan = info.preparationPlan
-                        onPreparation(info.preparationPlan)
+                        let plan = info.preparationPlan
+                        self.preparationPlan = plan
+                        onPreparation(plan)
                         self.requiresForeground = info.requiresForeground
-                        self.packager.setPaused(self.requiresForeground && self.isInactive)
+                        packager.setPaused(self.requiresForeground && self.isInactive)
 
                     case .finished:
                         self.isFinished = true
@@ -170,11 +179,17 @@ final class MPVHLSStream {
             }
 
             if let text = try? String(contentsOf: playlist, encoding: .utf8) {
-                let segments = text.components(separatedBy: "\n").filter { $0.hasPrefix("#EXTINF:") }.count
+                var segments = 0
+                text.enumerateLines { line, stop in
+                    if line.hasPrefix("#EXTINF:") {
+                        segments += 1
+                        stop = segments == 3
+                    }
+                }
 
                 if segments >= 3 || (isFinished && segments > 0 && text.contains("#EXT-X-ENDLIST")) {
                     if !usesRenderer {
-                        try publishMasterPlaylist()
+                        try publishMasterPlaylist(media: text)
                     }
 
                     return url
@@ -196,8 +211,10 @@ final class MPVHLSStream {
     }
 
     func updatePlaybackPosition(_ position: Duration) {
+        guard !isStopped, !isFinished else { return }
+
         playbackPosition = position.seconds
-        packager.updatePlaybackPosition(position)
+        packager?.updatePlaybackPosition(position)
         throttle()
     }
 
@@ -209,14 +226,16 @@ final class MPVHLSStream {
         applicationObservers.removeAll()
         updatesTask?.cancel()
         updatesTask = nil
-        await packager.stop()
-        await transcoder.stop()
+        await packager?.stop()
+        await transcoder?.stop()
+        packager = nil
+        transcoder = nil
         await server.stop()
         try? FileManager.default.removeItem(at: directory)
     }
 
     private func throttle() {
-        guard usesRenderer, !isFinished, !isStopped else { return }
+        guard let transcoder, !isFinished, !isStopped else { return }
 
         let ahead = encodedPosition - playbackPosition
         let paused = (requiresForeground && isInactive) || (isThrottled ? ahead > 12 : ahead > 24)
@@ -226,7 +245,7 @@ final class MPVHLSStream {
         transcoder.setPaused(paused)
     }
 
-    private func publishMasterPlaylist() throws {
+    private func publishMasterPlaylist(media: String) throws {
         guard let info = packagingInfo else {
             throw MPVHTTPMediaServer.ServerError("Missing packaging information.")
         }
@@ -271,25 +290,28 @@ final class MPVHLSStream {
 
         // Copied tracks can have missing or underestimated bitrates.
         // Calculate the advertised bandwidth from the completed startup segments.
-        let media = try String(contentsOf: directory.appendingPathComponent("media.m3u8"), encoding: .utf8)
         var duration = 0.0
         var peak = 1.0
 
-        for line in media.components(separatedBy: "\n") {
+        for line in media.split(whereSeparator: \.isNewline) {
             if line.hasPrefix("#EXTINF:") {
-                duration = Double(line.dropFirst(8).split(separator: ",")[0]) ?? 0
+                duration = Double(line.dropFirst(8).prefix { $0 != "," }) ?? 0
             } else if line.hasSuffix(".m4s"),
                       duration > 0,
                       let size = try FileManager.default
-                          .attributesOfItem(atPath: directory.appendingPathComponent(line).path)[.size] as? Int
+                          .attributesOfItem(atPath: directory.appendingPathComponent(String(line)).path)[.size] as? Int
             {
                 peak = max(peak, Double(size) * 8 / duration)
             }
         }
 
+        guard let bandwidth = Int(exactly: ceil(peak * 1.1)) else {
+            throw MPVHTTPMediaServer.ServerError("Invalid HLS segment bandwidth.")
+        }
+
         text = text.replacingOccurrences(
             of: #"(?<!-)BANDWIDTH=[0-9]+"#,
-            with: "BANDWIDTH=\(Int(ceil(peak * 1.1)))",
+            with: "BANDWIDTH=\(bandwidth)",
             options: .regularExpression
         )
 
@@ -308,12 +330,12 @@ final class MPVHLSStream {
                     guard let self, !self.isStopped else { return }
 
                     self.isInactive = name == UIApplication.willResignActiveNotification
-                    self.packager.setPaused(self.packagingInfo == nil || (self.requiresForeground && self.isInactive))
+                    self.packager?.setPaused(self.packagingInfo == nil || (self.requiresForeground && self.isInactive))
 
                     if self.requiresForeground && self.isInactive {
                         // Wait for GPU processing to pause before the app becomes inactive.
                         self.isThrottled = true
-                        self.transcoder.setPaused(true, synchronously: true)
+                        self.transcoder?.setPaused(true, synchronously: true)
                     } else {
                         self.throttle()
                     }
