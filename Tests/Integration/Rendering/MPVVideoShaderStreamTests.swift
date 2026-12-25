@@ -1,6 +1,8 @@
+import AVFoundation
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
+import Synchronization
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -13,8 +15,10 @@ struct MPVVideoShaderStreamTests {
         let height = 36
         let frameRateNumerator = 24
         let frameCount: Int64 = 192
+        let requests = Mutex<[Int64]>([])
 
         func readFrame(at frame: Int64, into buffer: UnsafeMutableBufferPointer<UInt8>) throws {
+            requests.withLock { $0.append(frame) }
             buffer.update(repeating: frame < frameCount / 2 ? 24 : 224)
         }
     }
@@ -23,6 +27,54 @@ struct MPVVideoShaderStreamTests {
 
         case red
         case blue
+    }
+
+    @Test(arguments: [false, true])
+    func `generated video bounds paused frames and restores ordinary playback settings`(override: Bool) async throws {
+        var options = ["ao": "null"]
+        if override {
+            options["vd-lavc-threads"] = "3"
+            options["demuxer-readahead-secs"] = "2"
+        }
+        let engine = MPVSession(configuration: .init(additionalOptions: options, automaticallyPlays: false)) { _ in }
+        defer { engine.shutdownSynchronously() }
+        let layer = AVSampleBufferDisplayLayer()
+        engine.attach(to: .init(
+            layerAddress: Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque())),
+            layerOwner: layer,
+            drawableWidth: 64,
+            drawableHeight: 36,
+            usesExtendedDynamicRange: false,
+            displaySupportsExtendedDynamicRange: false,
+            outputHeadroom: 1
+        ))
+        let frames = GrayFrames()
+        engine.load(.rgb24 { frames }, playAutomatically: false, startTime: nil, generation: 1)
+        try await eventually("the first generated frame is visible") {
+            engine.queue.sync { engine.hasPlaybackStarted && engine.lastSeekable }
+        }
+        engine.queue.sync {
+            #expect(engine.getDouble("demuxer-readahead-secs") == (override ? 2 : 0))
+            #expect(engine.getInt64("vd-lavc-threads") == (override ? 3 : 1))
+        }
+        let initial = frames.requests.withLock { $0 }
+        let result = try await engine.seekAndWait(to: .seconds(6))
+        #expect(abs(result.position.seconds - 6) < 0.1)
+        let afterSeek = frames.requests.withLock { $0 }
+        #expect(afterSeek.contains(144))
+        if !override {
+            #expect(initial.count < 12)
+            #expect(afterSeek.count - initial.count < 12)
+        }
+
+        engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 2)
+        try await eventually("ordinary video restores its buffering settings") {
+            engine.queue.sync { engine.currentGeneration == 2 && engine.hasPlaybackStarted }
+        }
+        engine.queue.sync {
+            #expect(engine.getDouble("demuxer-readahead-secs") == (override ? 2 : 1))
+            #expect(engine.getInt64("vd-lavc-threads") == (override ? 3 : 0))
+        }
     }
 
     @Test

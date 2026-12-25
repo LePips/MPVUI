@@ -4,7 +4,8 @@ import Foundation
 /// Supply an independent reader for each open through ``MPVMediaSource/rgb24(open:)``.
 public protocol MPVVideoFrameReader: AnyObject, Sendable {
 
-    /// The fixed frame width in pixels. Both dimensions must be positive, fit in 16 bits, and fit the decoder's image size limit.
+    /// The fixed frame width in pixels. Both dimensions must be positive and fit in 16 bits.
+    /// Each frame, including its DPX header and row padding, must be smaller than 512 MiB.
     var width: Int { get }
     /// The fixed frame height in pixels.
     var height: Int { get }
@@ -12,7 +13,7 @@ public protocol MPVVideoFrameReader: AnyObject, Sendable {
     var frameRateNumerator: Int { get }
     /// The positive 32-bit denominator of the frame rate. Defaults to 1.
     var frameRateDenominator: Int { get }
-    /// The total number of frames, fixed for this reader. The movie stores a 32-bit count and the demuxer indexes each frame.
+    /// The total number of frames, fixed for this reader. The demuxer can index up to 89,478,485 frames.
     var frameCount: Int64 { get }
 
     /// Writes one complete frame at the given zero-based position. Calls are serialized on native threads.
@@ -47,7 +48,9 @@ public extension MPVMediaSource {
     /// player.load(source)
     /// ```
     static func rgb24(open: @escaping @Sendable () throws -> any MPVVideoFrameReader) -> Self {
-        Self(filename: "video.mov") { try RGB24Stream(open()) }
+        var source = Self(filename: "video.mov") { try RGB24Stream(open()) }
+        source.streamPolicy = .generatedVideo
+        return source
     }
 }
 
@@ -70,8 +73,8 @@ private final class RGB24Stream: MPVSeekableStream, @unchecked Sendable {
     private let stride: Int
     private let height: Int
 
-    // Native reads are serialized. Allocate the one-frame cache on the first pixel read.
-    private lazy var pixels = Data(count: stride * height)
+    // Native reads are serialized. Only partial pixel reads need a one-frame cache.
+    private var pixels = Data()
     private var cachedFrame: Int64?
 
     init(_ reader: any MPVVideoFrameReader) throws {
@@ -143,26 +146,43 @@ private final class RGB24Stream: MPVSeekableStream, @unchecked Sendable {
         }
 
         let frame = position / Int64(sampleBytes)
+        let pixelOffset = sampleOffset - imageHeader.count
         if cachedFrame != frame {
             cachedFrame = nil
-            try pixels.withUnsafeMutableBytes { bytes in
-                let packed = UnsafeMutableRawBufferPointer(rebasing: bytes.prefix(rowBytes * height))
-                try reader.readFrame(at: frame, into: packed.bindMemory(to: UInt8.self))
-                if stride > rowBytes {
-                    // Expand in place from the last row so DPX's word alignment never overwrites unread pixels.
-                    for row in (0 ..< height).reversed() {
-                        let destination = bytes.baseAddress!.advanced(by: row * stride)
-                        destination.copyMemory(from: bytes.baseAddress!.advanced(by: row * rowBytes), byteCount: rowBytes)
-                        destination.advanced(by: rowBytes).initializeMemory(as: UInt8.self, repeating: 0, count: stride - rowBytes)
-                    }
+            // The demuxer can request the entire payload immediately after the DPX header.
+            let length = stride * height
+            if pixelOffset == 0, buffer.count >= length {
+                // A fragmented probe must not pin its full frame through direct playback.
+                if !pixels.isEmpty {
+                    pixels = Data()
                 }
+                try render(frame, into: .init(rebasing: buffer.prefix(length)))
+                return length
             }
+
+            if pixels.isEmpty {
+                pixels = Data(count: length)
+            }
+            try pixels.withUnsafeMutableBytes { try render(frame, into: $0) }
             cachedFrame = frame
         }
-        return pixels.copyStreamBytes(at: sampleOffset - imageHeader.count, into: buffer)
+        return pixels.copyStreamBytes(at: pixelOffset, into: buffer)
     }
 
     func cancel() {
         reader.cancel()
+    }
+
+    private func render(_ frame: Int64, into bytes: UnsafeMutableRawBufferPointer) throws {
+        let packed = UnsafeMutableRawBufferPointer(rebasing: bytes.prefix(rowBytes * height))
+        try packed.withMemoryRebound(to: UInt8.self) { try reader.readFrame(at: frame, into: $0) }
+        guard stride > rowBytes else { return }
+
+        // Expand in place from the last row so DPX's word alignment never overwrites unread pixels.
+        for row in (0 ..< height).reversed() {
+            let destination = bytes.baseAddress!.advanced(by: row * stride)
+            destination.copyMemory(from: bytes.baseAddress!.advanced(by: row * rowBytes), byteCount: rowBytes)
+            destination.advanced(by: rowBytes).initializeMemory(as: UInt8.self, repeating: 0, count: stride - rowBytes)
+        }
     }
 }

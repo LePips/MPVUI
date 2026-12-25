@@ -37,12 +37,14 @@ public extension MPVMediaSource {
     /// try await player.loadExternalTrack(track)
     /// ```
     static func pcmFloat32(open: @escaping @Sendable () throws -> any MPVPCMReader) -> Self {
-        Self(filename: "audio.caf") { try PCMStream(open()) }
+        var source = Self(filename: "audio.caf") { try PCMStream(open()) }
+        source.streamPolicy = .generatedAudio
+        return source
     }
 }
 
 /// Maps arbitrary byte reads to bounded, whole-frame reads. CAF carries a 64-bit data length.
-private final class PCMStream: MPVSeekableStream {
+private final class PCMStream: MPVSeekableStream, @unchecked Sendable {
 
     private enum InvalidPCM: LocalizedError {
 
@@ -66,6 +68,9 @@ private final class PCMStream: MPVSeekableStream {
     private let channels: Int
     private let frameBytes: Int
     private let header: Data
+    // Native reads are serialized. Cancellation never touches the partial sample frame.
+    private var fragment: [Float] = []
+    private var fragmentFrame: Int64?
 
     init(_ reader: any MPVPCMReader) throws {
         let channels = reader.channelCount
@@ -118,13 +123,26 @@ private final class PCMStream: MPVSeekableStream {
         let skip = Int(audioOffset % Int64(frameBytes))
         // End on a frame boundary whenever possible, so the next read needn't regenerate a partial frame.
         let bytes = min(buffer.count, Self.readLimit - skip)
-        let frames = max(1, (skip + bytes) / frameBytes)
-        if skip == 0, buffer.count >= frameBytes, Int(bitPattern: buffer.baseAddress).isMultiple(of: MemoryLayout<Float>.alignment) {
+        let frames = (skip + bytes) / frameBytes
+        if frames == 0 || fragmentFrame == frame {
+            if fragmentFrame != frame {
+                fragmentFrame = nil
+                if fragment.isEmpty {
+                    fragment = Array(repeating: 0, count: channels)
+                }
+                _ = try fragment.withUnsafeMutableBufferPointer { try readFrameBytes(at: frame, into: $0) }
+                fragmentFrame = frame
+            }
+            let count = min(bytes, frameBytes - skip)
+            fragment.withUnsafeBytes { buffer.copyMemory(from: .init(rebasing: $0[skip ..< skip + count])) }
+            return count
+        }
+        if skip == 0, Int(bitPattern: buffer.baseAddress).isMultiple(of: MemoryLayout<Float>.alignment) {
             let destination = UnsafeMutableRawBufferPointer(rebasing: buffer.prefix(frames * frameBytes))
             return try destination.withMemoryRebound(to: Float.self) { try readFrameBytes(at: frame, into: $0) }
         }
 
-        // A byte seek, a short buffer or an unaligned destination needs temporary aligned storage.
+        // A byte seek or an unaligned destination needs temporary aligned storage.
         return try withUnsafeTemporaryAllocation(of: Float.self, capacity: frames * channels) { samples in
             let written = try readFrameBytes(at: frame, into: samples)
             let count = min(bytes, written - skip)

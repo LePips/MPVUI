@@ -4,6 +4,15 @@ import Foundation
 /// Keep a copy to reuse the same resource in another player or track descriptor.
 public struct MPVMediaSource: Hashable, Sendable {
 
+    // A custom stream URL hides the cost and storage format of the underlying media from mpv.
+    package enum StreamPolicy {
+
+        case automatic
+        case network
+        case generatedVideo
+        case generatedAudio
+    }
+
     private final class DataReader: MPVSeekableStream {
 
         let data: Data
@@ -24,6 +33,7 @@ public struct MPVMediaSource: Hashable, Sendable {
     /// The address reported in snapshots. For app-supplied bytes, only a session holding this source can resolve it.
     public let url: URL
     package let open: (@Sendable () throws -> any MPVSeekableStream)?
+    package var streamPolicy = StreamPolicy.automatic
 
     /// Creates a source backed by a regular file or network URL.
     public init(url: URL) {

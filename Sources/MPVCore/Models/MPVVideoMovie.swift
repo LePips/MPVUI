@@ -10,21 +10,26 @@ enum MPVVideoMovie {
 
         var errorDescription: String? {
             switch self {
-            case .format: "The video dimensions, frame rate, or sample size cannot be represented by QuickTime."
-            case .length: "The video must fit in a signed 64-bit stream with at most 4,294,967,295 frames."
+            case .format: "The video dimensions, frame rate, or sample size are outside the supported QuickTime range."
+            case .length: "The video must contain between 0 and \(MPVVideoMovie.maximumFrameCount) frames."
             }
         }
     }
 
+    // FFmpeg's MOV demuxer allocates a single array of 24-byte AVIndexEntry records.
+    // Each record stores a signed 30-bit sample size, and av_realloc caps the array at INT_MAX bytes.
+    private static let maximumSampleSize = (1 << 29) - 1
+    private static let maximumFrameCount = Int64(Int32.max) / 24
+
     static func header(width: Int, height: Int, rate: Int, scale: Int, frameCount: Int64, sampleBytes: Int) throws -> Data {
         guard let w = UInt16(exactly: width), w > 0, let h = UInt16(exactly: height), h > 0,
               (1 ... Int(Int32.max)).contains(rate), (1 ... Int(Int32.max)).contains(scale),
-              let sampleSize = UInt32(exactly: sampleBytes), sampleSize > 0 else { throw InvalidMovie.format }
-        guard let count = UInt32(exactly: frameCount) else { throw InvalidMovie.length }
+              (1 ... maximumSampleSize).contains(sampleBytes) else { throw InvalidMovie.format }
+        guard (0 ... maximumFrameCount).contains(frameCount) else { throw InvalidMovie.length }
 
-        let (payload, overflow) = frameCount.multipliedReportingOverflow(by: Int64(sampleBytes))
-        guard !overflow else { throw InvalidMovie.length }
-
+        let sampleSize = UInt32(sampleBytes)
+        let count = UInt32(frameCount)
+        let payload = UInt64(count) * UInt64(sampleSize)
         let duration = bytes(UInt64(count) * UInt64(scale))
         let matrix = words(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000)
         // Version 1 time fields permit durations longer than UInt32 ticks.
@@ -47,20 +52,19 @@ enum MPVVideoMovie {
         let sampleTables = stsd + stts + stsc + stsz
         let ftyp = box("ftyp", Data("qt  ".utf8) + words(0) + Data("qt  ".utf8))
 
-        func prefix(chunkOffset: UInt32) -> Data {
-            let stco = box("stco", count == 0 ? words(0, 0) : words(0, 1, chunkOffset))
-            let minf = box("minf", vmhd + dinf + box("stbl", sampleTables + stco))
-            let trak = box("trak", tkhd + box("mdia", mdhd + hdlr + minf))
-            return ftyp + box("moov", mvhd + trak)
+        let stco = box("stco", count == 0 ? words(0, 0) : words(0, 1, 0))
+        let minf = box("minf", vmhd + dinf + box("stbl", sampleTables + stco))
+        let trak = box("trak", tkhd + box("mdia", mdhd + hdlr + minf))
+        var header = ftyp + box("moov", mvhd + trak)
+        let mdat = words(1) + Data("mdat".utf8) + bytes(payload + 16)
+        // stco is the final box in moov. Fill its single offset in place
+        // once the exact start of the sample payload is known.
+        if count > 0 {
+            let offset = UInt32(header.count + mdat.count)
+            header.replaceSubrange((header.endIndex - 4)..., with: bytes(offset))
         }
-
-        // The chunk starts immediately after the extended-size mdat header. Its offset
-        // fits in 32 bits even when the samples following it span more than 4 GiB.
-        let headerSize = prefix(chunkOffset: 0).count + 16
-        guard payload <= Int64.max - Int64(headerSize) else { throw InvalidMovie.length }
-
-        let mdat = words(1) + Data("mdat".utf8) + bytes(UInt64(payload) + 16)
-        return prefix(chunkOffset: UInt32(headerSize)) + mdat
+        header.append(mdat)
+        return header
     }
 
     private static func bytes(_ value: some FixedWidthInteger) -> Data {

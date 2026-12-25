@@ -14,6 +14,7 @@ struct MPVMediaSourceTests {
         let shortReads: Bool
         let reportedFrames: Int?
         let cancelled = Mutex(false)
+        let requests = Mutex<[Int64]>([])
 
         init(rate: Int = 48000, channels: Int = 2, frames: Int64 = 4, shortReads: Bool = true, reportedFrames: Int? = nil) {
             sampleRate = rate
@@ -24,6 +25,7 @@ struct MPVMediaSourceTests {
         }
 
         func readFrames(at frame: Int64, into buffer: UnsafeMutableBufferPointer<Float>) throws -> Int {
+            requests.withLock { $0.append(frame) }
             #expect(buffer.count.isMultiple(of: channelCount))
             #expect(frame >= 0 && frame + Int64(buffer.count / channelCount) <= frameCount)
             let frames = shortReads ? 1 : buffer.count / channelCount
@@ -37,6 +39,19 @@ struct MPVMediaSourceTests {
         func cancel() {
             cancelled.withLock { $0 = true }
         }
+    }
+
+    @Test
+    func `PCM fragments reuse one sample frame until the next frame is requested`() throws {
+        let samples = Samples()
+        let stream = try open(.pcmFloat32 { samples })
+        let expected = [Float(0), 0.5, 1, 1.5].withUnsafeBytes { Data($0) }
+        var bytes = Data()
+        for index in expected.indices {
+            try bytes.append(read(stream, at: 68 + Int64(index), count: 1))
+        }
+        #expect(bytes == expected)
+        #expect(samples.requests.withLock { $0 } == [0, 1])
     }
 
     @Test

@@ -17,24 +17,37 @@ package extension MPVSession {
         case .seek, .seekRefill: configuration.cache.seekBufferDuration ?? configuration.rebufferDuration
         case .playback: configuration.rebufferDuration
         }
-        var options = [
-            "cache-pause-wait": Self.format(duration),
-            "cache-pause-initial": duration > .zero ? "yes" : "no",
-        ]
 
-        // A global mutation made after a file-local change can be rolled
-        // back by mpv when the previous item unloads.
-        if phase == .initial {
-            for name in ["cache-secs", "demuxer-readahead-secs", "hls-bitrate"] {
-                options[name] = playbackPolicyOverride(for: name)
-            }
-        }
-        for (name, configuredValue) in options {
-            let value = playbackPolicyOverride(for: name) ?? configuredValue
+        func apply(_ name: String, fallback: @autoclosure () -> String? = nil) {
+            guard let value = playbackPolicyOverride(for: name) ?? fallback() else { return }
+
             let status = setPropertyImmediately("file-local-options/\(name)", to: value)
             if status < 0 {
                 publishCommandError(status, context: "Set \(phase) buffering")
             }
+        }
+
+        apply("cache-pause-wait", fallback: Self.format(duration))
+        apply("cache-pause-initial", fallback: duration > .zero ? "yes" : "no")
+
+        // A global mutation made after a file-local change can be rolled
+        // back by mpv when the previous item unloads.
+        if phase == .initial {
+            apply("cache-secs")
+            apply("hls-bitrate")
+
+            // Generated packets already contain uncompressed frames. Request DPX
+            // pictures on demand and keep a short lead for continuous PCM output.
+            let policy = mediaSource?.streamPolicy ?? .automatic
+            let lead: String? = switch policy {
+            case .generatedVideo: "0"
+            case .generatedAudio: "0.1"
+            case .automatic, .network: nil
+            }
+            apply("demuxer-readahead-secs", fallback: lead)
+
+            // Each extra DPX frame thread can hold another full picture while paused.
+            apply("vd-lavc-threads", fallback: policy == .generatedVideo ? "1" : nil)
         }
     }
 

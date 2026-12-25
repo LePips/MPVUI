@@ -9,6 +9,7 @@ package extension MPVSession {
         "cache-secs",
         "hls-bitrate",
         "demuxer-readahead-secs",
+        "vd-lavc-threads",
         "cache-pause-initial",
     ]
 

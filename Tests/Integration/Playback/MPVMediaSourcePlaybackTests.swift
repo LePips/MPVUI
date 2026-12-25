@@ -103,6 +103,25 @@ struct MPVMediaSourcePlaybackTests {
     }
 
     @Test
+    func `generated audio limits read ahead and respects a runtime override on reload`() async throws {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null"], automaticallyPlays: false)) { _ in }
+        defer { engine.shutdownSynchronously() }
+        let source = MPVMediaSource.pcmFloat32 { Audio() }
+        for generation in UInt64(1) ... 2 {
+            engine.load(source, playAutomatically: false, startTime: nil, generation: generation)
+            try await eventually("the generated audio is ready") {
+                engine.queue.sync { engine.currentGeneration == generation && engine.hasPlaybackStarted }
+            }
+            engine.queue.sync {
+                #expect(engine.getDouble("demuxer-readahead-secs") == (generation == 1 ? 0.1 : 2))
+                if generation == 1 {
+                    engine.setPropertyImmediatelyOrDefer("demuxer-readahead-secs", to: "2")
+                }
+            }
+        }
+    }
+
+    @Test
     func `one source opens independently for two players and reopens after stop`() async throws {
         let opens = Mutex(0)
         let source = MPVMediaSource.pcmFloat32 {
