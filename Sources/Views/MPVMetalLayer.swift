@@ -45,7 +45,7 @@ final class MPVMetalLayer: CAMetalLayer {
 
     var hasGeometryAnimation: Bool {
         (animationKeys() ?? []).contains { key in
-            animation(forKey: key).flatMap(Self.geometryAnimation) != nil
+            animation(forKey: key).map(Self.affectsGeometry) == true
         }
     }
 
@@ -173,15 +173,20 @@ final class MPVMetalLayer: CAMetalLayer {
         }
     }
 
+    private var hasAttachedVideoSublayers: Bool {
+        videoSublayer?.superlayer === self || osdSublayer?.superlayer === self
+    }
+
     override func add(_ animation: CAAnimation, forKey key: String?) {
         super.add(animation, forKey: key)
-        guard let geometry = Self.geometryAnimation(animation) else { return }
+        if hasAttachedVideoSublayers {
+            // Forward only the geometry, preserving the host's spring parameters,
+            // keyframes, timing and interactive interruption.
+            guard let geometry = Self.geometryAnimation(animation) else { return }
 
-        // Copy the actual animation, preserving spring parameters, keyframes,
-        // timing, and interactive interruption. A new default-duration implicit
-        // animation would visibly lag behind the hosting view.
-        for child in [videoSublayer, osdSublayer].compactMap(\.self) where child.superlayer === self {
-            child.add(geometry, forKey: key)
+            forEachVideoSublayer { $0.add(geometry, forKey: key) }
+        } else if !Self.affectsGeometry(animation) {
+            return
         }
 
         if Thread.isMainThread {
@@ -191,10 +196,8 @@ final class MPVMetalLayer: CAMetalLayer {
     }
 
     override func removeAnimation(forKey key: String) {
-        if animation(forKey: key).flatMap(Self.geometryAnimation) != nil {
-            for child in [videoSublayer, osdSublayer].compactMap(\.self) where child.superlayer === self {
-                child.removeAnimation(forKey: key)
-            }
+        if hasAttachedVideoSublayers, let animation = animation(forKey: key), Self.affectsGeometry(animation) {
+            forEachVideoSublayer { $0.removeAnimation(forKey: key) }
         }
 
         super.removeAnimation(forKey: key)
@@ -217,6 +220,18 @@ final class MPVMetalLayer: CAMetalLayer {
             && size.height <= maximumDrawableDimension
     }
 
+    // Display-link ticks only need to know whether a bounds animation exists.
+    // Build a filtered animation group only when forwarding it to a child.
+    private static func affectsGeometry(_ animation: CAAnimation) -> Bool {
+        if let group = animation as? CAAnimationGroup {
+            return group.animations?.contains(where: affectsGeometry) == true
+        }
+
+        guard let path = (animation as? CAPropertyAnimation)?.keyPath else { return false }
+
+        return path == "bounds" || path.hasPrefix("bounds.")
+    }
+
     private static func geometryAnimation(_ animation: CAAnimation) -> CAAnimation? {
         if let group = animation as? CAAnimationGroup {
             let children = group.animations?.compactMap(geometryAnimation) ?? []
@@ -227,12 +242,7 @@ final class MPVMetalLayer: CAMetalLayer {
             return copy
         }
 
-        guard let property = animation as? CAPropertyAnimation,
-              let path = property.keyPath,
-              path == "bounds" || path.hasPrefix("bounds.")
-        else { return nil }
-
-        return animation
+        return affectsGeometry(animation) ? animation : nil
     }
 
     private static func isMoltenVKRetirementSentinel(_ size: CGSize) -> Bool {
@@ -399,10 +409,21 @@ final class MPVMetalLayer: CAMetalLayer {
     }
     #endif
 
+    private func forEachVideoSublayer(_ body: (CALayer) -> Void) {
+        if let videoSublayer, videoSublayer.superlayer === self {
+            body(videoSublayer)
+        }
+        if let osdSublayer, osdSublayer.superlayer === self {
+            body(osdSublayer)
+        }
+    }
+
     private func layoutVideoSublayer() {
+        guard hasAttachedVideoSublayers else { return }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for child in [videoSublayer, osdSublayer].compactMap(\.self) where child.superlayer === self {
+        forEachVideoSublayer { child in
             child.anchorPoint = .zero
             child.position = bounds.origin
             child.bounds = bounds

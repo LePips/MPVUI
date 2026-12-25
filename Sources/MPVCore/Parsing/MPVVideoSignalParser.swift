@@ -2,24 +2,28 @@ import Foundation
 
 package enum MPVVideoSignalParser {
 
+    private static let masteringKeys = [
+        "prim-red-x",
+        "prim-red-y",
+        "prim-green-x",
+        "prim-green-y",
+        "prim-blue-x",
+        "prim-blue-y",
+        "prim-white-x",
+        "prim-white-y",
+    ]
+    private static let sceneKeys = ["scene-max-r", "scene-max-g", "scene-max-b", "scene-avg"]
+    private static let whitespace = CharacterSet.whitespacesAndNewlines
+
     package static func parse(_ node: MPVNodeValue?, track: MPVNodeValue? = nil) -> MPVVideoSignal {
         let values = node?.mapValue ?? [:]
         let track = track?.mapValue ?? [:]
+        guard !values.isEmpty || !track.isEmpty else { return .unknown }
+
         let pixelFormat = string(values["hw-pixelformat"]) ?? string(values["pixelformat"])
-        let format = pixelFormatDescription(pixelFormat)
-
-        let masteringKeys = [
-            "prim-red-x",
-            "prim-red-y",
-            "prim-green-x",
-            "prim-green-y",
-            "prim-blue-x",
-            "prim-blue-y",
-            "prim-white-x",
-            "prim-white-y",
-        ]
-
-        let sceneKeys = ["scene-max-r", "scene-max-g", "scene-max-b", "scene-avg"]
+        let depth = integer(values["bit-depth"])
+        let chroma = string(values["chroma-subsampling"])
+        let inferred = depth == nil || chroma == nil ? pixelFormatDescription(pixelFormat) : nil
         let mastering = numericValues(values, keys: masteringKeys)
         let scene = numericValues(values, keys: sceneKeys)
 
@@ -28,8 +32,8 @@ package enum MPVVideoSignalParser {
             transferFunction: MPVTransferFunction(mpvValue: string(values["gamma"])),
             matrix: string(values["colormatrix"]),
             range: string(values["colorlevels"]),
-            bitDepth: integer(values["bit-depth"]) ?? format.depth,
-            chromaSubsampling: string(values["chroma-subsampling"]) ?? format.chroma,
+            bitDepth: depth ?? inferred?.depth,
+            chromaSubsampling: chroma ?? inferred?.chroma,
             chromaLocation: string(values["chroma-location"]),
             pixelFormat: pixelFormat,
             minimumLuminance: number(values["min-luma"]),
@@ -65,30 +69,42 @@ package enum MPVVideoSignalParser {
         default: break
         }
 
-        guard let match = format.range(
-            of: "^(?:yuvj?|yuva)(420|422|444|440|411|410)p([0-9]+)?(?:le|be)?$",
-            options: .regularExpression
-        ), match == format.startIndex ..< format.endIndex else {
-            return (nil, nil)
+        // Read the planar layout and optional depth directly from the format name.
+        guard format.hasPrefix("yuv") else { return (nil, nil) }
+
+        var layout = format.dropFirst(3)
+        if layout.first == "j" || layout.first == "a" {
+            layout = layout.dropFirst()
         }
 
-        let digits = format.filter(\.isNumber)
-        let subsampling = String(digits.prefix(3))
-        let depth = digits.count > 3 ? Int(digits.dropFirst(3)) : 8
-        let chroma = subsampling.map(String.init).joined(separator: ":")
+        let chroma: String
+        switch layout.prefix(4) {
+        case "420p": chroma = "4:2:0"
+        case "422p": chroma = "4:2:2"
+        case "444p": chroma = "4:4:4"
+        case "440p": chroma = "4:4:0"
+        case "411p": chroma = "4:1:1"
+        case "410p": chroma = "4:1:0"
+        default: return (nil, nil)
+        }
 
-        return (depth, chroma)
+        var digits = layout.dropFirst(4)
+        if digits.hasSuffix("le") || digits.hasSuffix("be") {
+            digits = digits.dropLast(2)
+        }
+        guard digits.utf8.allSatisfy({ (48 ... 57).contains($0) }) else { return (nil, nil) }
+
+        return (digits.isEmpty ? 8 : Int(digits), chroma)
     }
 
     private static func string(_ node: MPVNodeValue?) -> String? {
-        guard let text = node?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty,
-              !["auto", "unknown", "unspecified"].contains(text.lowercased())
-        else {
-            return nil
-        }
+        guard let raw = node?.stringValue, let first = raw.unicodeScalars.first, let last = raw.unicodeScalars.last else { return nil }
 
-        return text
+        let text = whitespace.contains(first) || whitespace.contains(last) ? raw.trimmingCharacters(in: whitespace) : raw
+        switch text.lowercased() {
+        case "", "auto", "unknown", "unspecified": return nil
+        default: return text
+        }
     }
 
     private static func number(_ node: MPVNodeValue?) -> Double? {
@@ -108,8 +124,15 @@ package enum MPVVideoSignalParser {
     }
 
     private static func numericValues(_ values: [String: MPVNodeValue], keys: [String]) -> [String: Double] {
-        Dictionary(uniqueKeysWithValues: keys.compactMap { key in
-            number(values[key]).map { (key, $0) }
-        })
+        var result: [String: Double] = [:]
+        for key in keys {
+            guard let value = number(values[key]) else { continue }
+
+            if result.isEmpty {
+                result.reserveCapacity(keys.count)
+            }
+            result[key] = value
+        }
+        return result
     }
 }

@@ -90,14 +90,19 @@ public struct MPVVideoSignal: Equatable, Sendable {
         self.maxFrameAverageLightLevel = maxFrameAverageLightLevel?.positiveOrZero
         self.signalPeak = signalPeak?.positiveOrZero
 
-        self.masteringDisplayPrimaries = masteringDisplayPrimaries.filter {
-            $0.value.isFinite && (0 ... 1).contains($0.value)
-        }
-
-        self.hdr10PlusMetadata = hdr10PlusMetadata.filter { $0.value.positiveOrZero != nil }
+        self.masteringDisplayPrimaries = Self.validated(masteringDisplayPrimaries) { $0.isFinite && (0 ... 1).contains($0) }
+        self.hdr10PlusMetadata = Self.validated(hdr10PlusMetadata) { $0.positiveOrZero != nil }
         self.hasHDR10PlusMetadata = hasHDR10PlusMetadata
         self.dolbyVisionProfile = dolbyVisionProfile.flatMap { (0 ... 10).contains($0) ? $0 : nil }
         self.dolbyVisionLevel = dolbyVisionLevel.flatMap { (0 ... 15).contains($0) ? $0 : nil }
         self.dolbyVisionBaseLayerCompatibilityID = dolbyVisionBaseLayerCompatibilityID.flatMap { (0 ... 15).contains($0) ? $0 : nil }
+    }
+
+    private static func validated(_ values: [String: Double], accepting isValid: (Double) -> Bool) -> [String: Double] {
+        // Reuse the parser's dictionary unless a field needs to be dropped.
+        if values.values.allSatisfy(isValid) {
+            return values
+        }
+        return values.filter { isValid($0.value) }
     }
 }

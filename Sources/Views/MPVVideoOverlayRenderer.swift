@@ -148,6 +148,9 @@ final class MPVVideoOverlayRenderer {
             // Deferring lets SwiftUI settle the change that invalidated the image.
             await Task.yield()
 
+            // Submissions are serial. Reuse their pixel storage within a burst
+            // and release it as soon as this task goes idle.
+            var storage = Data()
             while let self,
                   !self.isInvalidated,
                   !Task.isCancelled,
@@ -165,7 +168,7 @@ final class MPVVideoOverlayRenderer {
 
                 self.renderer
                     .render(rasterizationScale: self.rasterScale) { size, draw in
-                        bitmap = MPVVideoOverlayBitmap(size: size, scale: self.rasterScale, draw: draw)
+                        bitmap = MPVVideoOverlayBitmap(size: size, scale: self.rasterScale, storage: &storage, draw: draw)
                     }
 
                 let accepted = await self

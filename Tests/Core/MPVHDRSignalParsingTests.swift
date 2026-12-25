@@ -105,6 +105,48 @@ struct MPVHDRSignalParsingTests {
     }
 
     @Test
+    func `planar pixel formats derive only unambiguous chroma and component depths`() {
+        for (name, depth, chroma) in [
+            ("yuv420p", 8, "4:2:0"),
+            ("yuvj422p", 8, "4:2:2"),
+            ("YUVA444P10LE", 10, "4:4:4"),
+            ("yuv440p12be", 12, "4:4:0"),
+            ("yuv411p16", 16, "4:1:1"),
+            ("yuv410ple", 8, "4:1:0"),
+        ] {
+            let parsed = MPVVideoSignalParser.pixelFormatDescription(name)
+            #expect(parsed.depth == depth && parsed.chroma == chroma)
+        }
+
+        for name in ["yuv", "yuv420", "yuv420p10le!", "yuva420p+10", "yuv420p١٠", "yuvj444pbe9", "yuvja422p", "yuv421p"] {
+            let parsed = MPVVideoSignalParser.pixelFormatDescription(name)
+            #expect(parsed.depth == nil && parsed.chroma == nil)
+        }
+    }
+
+    @Test
+    func `explicit depth and chroma independently override the pixel format`() {
+        var values: [String: MPVNodeValue] = [
+            "pixelformat": .string("  yuv420p10le\n"),
+            "hw-pixelformat": .string("\tUNKNOWN "),
+            "bit-depth": .integer(12),
+            "chroma-subsampling": .string("4:4:4"),
+        ]
+        let explicit = MPVVideoSignalParser.parse(.map(values))
+        #expect(explicit.pixelFormat == "yuv420p10le")
+        #expect(explicit.bitDepth == 12 && explicit.chromaSubsampling == "4:4:4")
+
+        values["bit-depth"] = nil
+        let inferredDepth = MPVVideoSignalParser.parse(.map(values))
+        #expect(inferredDepth.bitDepth == 10 && inferredDepth.chromaSubsampling == "4:4:4")
+
+        values["bit-depth"] = .integer(12)
+        values["chroma-subsampling"] = .string(" Auto ")
+        let inferredChroma = MPVVideoSignalParser.parse(.map(values))
+        #expect(inferredChroma.bitDepth == 12 && inferredChroma.chromaSubsampling == "4:2:0")
+    }
+
+    @Test
     func `unknown and malformed signal metadata stays unknown`() {
         let signal = MPVVideoSignalParser.parse(.map([
             "pixelformat": .string("videotoolbox"),

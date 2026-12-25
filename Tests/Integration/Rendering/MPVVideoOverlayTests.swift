@@ -92,6 +92,7 @@ struct MPVVideoOverlayTests {
 
         let last = try #require(bitmaps.last)
         #expect(Array(last.bytes.prefix(4)) == [255, 0, 0, 255])
+        #expect(Array(first.bytes.prefix(4)) == [0, 0, 255, 255])
         #expect(first.width == last.width && first.height == last.height)
         renderer.updateSize(CGSize(width: CGFloat.nan, height: 4))
         renderer.updateSize(CGSize(width: 8, height: 4), displayScale: 0)
@@ -243,6 +244,29 @@ struct MPVVideoOverlayTests {
 
             previousBounds = bounds
         }
+    }
+
+    @Test
+    @MainActor
+    func `overlay raster storage clears between frames and preserves retained pixels when resized`() throws {
+        let size = CGSize(width: 128, height: 64)
+        var storage = Data(repeating: 255, count: 128 * 64 * 4)
+        let address = storage.withUnsafeMutableBytes { UInt(bitPattern: $0.baseAddress) }
+        var reused = false
+        let first = try #require(MPVVideoOverlayBitmap(size: size, scale: 1, storage: &storage) { context in
+            reused = UInt(bitPattern: context.data) == address
+            context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 32, height: 64))
+        })
+        #expect(reused)
+        #expect(Array(first.bytes.suffix(4)) == [0, 0, 0, 0])
+
+        let clear = try #require(MPVVideoOverlayBitmap(size: size, scale: 1, storage: &storage) { _ in })
+        #expect(clear.bytes.allSatisfy { $0 == 0 })
+        let resized = try #require(MPVVideoOverlayBitmap(size: size, scale: 0.5, storage: &storage) { _ in })
+        #expect(resized.width == 64 && resized.height == 32)
+        #expect(resized.bytes.count == 64 * 32 * 4)
+        #expect(Array(first.bytes.prefix(4)) == [0, 0, 255, 255])
     }
 
     @Test
