@@ -318,14 +318,17 @@ class GeneratedMediaContractTests(unittest.TestCase):
 
     def test_decoder_fixtures_carry_the_declared_streams(self):
         catalog = json.loads((self.output / MANIFEST).read_text())
+        demuxers = subprocess.check_output(["ffprobe", "-v", "error", "-demuxers"], text=True).split()
         video_groups = ("video", "colorVideo", "apv", "chromaVideo", "images")
         for group, kind in (("audio", "audio"), *((name, "video") for name in video_groups)):
             for clip in catalog[group]:
                 with self.subTest(file=clip["file"], decoder=clip["decoder"]):
-                    info = self.probe(clip["file"], clip["forcedFormat"], clip["mpvOptions"].get("demuxer-lavf-o", ""))
-                    format_name = "matroska" if clip["format"] == "mkv" else clip["format"]
-                    if clip["forcedFormat"]:
-                        format_name = clip["forcedFormat"]
+                    forced_format = clip["forcedFormat"]
+                    # Android exercises its alternate ASF reader. Host ffprobe may only ship the standard reader.
+                    if forced_format == "asf_o" and forced_format not in demuxers:
+                        forced_format = "asf"
+                    info = self.probe(clip["file"], forced_format, clip["mpvOptions"].get("demuxer-lavf-o", ""))
+                    format_name = forced_format or ("matroska" if clip["format"] == "mkv" else clip["format"])
                     self.assertIn(format_name, info["format"]["format_name"].split(","))
                     tracks = [stream for stream in info["streams"] if stream["codec_type"] == kind]
                     if clip["codec"] == "truehd" and clip["format"] == "mpegts":
@@ -693,7 +696,23 @@ class GeneratedMediaContractTests(unittest.TestCase):
         info = self.probe(DATAGRAM_TS)
         self.assertEqual([stream["codec_name"] for stream in info["streams"]], ["h264", "aac"])
         self.assertAlmostEqual(float(info["format"]["duration"]), 12, delta=0.2)
-        self.assertAlmostEqual(int(info["format"]["bit_rate"]), 256_000, delta=3000)
+
+        # ffprobe divides the whole file size by the presentation duration, which
+        # excludes muxer lead-in. Program clock references measure transport time.
+        clocks = []
+        for offset in range(0, len(data), 188):
+            packet = data[offset : offset + 188]
+            if packet[3] & 0x20 and packet[4] >= 7 and packet[5] & 0x10:
+                # The 33-bit PCR base counts 90 kHz ticks. The 9-bit extension
+                # gives the remaining ticks of the 27 MHz transport clock.
+                pcr = int.from_bytes(packet[6:12], "big")
+                clocks.append((offset, (pcr >> 15) * 300 + (pcr & 0x1FF)))
+
+        self.assertGreater(len(clocks), 1)
+        first_offset, first_clock = clocks[0]
+        self.assertGreater(clocks[-1][1] - first_clock, 11 * 27_000_000)
+        for offset, clock in clocks[1:]:
+            self.assertEqual((offset - first_offset) * 8 * 27_000_000, (clock - first_clock) * 256_000)
 
     def test_mpeg_audio_adu_payload_uses_independent_constant_size_frames(self):
         data = (self.output / MP3_ADU).read_bytes()

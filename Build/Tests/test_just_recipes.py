@@ -45,8 +45,11 @@ class JustRecipesTests(unittest.TestCase):
         return environment
 
     def just(self, *args, cwd=None, env=None, python=None):
+        return self.just_cli("--set", "python", str(python or self.python), *args, cwd=cwd, env=env)
+
+    def just_cli(self, *args, cwd=None, env=None):
         return subprocess.run(
-            ["just", "--set", "python", str(python or self.python), *args],
+            ["just", *args],
             cwd=cwd or self.root,
             env=self.environment(env),
             text=True,
@@ -165,11 +168,12 @@ class JustRecipesTests(unittest.TestCase):
 
     def test_default_help_and_builtin_discovery(self):
         self.assertEqual(self.records(self.just())[0]["args"], ["Build/commands.py", "help", "--"])
-        listing = self.just("--list")
+        # Built-in discovery rejects recipe variable overrides such as --set python.
+        listing = self.just_cli("--list")
         self.assertEqual(listing.returncode, 0, listing.stderr)
         for name in commands.COMMANDS:
             self.assertIn(f"    {name} ", listing.stdout)
-        usage = self.just("--usage", "test")
+        usage = self.just_cli("--usage", "test")
         self.assertEqual(usage.returncode, 0, usage.stderr)
         for option in (*commands.COMMANDS["test"].options, "JSON"):
             self.assertIn(commands.flag(option), usage.stdout)
