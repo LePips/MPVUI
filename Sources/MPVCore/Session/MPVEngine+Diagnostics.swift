@@ -67,11 +67,12 @@ package extension MPVSession {
         }
 
         let message = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
-        let prefix = message.prefix.map { String(cString: $0) } ?? "mpv"
-        let carriesNativeDiagnostics = prefix == "ffmpeg/video" || (videoOutput == .sampleBuffer && prefix == "vo/avfoundation")
-
-        // Internal capability logs remain subscribed even with public logging
-        // disabled. Unrelated messages need neither a payload copy nor parsing.
+        // Check borrowed bytes before allocating Swift strings. Even the two
+        // diagnostic sources emit ordinary messages without a capability marker.
+        let diagnosticSource = message.prefix.map {
+            strcmp($0, "ffmpeg/video") == 0 || (videoOutput == .sampleBuffer && strcmp($0, "vo/avfoundation") == 0)
+        } ?? false
+        let carriesNativeDiagnostics = diagnosticSource && message.text.map { strstr($0, "MPVUI_") != nil } == true
         guard configuration.logLevel != .none || carriesNativeDiagnostics else {
             return
         }
@@ -86,10 +87,14 @@ package extension MPVSession {
 
         // Copy before retiring a rejected native handle invalidates event data.
         let log = MPVLogMessage(
-            prefix: prefix,
+            prefix: message.prefix.map { String(cString: $0) } ?? "mpv",
             level: level,
             message: message.text.map { String(cString: $0) } ?? ""
         )
+
+        // Ignored native logs can interleave related reconfiguration events.
+        // Only a log that reaches a consumer needs an ordering boundary.
+        flushPropertySnapshots()
 
         guard carriesNativeDiagnostics else {
             publish(.log(log))
@@ -263,10 +268,14 @@ package extension MPVSession {
 
         // Filter-output cadence is a decoded cadence estimate only if the filter
         // chain has no configured processing capable of changing timestamps.
-        let filters = getNode("vf")?.arrayValue
-
-        result.estimatedDecodedFramesPerSecond = configuration.deinterlace.mode == .disabled && filters?.isEmpty == true
-            ? result.estimatedFilterFramesPerSecond : nil
+        if let cadence = result.estimatedFilterFramesPerSecond,
+           configuration.deinterlace.mode == .disabled,
+           getNode("vf")?.arrayValue?.isEmpty == true
+        {
+            result.estimatedDecodedFramesPerSecond = cadence
+        } else {
+            result.estimatedDecodedFramesPerSecond = nil
+        }
 
         if renderingOptionsDirty, let resolution = renderingResolution {
             var effective: [String: String] = [:]
@@ -321,6 +330,12 @@ package extension MPVSession {
 
     func decoderDiagnostics(hardwareDecoder: String?) -> MPVPlaybackDiagnostics.Decoder {
         let codec = getString("video-format")
+
+        // Headless audio has no decoder pixel format or renderer interop.
+        // Keep querying while either the decoder or output is transitioning.
+        guard codec != nil || hardwareDecoder != nil || renderTarget != nil || latestSnapshot.nativeVideoOutput != nil else {
+            return .init()
+        }
 
         return MPVPlaybackDiagnosticsParser.decoder(
             codec: codec,

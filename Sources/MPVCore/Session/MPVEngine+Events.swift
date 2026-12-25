@@ -7,7 +7,9 @@ package extension MPVSession {
 
     private enum PropertySnapshot {
 
+        case audio
         case buffer
+        case tracks
         case media
     }
 
@@ -21,13 +23,13 @@ package extension MPVSession {
         "seekable",
         "duration",
         "time-pos",
-        "cache-buffering-state",
-        "demuxer-cache-duration",
+        // Cache updates invalidate the whole map. Track selection and A/V
+        // reconfiguration invalidate track-list together with its aliases.
         "demuxer-cache-state",
+        // Decoder transitions flush earlier snapshots. Observe them before
+        // the related track and video invalidations so those share one read.
+        "hwdec-current",
         "track-list",
-        "current-tracks/audio/id",
-        "current-tracks/video/id",
-        "current-tracks/sub/id",
         "media-title",
         "metadata",
         "chapter-list",
@@ -36,11 +38,6 @@ package extension MPVSession {
         "video-params",
         "video-dec-params",
         "video-target-params",
-        "audio-params",
-        "video-codec",
-        "video-format",
-        "audio-codec-name",
-        "hwdec-current",
         "file-format",
         "file-size",
         "estimated-vf-fps",
@@ -75,11 +72,11 @@ package extension MPVSession {
             let format: mpv_format = switch property {
             case "hwdec-current":
                 MPV_FORMAT_STRING
-            case "idle-active", "paused-for-cache", "audio-output-waiting":
+            case "idle-active", "paused-for-cache", "audio-output-waiting", "seekable":
                 MPV_FORMAT_FLAG
-            case "cache-buffering-state", "chapter":
+            case "chapter":
                 MPV_FORMAT_INT64
-            case "time-pos", "duration", "estimated-vf-fps", "container-fps", "demuxer-cache-duration":
+            case "time-pos", "duration", "estimated-vf-fps", "container-fps":
                 // Scalar observations suppress notifications for unchanged
                 // values. Position events also carry the value into Swift.
                 MPV_FORMAT_DOUBLE
@@ -144,8 +141,8 @@ package extension MPVSession {
 
     // A single native update invalidates several properties backed by the same
     // snapshot. Read that snapshot once per burst, before leaving the drain.
-    // Only property-derived snapshots are replaceable; lifecycle and command
-    // events remain ordered and flush pending work before changing state.
+    // Reconfiguration and property events invalidate the same snapshots.
+    // Lifecycle and command events flush pending work before changing state.
     func coalescingPropertySnapshots(_ body: () -> Void) {
         dispatchPrecondition(condition: .onQueue(queue))
         precondition(!isCoalescingPropertySnapshots)
@@ -164,8 +161,15 @@ package extension MPVSession {
     func handleEvent(_ event: mpv_event) {
         dispatchPrecondition(condition: .onQueue(queue))
 
-        if event.event_id != MPV_EVENT_PROPERTY_CHANGE {
+        switch event.event_id {
+        case MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_VIDEO_RECONFIG, MPV_EVENT_AUDIO_RECONFIG, MPV_EVENT_LOG_MESSAGE:
+            break
+        default:
+            let eventHandle = handle
             flushPropertySnapshots()
+            // A failed HLS rollback can retire the client while flushing a
+            // cache update. Its borrowed event payload is no longer valid.
+            guard handle == eventHandle else { return }
         }
 
         if event.event_id != MPV_EVENT_NONE {
@@ -182,7 +186,11 @@ package extension MPVSession {
 
             if isRequestedPlaylistEntryActive, getFlag("playback-abort") != true {
                 pendingPreloadHookID = hook.id
-                refreshMediaInformation()
+                // Only surface discovery and display matching need metadata
+                // before mpv selects tracks and starts the decoders.
+                if renderTarget == nil || isWaitingForDisplayPreparation {
+                    refreshMediaInformation()
+                }
                 continuePreloadIfPossible()
             } else {
                 // A replacement or stop can overtake delivery of this hook.
@@ -278,6 +286,7 @@ package extension MPVSession {
                 return
             }
 
+            restoreSeekOffsetAfterStartup()
             clearTextSubtitleSnapshot()
             isWaitingForAudioOutput = false
             if hasPlaybackStarted {
@@ -294,6 +303,7 @@ package extension MPVSession {
                 return
             }
 
+            restoreSeekOffsetAfterStartup()
             let now = DispatchTime.now().uptimeNanoseconds
             let isFirstRestart = requestedLoadUptime != nil
 
@@ -320,7 +330,6 @@ package extension MPVSession {
                 bufferingPhase = .seekRefill
             }
             refreshBufferWaits()
-            completeBufferingIfReady()
 
             if checkAndroidVideoPresentation() {
                 return
@@ -375,9 +384,13 @@ package extension MPVSession {
                 return
             }
 
-            refreshMediaInformation()
+            if !isLoading {
+                refreshPropertySnapshot(.tracks)
+            }
 
             if event.event_id == MPV_EVENT_AUDIO_RECONFIG {
+                // Audio diagnostics carry a snapshot of the new track selection.
+                flushPropertySnapshots()
                 refreshAudioDiagnostics()
                 if hasPlaybackStarted {
                     cancelAudioStartupObservation()
@@ -422,11 +435,15 @@ package extension MPVSession {
 
             lifecycleDiagnostics.engineActivity.propertyChangeEvents[propertyName, default: 0] &+= 1
 
-            let needsValue = propertyName == "time-pos" || propertyName == "paused-for-cache" || propertyName == "sub-text-snapshot"
-                || propertyName == "hwdec-current" || propertyName == "audio-output-waiting"
-                || ["duration", "chapter", "estimated-vf-fps", "container-fps"].contains(propertyName)
-
-            let copiedNode = needsValue ? MPVNodeValue(copying: property) : nil
+            let copiedNode: MPVNodeValue? = switch propertyName {
+            case "time-pos", "paused-for-cache", "hwdec-current", "audio-output-waiting",
+                 "duration", "chapter", "estimated-vf-fps", "container-fps":
+                MPVNodeValue(copying: property)
+            case "sub-text-snapshot" where isTextSubtitleInterceptionEnabled && !isSeeking:
+                MPVNodeValue(copying: property)
+            default:
+                nil
+            }
             handlePropertyChange(propertyName, copiedNode: copiedNode)
 
         case MPV_EVENT_END_FILE:
@@ -485,6 +502,7 @@ package extension MPVSession {
         videoToolboxSessionUsesHardware = nil
         lastContainerFramesPerSecond = nil
         lastEstimatedFramesPerSecond = nil
+        seekOffsetAfterStartup = nil
         lastPublishedPaused = nil
         renderingOptionsDirty = true
         publish(.chapter(nil))
@@ -503,33 +521,48 @@ package extension MPVSession {
         releasePendingPreload()
     }
 
-    private func refreshPropertySnapshot(_ snapshot: PropertySnapshot) {
-        if isCoalescingPropertySnapshots {
-            switch snapshot {
-            case .buffer: pendingBufferSnapshot = true
-            case .media: pendingMediaSnapshot = true
-            }
-        } else {
-            switch snapshot {
-            case .buffer: refreshBuffer()
-            case .media: refreshMediaInformation()
-            }
-        }
-    }
-
-    private func flushPropertySnapshots() {
+    internal func flushPropertySnapshots() {
+        let audio = pendingAudioSnapshot
         let buffer = pendingBufferSnapshot
         let media = pendingMediaSnapshot
+        let container = pendingContainerSnapshot
 
+        pendingAudioSnapshot = false
         pendingBufferSnapshot = false
         pendingMediaSnapshot = false
+        pendingContainerSnapshot = false
 
+        if audio {
+            refreshAudioState()
+        }
         if buffer {
             refreshBuffer()
         }
 
-        if media {
-            refreshMediaInformation()
+        // FILE_LOADED takes a complete snapshot after track selection.
+        // A held discovery hook can still receive live selection changes.
+        if media, !isLoading || pendingPreloadHookID != nil {
+            refreshMediaInformation(reuseContainer: isFileLoaded && !container)
+        }
+    }
+
+    private func refreshPropertySnapshot(_ snapshot: PropertySnapshot) {
+        if isCoalescingPropertySnapshots {
+            switch snapshot {
+            case .audio: pendingAudioSnapshot = true
+            case .buffer: pendingBufferSnapshot = true
+            case .tracks: pendingMediaSnapshot = true
+            case .media:
+                pendingMediaSnapshot = true
+                pendingContainerSnapshot = true
+            }
+        } else {
+            switch snapshot {
+            case .audio: refreshAudioState()
+            case .buffer: refreshBuffer()
+            case .tracks: refreshMediaInformation(reuseContainer: isFileLoaded)
+            case .media: refreshMediaInformation()
+            }
         }
     }
 
@@ -567,7 +600,8 @@ package extension MPVSession {
 
         case "paused-for-cache":
             let pausedForCache = copiedNode?.boolValue ?? getFlag(name) ?? isPausedForCache
-            completeBufferingIfReady()
+            // The queued notification may predate a seek. Confirm the live flag before ending its refill.
+            completeBufferingIfReady(pausedForCache: getFlag("paused-for-cache"))
             guard pausedForCache != isPausedForCache else { return }
 
             flushPropertySnapshots()
@@ -595,11 +629,13 @@ package extension MPVSession {
         case "chapter":
             publish(.chapter(copiedNode?.integerValue.flatMap { $0 >= 0 ? Int($0) : nil }))
 
-        case "cache-buffering-state", "demuxer-cache-duration", "demuxer-cache-state":
+        case "demuxer-cache-state":
             refreshPropertySnapshot(.buffer)
 
         case "volume", "mute", "speed":
-            refreshAudioState()
+            // Keep untyped invalidations so even a raw command reversing a
+            // just-published setting reconciles the complete audio state.
+            refreshPropertySnapshot(.audio)
 
         case "estimated-vf-fps", "container-fps":
             let previous = lastEstimatedFramesPerSecond ?? lastContainerFramesPerSecond
@@ -627,15 +663,18 @@ package extension MPVSession {
             }
 
             refreshDecoderDiagnostics(hardwareDecoder: selectedDecoder)
+            refreshPropertySnapshot(.tracks)
+
+        case "media-title", "metadata", "chapter-list", "file-format", "file-size":
             refreshPropertySnapshot(.media)
 
-        case "track-list", "current-tracks/audio/id", "current-tracks/video/id",
-             "current-tracks/sub/id", "media-title", "metadata", "chapter-list",
-             "video-out-params", "video-params", "video-dec-params", "video-target-params",
-             "audio-params", "video-codec", "video-format",
-             "audio-codec-name", "file-format", "file-size":
-            refreshPropertySnapshot(.media)
-            if name == "track-list" || name == "current-tracks/sub/id" {
+        case "track-list", "video-out-params", "video-params", "video-dec-params", "video-target-params":
+            refreshPropertySnapshot(.tracks)
+            // Track changes can share the drain's snapshot unless a consumer
+            // needs the new selection before the next property or cache update.
+            if name == "track-list",
+               isTextSubtitleInterceptionEnabled || videoOutput == .nativeSurface || configuration.cache.adaptsHLSBitrate
+            {
                 flushPropertySnapshots()
                 refreshTextSubtitleSnapshot()
                 checkAndroidVideoPresentation()

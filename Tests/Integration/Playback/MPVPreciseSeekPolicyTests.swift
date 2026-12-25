@@ -7,6 +7,35 @@ import Testing
 @MainActor
 struct MPVPreciseSeekPolicyTests {
 
+    @Test(arguments: [0.25, 1.0, 2.0])
+    func `paused transport streams retain the initial seek across fresh decoders`(seconds: Double) async throws {
+        let media = try TestPaths.testMedia("video-h264-long-gop.ts")
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null", "sid": "no"],
+            automaticallyPlays: false,
+            hardwareDecoding: .disabled,
+            hdrPolicy: .disabled,
+            logLevel: .none,
+            sdrOutput: .compatibility8Bit,
+            videoOutput: .metal
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        player.load(media, playAutomatically: false, startTime: .seconds(seconds))
+        try await eventually("the first frame is ready") {
+            if let error = player.lastError {
+                throw error
+            }
+            return player.isPlaybackReady && player.hasVideoFrame
+        }
+
+        // Missing the initial keyframe would land on the next one at ten seconds.
+        #expect(player.state == .paused && player.isPaused && player.isSeekable)
+        #expect(abs(player.position.seconds - seconds) < 0.15, "Landed at \(player.position)")
+        let result = try await player.seekAndWait(to: .seconds(10.25))
+        #expect(abs(result.position.seconds - 10.25) < 0.15)
+    }
+
     @Test
     func `only transport demuxers need earlier packets`() {
         for format in ["mpegts", "mpegtsraw", "hls", "hls,applehttp"] {

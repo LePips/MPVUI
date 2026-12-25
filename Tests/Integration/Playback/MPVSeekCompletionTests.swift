@@ -113,6 +113,35 @@ struct MPVSeekCompletionTests {
     }
 
     @Test
+    func `identical pending seeks reuse one native restart but settled seeks stay explicit`() async throws {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null", "vid": "no"], automaticallyPlays: false)) { _ in }
+        defer { engine.close() }
+        engine.load(TestPaths.multitrackMedia, playAutomatically: false, startTime: nil, generation: 3)
+        try await eventually("paused audio is ready") { engine.snapshot.isPlaybackReady }
+
+        let target = Duration.seconds(2)
+        let baseline = try engine.queue.sync {
+            let count = engine.lifecycleDiagnostics.seekCommands
+            // Every request reaches the session before it drains the native restart.
+            for _ in 0 ..< 16 {
+                try #require(engine.requestSeek(.absolute(target), precision: .exact))
+            }
+            #expect(engine.seeks.queued == nil)
+            return count
+        }
+        try await eventually("the original native command settles") {
+            engine.queue.sync {
+                engine.seeks.inFlight == nil && engine.seeks.queued == nil && abs(engine.lastPosition.seconds - 2) < 0.1
+            }
+        }
+        try engine.queue.sync {
+            #expect(engine.lifecycleDiagnostics.seekCommands == baseline + 1)
+            try #require(engine.requestSeek(.absolute(target), precision: .exact))
+            #expect(engine.lifecycleDiagnostics.seekCommands == baseline + 2)
+        }
+    }
+
+    @Test
     func `keyframe seeks report the decoded destination across a long GOP`() async throws {
         let fixture = PlaybackFixture()
         defer { fixture.close() }
@@ -371,7 +400,11 @@ struct MPVSeekCompletionTests {
         }
         #expect(!session.snapshot.isSeekable)
         if !duringLoad {
-            session.seek(to: target)
+            try session.queue.sync {
+                let before = session.lifecycleDiagnostics.engineActivity.propertyReads
+                try #require(session.requestSeek(.absolute(target), precision: .exact))
+                #expect(session.lifecycleDiagnostics.engineActivity.propertyReads - before == 1)
+            }
         }
         try await eventually("the paused pipe moves within the cached range") {
             abs(session.snapshot.position.seconds - target.seconds) < 0.05

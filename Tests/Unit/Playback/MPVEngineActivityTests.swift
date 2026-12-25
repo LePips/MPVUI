@@ -77,6 +77,27 @@ struct MPVEngineActivityTests {
     }
 
     @Test
+    func `headless diagnostics skip video details until an output is present`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+
+            let before = engine.lifecycleDiagnostics.engineActivity.propertyReads
+            #expect(engine.decoderDiagnostics(hardwareDecoder: nil) == .init())
+            let headless = engine.lifecycleDiagnostics.engineActivity.propertyReads
+            #expect(headless - before == 1)
+
+            engine.latestSnapshot.nativeVideoOutput = "gpu"
+            _ = engine.decoderDiagnostics(hardwareDecoder: nil)
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads - headless == 3)
+        }
+    }
+
+    @Test
     func `total cache bytes distinguish unavailable data and normalize native values`() {
         #expect(MPVBufferStatus.empty.totalBytes == nil)
         #expect(MPVBufferStatus(bytesAhead: 10, totalBytes: 100).totalBytes == 100)
@@ -243,6 +264,168 @@ struct MPVEngineActivityTests {
     }
 
     @Test
+    func `one audio snapshot reconciles all controls before the next state transition`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.playbackRequestIsActive = true
+            engine.desiredProperties["volume"] = "37"
+            engine.desiredProperties["mute"] = "yes"
+            engine.desiredProperties["speed"] = "1.25"
+            engine.coalescingPropertySnapshots {
+                for name in ["mute", "volume", "speed", "volume"] {
+                    sendProperty(name, to: engine)
+                }
+                #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads == 0)
+                var event = mpv_event()
+                event.event_id = MPV_EVENT_SEEK
+                engine.handleEvent(event)
+                #expect(engine.latestSnapshot.volume == 37 && engine.latestSnapshot.isMuted)
+                #expect(engine.latestSnapshot.playbackRate == 1.25)
+            }
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads == 3)
+        }
+    }
+
+    @Test
+    func `startup defers media invalidations until track selection but keeps held discovery live`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isLoading = true
+            var event = mpv_event()
+
+            engine.coalescingPropertySnapshots {
+                sendProperty("track-list", to: engine)
+                event.event_id = MPV_EVENT_AUDIO_RECONFIG
+                engine.handleEvent(event)
+                sendProperty("video-params", to: engine)
+                event.event_id = MPV_EVENT_VIDEO_RECONFIG
+                engine.handleEvent(event)
+                sendProperty("demuxer-cache-state", to: engine)
+            }
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 0)
+            #expect(engine.lifecycleDiagnostics.engineActivity.bufferSnapshots == 1)
+
+            engine.pendingPreloadHookID = 7
+            engine.coalescingPropertySnapshots {
+                sendProperty("track-list", to: engine)
+            }
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 1)
+
+            engine.pendingPreloadHookID = nil
+            engine.coalescingPropertySnapshots {
+                sendProperty("metadata", to: engine)
+                event.event_id = MPV_EVENT_FILE_LOADED
+                engine.handleEvent(event)
+            }
+            #expect(engine.isFileLoaded)
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 2)
+            event.event_id = MPV_EVENT_VIDEO_RECONFIG
+            engine.handleEvent(event)
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 3)
+        }
+    }
+
+    @Test
+    func `reconfiguration shares a track refresh and keeps container metadata until invalidated`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            let original = MPVMediaInformation(
+                title: "Part one",
+                container: "mkv",
+                fileSize: 123,
+                metadata: ["artist": "Quartet"],
+                chapters: [.init(id: 0, startTime: .zero)],
+                tracks: [.init(id: 1, type: .audio)]
+            )
+            engine.latestSnapshot.mediaInformation = original
+            var event = mpv_event()
+            engine.coalescingPropertySnapshots {
+                event.event_id = MPV_EVENT_VIDEO_RECONFIG
+                engine.handleEvent(event)
+                sendProperty("track-list", to: engine)
+                engine.handleEvent(event)
+                #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 0)
+                event.event_id = MPV_EVENT_AUDIO_RECONFIG
+                engine.handleEvent(event)
+                #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 1)
+            }
+
+            let media = engine.latestSnapshot.mediaInformation
+            #expect(media.title == original.title && media.container == original.container)
+            #expect(media.fileSize == original.fileSize)
+            #expect(media.metadata == original.metadata && media.chapters == original.chapters)
+            #expect(media.tracks.isEmpty)
+
+            let before = engine.lifecycleDiagnostics.engineActivity.propertyReads
+            engine.coalescingPropertySnapshots {
+                sendProperty("video-params", to: engine)
+            }
+            let narrow = engine.lifecycleDiagnostics.engineActivity.propertyReads - before
+            engine.coalescingPropertySnapshots {
+                sendProperty("track-list", to: engine)
+                sendProperty("metadata", to: engine)
+                sendProperty("video-out-params", to: engine)
+            }
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads - before == 2 * narrow + 5)
+            #expect(engine.latestSnapshot.mediaInformation.metadata.isEmpty)
+            #expect(engine.latestSnapshot.mediaInformation.title == nil)
+
+            engine.latestSnapshot.mediaInformation = original
+            engine.coalescingPropertySnapshots {
+                event.event_id = MPV_EVENT_VIDEO_RECONFIG
+                engine.handleEvent(event)
+                event.event_id = MPV_EVENT_SEEK
+                engine.handleEvent(event)
+                #expect(engine.latestSnapshot.mediaInformation.tracks.isEmpty)
+                #expect(engine.latestSnapshot.mediaInformation.title == original.title)
+            }
+        }
+    }
+
+    @Test
+    @MainActor
+    func `transport intent emits one pause update before each state change`() async throws {
+        var updates: [String] = []
+        let engine = MPVSession(configuration: .init()) { emission in
+            switch emission.update {
+            case let .paused(value): updates.append(value ? "pause" : "resume")
+            case .state(.paused): updates.append("paused")
+            case .state(.playing): updates.append("playing")
+            case .state(.stopped): updates.append("stopped")
+            default: break
+            }
+        }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.native.setProperty = { _, _, _ in 0 }
+            engine.isFileLoaded = true
+            engine.isIdle = false
+            engine.hasPlaybackStarted = true
+            engine.setPlayingImmediately(false)
+            engine.setPlayingImmediately(true)
+        }
+        engine.stop(generation: 1)
+        await engine.synchronizeUpdates()
+        #expect(updates == ["pause", "paused", "resume", "playing", "pause", "stopped"])
+    }
+
+    @Test
     func `cache and media property bursts rebuild each complete snapshot once`() {
         let engine = MPVSession(configuration: .init()) { _ in }
 
@@ -251,11 +434,19 @@ struct MPVEngineActivityTests {
 
             engine.coalescingPropertySnapshots {
                 for _ in 0 ..< 20 {
-                    for name in ["cache-buffering-state", "demuxer-cache-duration", "demuxer-cache-state"] {
-                        sendProperty(name, to: engine)
-                    }
-
-                    for name in ["metadata", "media-title", "video-params", "video-out-params"] {
+                    for name in [
+                        "demuxer-cache-state",
+                        "track-list",
+                        "file-format",
+                        "file-size",
+                        "chapter-list",
+                        "metadata",
+                        "media-title",
+                        "video-params",
+                        "video-dec-params",
+                        "video-target-params",
+                        "video-out-params"
+                    ] {
                         sendProperty(name, to: engine)
                     }
                 }
@@ -266,7 +457,7 @@ struct MPVEngineActivityTests {
 
             let activity = engine.lifecycleDiagnostics.engineActivity
 
-            #expect(activity.nativeEvents == 140)
+            #expect(activity.nativeEvents == 220)
             #expect(activity.bufferSnapshots == 1)
             #expect(activity.mediaSnapshots == 1)
             #expect(activity.publishedUpdates == 3)
@@ -281,6 +472,76 @@ struct MPVEngineActivityTests {
 
             #expect(engine.lifecycleDiagnostics.engineActivity.bufferSnapshots == 2)
             #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == 2)
+        }
+    }
+
+    @Test
+    func `seeking skips reads for subtitle snapshots that cannot be displayed`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.isTextSubtitleInterceptionEnabled = true
+            engine.isSeeking = true
+            engine.refreshTextSubtitleSnapshot()
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads == 0)
+            engine.isSeeking = false
+            engine.refreshTextSubtitleSnapshot()
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads == 1)
+        }
+    }
+
+    @Test
+    @MainActor
+    func `semantic subtitle clears carry the refreshed track list`() async {
+        var trackCountsAtClear: [Int] = []
+        let engine = MPVSession(configuration: .init()) { emission in
+            if case let .textSubtitles(snapshot) = emission.update, snapshot.isEmpty {
+                trackCountsAtClear.append(emission.snapshot.mediaInformation.tracks.count)
+            }
+        }
+
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isTextSubtitleInterceptionEnabled = true
+            engine.lastTextSubtitleSnapshot = TextSubtitleSnapshot(regions: [.init(text: "previous cue")])
+            engine.latestSnapshot.mediaInformation = .init(tracks: [.init(id: 1, type: .subtitle, isSelected: true)])
+
+            engine.coalescingPropertySnapshots {
+                sendProperty("track-list", to: engine)
+                #expect(engine.lastTextSubtitleSnapshot.isEmpty)
+            }
+        }
+
+        await engine.synchronizeUpdates()
+        #expect(trackCountsAtClear == [0])
+    }
+
+    @Test
+    func `Android native presentation checks see refreshed tracks during a burst`() {
+        let engine = MPVSession(settings: .init(videoOutput: .nativeSurface), platform: .init()) { _ in }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
+            engine.renderTarget = .init(
+                layerAddress: 1,
+                layerOwner: NSObject(),
+                drawableWidth: 100,
+                drawableHeight: 100,
+                usesExtendedDynamicRange: false,
+                displaySupportsExtendedDynamicRange: false,
+                outputHeadroom: 1
+            )
+            // Checking this stale unselected video before refreshing would report a decoder failure.
+            engine.latestSnapshot.mediaInformation = .init(tracks: [.init(id: 1, type: .video)])
+            engine.coalescingPropertySnapshots {
+                sendProperty("track-list", to: engine)
+                #expect(engine.latestSnapshot.mediaInformation.tracks.isEmpty)
+                #expect(engine.fatalPlaybackError == nil)
+            }
         }
     }
 

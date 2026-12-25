@@ -9,7 +9,7 @@ import Testing
 struct MPVBufferObservationTests {
 
     @Test
-    func `typed cache observations retain native progress duration and resume state`() async throws {
+    func `cache snapshots match native progress duration and resume state`() async throws {
         var buffers: [MPVBufferStatus] = []
 
         let engine = MPVSession(configuration: .init()) { emission in
@@ -52,21 +52,22 @@ struct MPVBufferObservationTests {
             engine.handle = handle
             engine.playbackRequestIsActive = true
             try engine.observeProperties()
+            // Observe the aliases only as a reference. The engine must report
+            // their values from cache invalidations without receiving these events.
+            let progressID: UInt64 = 1000
+            let durationID: UInt64 = 1001
+            try #require(mpv_observe_property(handle, progressID, "cache-buffering-state", MPV_FORMAT_INT64) >= 0)
+            try #require(mpv_observe_property(handle, durationID, "demuxer-cache-duration", MPV_FORMAT_DOUBLE) >= 0)
             try #require(engine.runCommand(["loadfile", TestPaths.baselineMedia.path, "replace"]) >= 0)
 
-            let expected: [String: mpv_format] = [
-                "paused-for-cache": MPV_FORMAT_FLAG,
-                "cache-buffering-state": MPV_FORMAT_INT64,
-                "demuxer-cache-duration": MPV_FORMAT_DOUBLE,
-            ]
-
-            var observed: Set<String> = []
+            var sawCacheInvalidation = false
+            var nativeDuration: Double?
             var sawFullProgress = false
             var sawResumedCache = false
             let deadline = Date().addingTimeInterval(5)
 
             engine.coalescingPropertySnapshots {
-                while observed.count < expected.count || !sawFullProgress || !sawResumedCache, Date() < deadline {
+                while !sawCacheInvalidation || !sawFullProgress || !sawResumedCache || nativeDuration == nil, Date() < deadline {
                     guard let event = mpv_wait_event(handle, 0.02)?.pointee else {
                         continue
                     }
@@ -74,24 +75,24 @@ struct MPVBufferObservationTests {
                     if event.event_id == MPV_EVENT_PROPERTY_CHANGE, let data = event.data {
                         let property = data.assumingMemoryBound(to: mpv_event_property.self).pointee
 
-                        if let name = property.name.map({ String(cString: $0) }),
-                           let format = expected[name],
-                           property.format == format,
-                           let value = property.data
+                        if event.reply_userdata == progressID {
+                            sawFullProgress = MPVNodeValue(copying: property)?.integerValue == 100
+                            continue
+                        }
+                        if event.reply_userdata == durationID {
+                            nativeDuration = MPVNodeValue(copying: property)?.doubleValue
+                            continue
+                        }
+                        let name = property.name.map { String(cString: $0) }
+                        if name == "demuxer-cache-state" {
+                            sawCacheInvalidation = true
+                        }
+                        if name == "paused-for-cache", property.format == MPV_FORMAT_FLAG,
+                           MPVNodeValue(copying: property)?.boolValue == false
                         {
-                            observed.insert(name)
-
-                            if name == "cache-buffering-state" {
-                                sawFullProgress = value.assumingMemoryBound(to: Int64.self).pointee == 100
-                            }
-
-                            if name == "paused-for-cache", value.assumingMemoryBound(to: Int32.self).pointee == 0 {
-                                sawResumedCache = true
-
-                                // Model a preceding buffering state to prove the
-                                // native FLAG payload drives the resume transition.
-                                engine.isPausedForCache = true
-                            }
+                            sawResumedCache = true
+                            // Model a preceding cache wait so the native flag must clear it.
+                            engine.isPausedForCache = true
                         }
                     }
 
@@ -99,9 +100,13 @@ struct MPVBufferObservationTests {
                 }
             }
 
-            #expect(observed == Set(expected.keys))
+            #expect(sawCacheInvalidation && nativeDuration != nil)
             #expect(sawFullProgress && sawResumedCache)
             #expect(!engine.isPausedForCache)
+            // The paused demuxer can continue filling between observations.
+            let duration = try #require(nativeDuration.flatMap(Duration.init(mpvSeconds:)))
+            #expect(engine.latestSnapshot.buffer.bufferedDurationAhead >= duration)
+            #expect(engine.latestSnapshot.buffer.progress == 1)
         }
 
         try await eventually("native cache snapshot reaches the main actor") {

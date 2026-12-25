@@ -160,8 +160,14 @@ enum MPVCachePerformanceWorkloads {
             try #require(engine.getFlag("paused-for-cache") == false)
             try #require(engine.getDouble("cache-pause-wait") == recovery.seconds)
             try #require(engine.getFlag("cache-pause-initial") == true)
-            let ranges = MPVSession.parseSeekableRanges(engine.getNode("demuxer-cache-state")?.mapValue?["seekable-ranges"])
-            try #require(!ranges.contains { $0.contains(.seconds(30)) }, "Seek target must be outside the initial packet cache.")
+            let hasTarget = cache?["seekable-ranges"]?.arrayValue?.contains { range in
+                guard let map = range.mapValue,
+                      let start = map["start"]?.doubleValue,
+                      let end = map["end"]?.doubleValue else { return false }
+
+                return start <= 30 && 30 <= end
+            } ?? false
+            try #require(!hasTarget, "Seek target must be outside the initial packet cache.")
             return try #require(cache?["cache-duration"]?.doubleValue)
         }
 

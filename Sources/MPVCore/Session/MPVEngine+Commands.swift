@@ -460,6 +460,12 @@ package extension MPVSession {
     }
 
     func getNode(_ name: String) -> MPVNodeValue? {
+        withNode(name) { MPVNodeValue(copying: $0) }
+    }
+
+    // The property and all of its child pointers are borrowed only for the
+    // duration of read. Return owned values before freeing the native tree.
+    internal func withNode<Result>(_ name: String, _ read: (mpv_node) -> Result) -> Result? {
         guard let handle else { return nil }
 
         lifecycleDiagnostics.engineActivity.propertyReads &+= 1
@@ -469,7 +475,7 @@ package extension MPVSession {
 
         defer { mpv_free_node_contents(&node) }
 
-        return MPVNodeValue(copying: node)
+        return read(node)
     }
 
     func check(_ status: Int32, context: String) throws(MPVPlayerError) {

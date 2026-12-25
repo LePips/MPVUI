@@ -54,20 +54,18 @@ package extension MPVSession {
         return nil
     }
 
-    static func parseSeekableRanges(_ node: MPVNodeValue?) -> [ClosedRange<Duration>] {
-        node?.arrayValue?.compactMap { value in
-            guard let range = value.mapValue,
-                  let start = range["start"]?.doubleValue.flatMap(Duration.init(mpvSeconds:)),
-                  let end = range["end"]?.doubleValue.flatMap(Duration.init(mpvSeconds:)),
-                  start <= end
-            else { return nil }
-
-            return start ... end
-        } ?? []
+    static func parseTracks(_ node: MPVNodeValue?, externalTracks: [ExternalTrack] = []) -> [MPVMediaTrack] {
+        parseTrackList(node?.arrayValue ?? [], externalTracks: externalTracks).tracks
     }
 
-    static func parseTracks(_ node: MPVNodeValue?, externalTracks: [ExternalTrack] = []) -> [MPVMediaTrack] {
-        node?.arrayValue?.compactMap { value in
+    static func parseTrackList(
+        _ values: [MPVNodeValue],
+        externalTracks: [ExternalTrack] = [],
+        reusing previous: [MPVMediaTrack] = []
+    ) -> (tracks: [MPVMediaTrack], video: MPVNodeValue?, audio: MPVNodeValue?) {
+        var video: MPVNodeValue?
+        var audio: MPVNodeValue?
+        let tracks = values.compactMap(reusing: previous) { value in
             guard let track = value.mapValue,
                   let id = track["id"]?.integerValue,
                   let rawType = track["type"]?.stringValue
@@ -88,7 +86,19 @@ package extension MPVSession {
                 return nil
             }
 
-            let subtitleRole: MPVSubtitleRole? = switch track["main-selection"]?.integerValue {
+            let selected = track["selected"]?.boolValue ?? false
+            let selection = track["main-selection"]?.integerValue
+            // mpv's current-tracks uses the main selection, falling back to the
+            // first selected input for a lavfi graph without a main track.
+            if selected {
+                if type == .video, selection == 0 || video == nil {
+                    video = value
+                } else if type == .audio, selection == 0 || audio == nil {
+                    audio = value
+                }
+            }
+
+            let subtitleRole: MPVSubtitleRole? = switch selection {
             case 0:
                 .primary
             case 1:
@@ -98,9 +108,9 @@ package extension MPVSession {
             }
 
             let path = track["external-filename"]?.stringValue
-            let external = externalTracks.first {
-                $0.type == type && path == mpvPath(for: $0.url)
-            }?.descriptor
+            let external = path.flatMap { path in
+                externalTracks.first { $0.type == type && path == mpvPath(for: $0.url) }?.descriptor
+            }
             let externalURL = path.flatMap { value in
                 value.hasPrefix("/") ? URL(fileURLWithPath: value) : URL(string: value)
             }
@@ -111,7 +121,7 @@ package extension MPVSession {
                 title: external?.title ?? track["title"]?.stringValue,
                 language: external?.language ?? track["lang"]?.stringValue,
                 codec: track["codec"]?.stringValue,
-                isSelected: track["selected"]?.boolValue ?? false,
+                isSelected: selected,
                 subtitleRole: subtitleRole,
                 isDefault: track["default"]?.boolValue ?? false,
                 isForced: track["forced"]?.boolValue ?? false,
@@ -126,7 +136,9 @@ package extension MPVSession {
                 isStillImage: track["albumart"]?.boolValue == true || track["image"]?.boolValue == true,
                 hlsBitrate: track["hls-bitrate"]?.integerValue
             )
-        } ?? []
+        }
+
+        return (tracks, video, audio)
     }
 
     static func parseChapters(_ node: MPVNodeValue?) -> [MPVChapter] {
@@ -178,15 +190,16 @@ package extension MPVSession {
     }
 
     func refreshBufferWaits() {
-        isPausedForCache = getFlag("paused-for-cache") ?? isPausedForCache
+        let pausedForCache = getFlag("paused-for-cache")
+        isPausedForCache = pausedForCache ?? isPausedForCache
         #if canImport(Darwin)
         isWaitingForAudioOutput = getFlag("audio-output-waiting") ?? false
         #endif
+        completeBufferingIfReady(pausedForCache: pausedForCache)
     }
 
     func refreshAll() {
         refreshBufferWaits()
-        completeBufferingIfReady()
         refreshTiming()
         refreshBuffer()
         refreshAudioState()
@@ -284,29 +297,24 @@ package extension MPVSession {
     func refreshBuffer() {
         lifecycleDiagnostics.engineActivity.bufferSnapshots &+= 1
 
-        let cache = getNode("demuxer-cache-state")?.mapValue ?? [:]
-        let ranges = Self.parseSeekableRanges(cache["seekable-ranges"])
+        let cache = withNode("demuxer-cache-state") {
+            MPVDemuxCache($0, reusing: latestSnapshot.buffer.seekableRanges)
+        }
 
         let resumeProgress = Double(getInt64("cache-buffering-state") ?? 0) / 100
 
-        publish(
-            .buffer(
-                MPVBufferStatus(
-                    waitReasons: bufferWaitReasons,
-                    progress: resumeProgress,
-                    bufferedDurationAhead: (cache["cache-duration"]?.doubleValue
-                        ?? getDouble("demuxer-cache-duration")).flatMap(Duration.init(mpvSeconds:))
-                        ?? .zero,
-                    bufferedEnd: cache["cache-end"]?.doubleValue.flatMap(
-                        Duration.init(mpvSeconds:)
-                    ),
-                    bytesAhead: cache["fw-bytes"]?.integerValue ?? 0,
-                    totalBytes: cache["total-bytes"]?.integerValue,
-                    inputRate: cache["raw-input-rate"]?.integerValue ?? 0,
-                    seekableRanges: ranges
-                )
-            )
+        let buffer = MPVBufferStatus(
+            waitReasons: bufferWaitReasons,
+            progress: resumeProgress,
+            bufferedDurationAhead: (cache?.duration ?? getDouble("demuxer-cache-duration"))
+                .flatMap(Duration.init(mpvSeconds:)) ?? .zero,
+            bufferedEnd: cache?.end,
+            bytesAhead: cache?.bytesAhead ?? 0,
+            totalBytes: cache?.totalBytes,
+            inputRate: cache?.inputRate ?? 0,
+            seekableRanges: cache?.seekableRanges ?? []
         )
+        publish(.buffer(buffer))
         if lastState == .playing, !isPaused, !isSeeking, !isPlaybackHeldForDisplay, bufferWaitReasons.isEmpty {
             updateReadAhead(state: .playing, sample: latestSnapshot.buffer)
             updateHLSRendition(state: .playing, newCacheStall: false)
@@ -376,23 +384,33 @@ package extension MPVSession {
         )
     }
 
-    func refreshMediaInformation() {
+    func refreshMediaInformation(reuseContainer: Bool = false) {
         latestSnapshot.nativeVideoOutput = getString("current-vo")
         lifecycleDiagnostics.engineActivity.mediaSnapshots &+= 1
 
-        let tracks = Self.parseTracks(getNode("track-list"), externalTracks: externalTracks)
+        // current-tracks and both codec aliases resolve to entries in this list.
+        // Query them separately only if the list itself was unavailable.
+        let list = getNode("track-list")?.arrayValue
+        let (tracks, video, audio) = Self.parseTrackList(
+            list ?? [],
+            externalTracks: externalTracks,
+            reusing: latestSnapshot.mediaInformation.tracks
+        )
 
         // Keep discovered tracks while a pending load waits for a surface.
         if isLoading, tracks.isEmpty {
             return
         }
 
-        let chapters = Self.parseChapters(getNode("chapter-list"))
-        let metadata = Self.parseMetadata(getNode("metadata"))
+        // Native track and output reconfigurations leave container fields
+        // alone. File loads and explicit metadata invalidations read them all.
+        let previous = latestSnapshot.mediaInformation
+        let chapters = reuseContainer ? previous.chapters : Self.parseChapters(getNode("chapter-list"))
+        let metadata = reuseContainer ? previous.metadata : Self.parseMetadata(getNode("metadata"))
 
         // Never merge stages: a filter can tone-map PQ to SDR, while native
         // display conversion and physical presentation may remain unobservable.
-        let track = getNode("current-tracks/video")
+        let track = list == nil ? getNode("current-tracks/video") : video
         let source = MPVVideoSignalParser.parse(getNode("video-dec-params"), track: track)
         let videoParameters = getNode("video-params")
         let videoOutputParameters = getNode("video-out-params")
@@ -436,12 +454,12 @@ package extension MPVSession {
             .media(
                 MPVMediaInformation(
                     sourceURL: sourceURL,
-                    title: getString("media-title"),
+                    title: reuseContainer ? previous.title : getString("media-title"),
                     duration: reportedDuration,
-                    container: getString("file-format"),
-                    fileSize: getInt64("file-size"),
-                    videoCodec: getString("video-format"),
-                    audioCodec: getString("audio-codec-name"),
+                    container: reuseContainer ? previous.container : getString("file-format"),
+                    fileSize: reuseContainer ? previous.fileSize : getInt64("file-size"),
+                    videoCodec: list == nil ? getString("video-format") : video?.mapValue?["codec"]?.stringValue,
+                    audioCodec: list == nil ? getString("audio-codec-name") : audio?.mapValue?["codec"]?.stringValue,
                     hardwareDecoder: getString("hwdec-current"),
                     dimensions: dimensions,
                     framesPerSecond: framesPerSecond,

@@ -37,6 +37,8 @@ public extension MPVSession {
 // Loads sources and applies playback controls.
 package extension MPVSession {
 
+    private static let transportStreamSeekOffset = 0.5
+
     var requestedVideoSelection: String {
         let value = desiredProperties["vid"]
             ?? configuration.additionalOptions["vid"]
@@ -51,13 +53,14 @@ package extension MPVSession {
 
     /// Track discovery is authoritative only at on_preloaded. An empty track
     /// list before that point does not establish that a source is audio-only.
-    static func requiresVideoSurface(tracks: MPVNodeValue?, selection: String) -> Bool {
+    static func requiresVideoSurface(tracks: @autoclosure () -> MPVNodeValue?, selection: String) -> Bool {
         guard selection != "no", selection != "-2" else { return false }
 
-        return (tracks?.arrayValue ?? []).contains { node in
+        let selectedID = Int64(selection)
+        return (tracks()?.arrayValue ?? []).contains { node in
             guard let track = node.mapValue, track["type"]?.stringValue == "video" else { return false }
 
-            if let id = Int64(selection), id >= 0 {
+            if let id = selectedID, id >= 0 {
                 return track["id"]?.integerValue == id
             }
 
@@ -66,10 +69,17 @@ package extension MPVSession {
         }
     }
 
-    static func preciseSeekDemuxerOffset(for format: String?) -> Double {
+    static func preciseSeekDemuxerOffset(for format: String?, startingAt start: Duration = .zero) -> Double {
         // HLS can contain transport-stream segments, even without a .ts URL.
-        let formats = Set((format ?? "").lowercased().split(separator: ","))
-        return formats.isDisjoint(with: ["mpegts", "mpegtsraw", "hls"]) ? 0 : 0.5
+        let formats = (format ?? "").lowercased().split(separator: ",")
+        guard formats.contains(where: { $0 == "mpegts" || $0 == "mpegtsraw" }) else {
+            return formats.contains("hls") ? transportStreamSeekOffset : 0
+        }
+
+        // An unindexed TS can seek past its first keyframe before the packet
+        // cache fills. For starts in the first two seconds include that frame
+        // and its decode lead, without increasing work for later targets.
+        return start > .zero && start <= .seconds(2) ? start.seconds + transportStreamSeekOffset : transportStreamSeekOffset
     }
 
     func load(
@@ -478,13 +488,28 @@ package extension MPVSession {
         guard !usesAndroidOutput else { return }
 
         let name = "hr-seek-demuxer-offset"
-        let value = playbackPolicyOverride(for: name)
-            ?? Self.format(Self.preciseSeekDemuxerOffset(for: getString("file-format")))
-        let status = setPropertyImmediately("file-local-options/\(name)", to: value)
-
-        if status < 0 {
-            publishCommandError(status, context: "Configure precise seek offset")
+        let value: String
+        if let override = playbackPolicyOverride(for: name) {
+            value = override
+        } else {
+            let format = getString("file-format")
+            let start = seeks.queued?.position ?? lastPosition
+            let offset = Self.preciseSeekDemuxerOffset(for: format, startingAt: start)
+            if offset > Self.transportStreamSeekOffset {
+                seekOffsetAfterStartup = Self.transportStreamSeekOffset
+            }
+            value = Self.format(offset)
         }
+        setPreciseSeekOffset(value)
+    }
+
+    func restoreSeekOffsetAfterStartup() {
+        guard let offset = seekOffsetAfterStartup else { return }
+
+        seekOffsetAfterStartup = nil
+        guard playbackPolicyOverride(for: "hr-seek-demuxer-offset") == nil else { return }
+
+        setPreciseSeekOffset(Self.format(offset))
     }
 
     func releasePendingPreload(startingPlayback: Bool = false) {
@@ -601,6 +626,14 @@ package extension MPVSession {
         publish(.paused(isPaused))
         if handle != nil {
             refreshState()
+        }
+    }
+
+    private func setPreciseSeekOffset(_ value: String) {
+        let status = setPropertyImmediately("file-local-options/hr-seek-demuxer-offset", to: value)
+
+        if status < 0 {
+            publishCommandError(status, context: "Configure precise seek offset")
         }
     }
 

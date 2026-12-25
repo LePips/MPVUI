@@ -7,6 +7,18 @@ import Testing
 @MainActor
 struct MPVDeferredPlaybackTests {
 
+    @Test(arguments: ["no", "-2", "auto"])
+    func `disabled video skips native track discovery for the surface check`(selection: String) {
+        var reads = 0
+        func tracks() -> MPVNodeValue {
+            reads += 1
+            return .array([.map(["type": .string("video")])])
+        }
+        let needed = MPVSession.requiresVideoSurface(tracks: tracks(), selection: selection)
+        #expect(needed == (selection == "auto"))
+        #expect(reads == (selection == "auto" ? 1 : 0))
+    }
+
     @Test
     func `convenience initializer starts at the configured position and accepts seeks before the duration is known`() async throws {
         let player = MPVPlayer(url: TestPaths.baselineMedia, configuration: .init(

@@ -57,11 +57,11 @@ package extension MPVSession {
         }
     }
 
-    func completeBufferingIfReady() {
+    func completeBufferingIfReady(pausedForCache: @autoclosure () -> Bool?) {
         // playback-restart can precede the end of the cache pause. A seek
         // also needs its own restart before a stale unpause can end the fill.
         guard bufferingPhase == .initial || bufferingPhase == .seekRefill,
-              hasPlaybackStarted, getFlag("paused-for-cache") == false
+              hasPlaybackStarted, pausedForCache() == false
         else { return }
 
         applyBufferingPolicy(.playback)

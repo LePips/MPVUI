@@ -14,6 +14,7 @@ struct MPVSeekCoordinator {
 
     struct NativeCommand {
 
+        let generation: UInt64
         let destination: Destination
         let advanceFromPrecedingKeyframe: Bool
         var sawSeek = false
@@ -85,9 +86,13 @@ struct MPVSeekCoordinator {
         queued = nil
     }
 
-    mutating func didSubmit(_ destination: Destination, advanceFromPrecedingKeyframe: Bool = false) {
+    mutating func didSubmit(_ destination: Destination, generation: UInt64 = 0, advanceFromPrecedingKeyframe: Bool = false) {
         queued = nil
-        inFlight = NativeCommand(destination: destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
+        inFlight = NativeCommand(
+            generation: generation,
+            destination: destination,
+            advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe
+        )
     }
 
     mutating func didSeek() {

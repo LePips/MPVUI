@@ -121,6 +121,76 @@ struct MPVEngineEventTests {
     }
 
     @Test(arguments: [false, true])
+    func `a matching seek replaces the waiter while keeping the submitted restart`(cancelReplacement: Bool) async throws {
+        let engine = MPVSession(configuration: .init(automaticallyPlays: false)) { _ in }
+        defer { engine.close() }
+        let target = MPVSeekCoordinator.Destination(position: .seconds(4), precision: .exact)
+        engine.queue.sync {
+            engine.currentGeneration = 7
+            engine.mediaSource = .init(url: TestPaths.baselineMedia)
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
+            engine.lastSeekable = true
+            engine.lastPosition = target.position
+            engine.seeks.didSubmit(target, generation: 7)
+        }
+        let first = Task { try await engine.seekAndWait(to: target.position) }
+        defer { first.cancel() }
+        try await eventually("the first waiter joins the submitted seek") {
+            engine.queue.sync { engine.seeks.waiter != nil && engine.seeks.queued == nil }
+        }
+        let replacement = Task { try await engine.seekAndWait(to: target.position) }
+        defer { replacement.cancel() }
+        await #expect(throws: CancellationError.self) { try await first.value }
+        if cancelReplacement {
+            replacement.cancel()
+            await #expect(throws: CancellationError.self) { try await replacement.value }
+        }
+        engine.queue.sync {
+            #expect(engine.seeks.queued == nil)
+            var event = mpv_event()
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.seeks.inFlight?.destination == target)
+            #expect((engine.seeks.waiter == nil) == cancelReplacement)
+            event.event_id = MPV_EVENT_SEEK
+            engine.handleEvent(event)
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.seeks.pendingDestination() == nil)
+        }
+        if !cancelReplacement {
+            let result = try await replacement.value
+            #expect(result.generation == 7 && result.target == target.position && result.position == target.position)
+        }
+    }
+
+    @Test
+    func `a matching timestamp cannot bypass precision direction generation or pending video realignment`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            engine.currentGeneration = 5
+            engine.isFileLoaded = true
+            engine.lastSeekable = true
+            let target = MPVSeekCoordinator.Destination(position: .seconds(4), precision: .keyframes)
+            let earlier = MPVSeekCoordinator.Destination(position: target.position, precision: .exact)
+            var forward = target
+            forward.prefersFollowingKeyframe = true
+            for (current, generation) in [(earlier, UInt64(5)), (forward, 5), (target, 4)] {
+                engine.seeks.didSubmit(current, generation: generation)
+                engine.requestSeek(.absolute(target.position), precision: target.precision)
+                #expect(engine.seeks.queued == target)
+            }
+            engine.seeks.didSubmit(target, generation: 5)
+            engine.seeks.enqueue(target)
+            engine.requestSeek(.absolute(target.position), precision: target.precision)
+            #expect(engine.seeks.queued == target)
+        }
+    }
+
+    @Test(arguments: [false, true])
     func `queued seeks survive an unrelated restart and report a later native rejection`(awaitsResult: Bool) async throws {
         let engine = MPVSession(configuration: .init(automaticallyPlays: false)) { _ in }
         defer { engine.close() }
@@ -418,13 +488,13 @@ struct MPVEngineEventTests {
         }
     }
 
-    @Test
-    func `ordinary log forwarding respects every severity threshold`() {
+    @Test(arguments: ["demuxer", "ffmpeg/video", "vo/avfoundation"])
+    func `ordinary log forwarding respects every severity threshold`(source: String) {
         let levels: [MPVSessionConfiguration.LogLevel] = [.none, .fatal, .error, .warning, .info, .status, .verbose, .debug, .trace]
         for (expectedCount, threshold) in levels.enumerated() {
             let engine = MPVSession(configuration: .init(logLevel: threshold)) { _ in }
             engine.queue.sync {
-                "demuxer".withCString { prefix in
+                source.withCString { prefix in
                     "A regular message".withCString { text in
                         for level in levels {
                             level.rawValue.withCString { levelPointer in

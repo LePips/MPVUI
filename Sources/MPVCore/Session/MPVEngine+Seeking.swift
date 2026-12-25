@@ -49,7 +49,6 @@ package extension MPVSession {
         let destination = seekDestination(position, precision: precision)
         guard !isFileLoaded || canScheduleSeek(to: destination.position) else { return false }
 
-        seeks.replace()
         scheduleSeek(to: destination)
         return true
     }
@@ -76,7 +75,7 @@ package extension MPVSession {
     }
 
     @discardableResult
-    func applyDeferredSeek() -> Bool {
+    func applyDeferredSeek(validatedForImmediateDispatch: Bool = false) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         seeks.discardExpired()
         guard isFileLoaded, seeks.inFlight == nil, let seek = seeks.queued else { return false }
@@ -85,7 +84,7 @@ package extension MPVSession {
         if !hasPlaybackStarted, seek.precision == .keyframes || !lastSeekable {
             return false
         }
-        guard canSeek(to: seek.position) else {
+        guard validatedForImmediateDispatch || canSeek(to: seek.position) else {
             seeks.reset(throwing: MPVPlayerError.seekUnavailable)
             return false
         }
@@ -175,15 +174,15 @@ package extension MPVSession {
                         }
                     }
 
-                    seeks.replace(with: request)
                     if didReachEnd, sourceURL != nil {
+                        seeks.replace(with: request)
                         if pausesAfterEnd {
                             shouldAutoPlay = false
                         }
                         isPaused = !shouldAutoPlay
                         reloadCurrentSource(at: destination)
                     } else {
-                        scheduleSeek(to: destination)
+                        scheduleSeek(to: destination, waiter: request)
                     }
                 }
             }
@@ -216,11 +215,20 @@ package extension MPVSession {
         lastSeekable && lastDuration > .zero ? clamped(position, to: .zero ... lastDuration) : position.clampPositiveOrZero
     }
 
-    private func scheduleSeek(to destination: MPVSeekCoordinator.Destination) {
+    private func scheduleSeek(to destination: MPVSeekCoordinator.Destination, waiter: MPVSeekCoordinator.Waiter? = nil) {
+        // Supersede the caller even when the existing command can supply its
+        // restart. A queued realignment after video attachment must still run.
+        let reuse = !didReachEnd && seeks.queued == nil && seeks.inFlight?.generation == currentGeneration
+            && seeks.inFlight?.destination == destination
+        seeks.replace(with: waiter)
         if isFileLoaded {
+            guard !reuse else { return }
+
             // mpv can merge commands and change their precision. Wait for the earlier restart.
             seeks.enqueue(destination)
-            applyDeferredSeek()
+            // Once playback starts, admission just checked the live cache window.
+            // A later restart or load must check again before sending a deferred seek.
+            applyDeferredSeek(validatedForImmediateDispatch: hasPlaybackStarted)
             return
         }
 
@@ -248,8 +256,7 @@ package extension MPVSession {
         }
         guard isFileLoaded else { return false }
 
-        let ranges = getNode("demuxer-cache-state")?.mapValue?["seekable-ranges"]
-        return Self.parseSeekableRanges(ranges).contains { $0.contains(target) }
+        return withNode("demuxer-cache-state") { MPVDemuxCache.contains(target, in: $0) } ?? false
     }
 
     private func seekDestination(_ position: MPVSeekPosition, precision: MPVSeekPrecision) -> MPVSeekCoordinator.Destination {
@@ -298,7 +305,7 @@ package extension MPVSession {
             return false
         }
 
-        seeks.didSubmit(destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
+        seeks.didSubmit(destination, generation: currentGeneration, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
         return true
     }
 }

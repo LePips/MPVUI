@@ -123,6 +123,10 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+    var pendingContainerSnapshot = false
+
+    var pendingAudioSnapshot = false
+
     var native = NativeOperations()
 
     var bufferingPhase: BufferingPhase = .playback
@@ -142,6 +146,7 @@ public final class MPVSession: @unchecked Sendable {
     // MARK: - Seeking
 
     var seeks = MPVSeekCoordinator()
+    var seekOffsetAfterStartup: Double?
 
     var requestedRenderingQuality: MPVRenderingQuality
 

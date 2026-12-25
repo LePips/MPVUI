@@ -91,24 +91,6 @@ struct MPVPlaybackParsingTests {
     }
 
     @Test
-    func `seekable range parsing discards invalid ranges`() {
-        let ranges = MPVSession.parseSeekableRanges(
-            .array([
-                .map(["start": .double(1.5), "end": .double(4)]),
-                .map(["start": .double(8), "end": .double(3)]),
-                .map(["start": .double(5)]),
-                .map(["start": .double(.nan), "end": .double(9)]),
-                .map(["start": .double(6), "end": .double(6)]),
-            ])
-        )
-
-        #expect(ranges == [
-            .seconds(1.5) ... .seconds(4),
-            .seconds(6) ... .seconds(6),
-        ])
-    }
-
-    @Test
     func `track parsing keeps cross type identities distinct`() {
         let tracks = MPVSession.parseTracks(
             .array([
@@ -135,6 +117,82 @@ struct MPVPlaybackParsingTests {
         #expect(tracks[1].language == "eng")
         #expect(tracks[0].isSelected)
         #expect(tracks[1].isSelected)
+    }
+
+    @Test
+    func `unchanged track projections reuse storage without losing native metadata changes`() {
+        func video(_ profile: Int64) -> MPVNodeValue {
+            .map([
+                "type": .string("video"),
+                "id": .integer(1),
+                "selected": .bool(true),
+                "dolby-vision-profile": .integer(profile),
+            ])
+        }
+        let audio = MPVNodeValue.map(["type": .string("audio"), "id": .integer(1)])
+        let original = MPVSession.parseTrackList([video(5), audio])
+        let updated = MPVSession.parseTrackList([video(8), .none, audio], reusing: original.tracks)
+        let reused = original.tracks.withUnsafeBufferPointer { prior in
+            updated.tracks.withUnsafeBufferPointer { $0.baseAddress == prior.baseAddress }
+        }
+        #expect(reused && updated.video == video(8))
+        let selected = MPVNodeValue.map(["type": .string("audio"), "id": .integer(1), "selected": .bool(true)])
+        let changed = MPVSession.parseTrackList([video(8), selected], reusing: updated.tracks)
+        #expect(changed.audio == selected && changed.tracks.last?.isSelected == true)
+        #expect(original.tracks.last?.isSelected == false)
+        #expect(MPVSession.parseTrackList([], reusing: changed.tracks).tracks.isEmpty)
+    }
+
+    @Test
+    func `main tracks supply current codecs and Dolby Vision metadata ahead of lavfi inputs`() {
+        let video = MPVNodeValue.map([
+            "id": .integer(2),
+            "type": .string("video"),
+            "codec": .string("hevc"),
+            "selected": .bool(true),
+            "main-selection": .integer(0),
+            "dolby-vision-profile": .integer(8),
+        ])
+        let audio = MPVNodeValue.map([
+            "id": .integer(2),
+            "type": .string("audio"),
+            "codec": .string("opus"),
+            "selected": .bool(true),
+            "main-selection": .integer(0),
+        ])
+        let inputs: [MPVNodeValue] = [
+            .map(["id": .integer(1), "type": .string("video"), "selected": .bool(true), "codec": .string("h264")]),
+            .map(["id": .integer(1), "type": .string("audio"), "selected": .bool(true), "codec": .string("aac")]),
+        ]
+
+        for list in [inputs + [video, audio], [audio, video] + inputs] {
+            let result = MPVSession.parseTrackList(list)
+            #expect(result.tracks.count == 4)
+            #expect(result.video?.mapValue?["codec"] == .string("hevc"))
+            #expect(result.audio?.mapValue?["codec"] == .string("opus"))
+            #expect(MPVVideoSignalParser.parse(nil, track: result.video).dolbyVisionProfile == 8)
+        }
+    }
+
+    @Test
+    func `lavfi uses the first selected input of each type and disabled tracks stay absent`() {
+        let inactive: [MPVNodeValue] = [
+            .map(["id": .integer(1), "type": .string("video"), "selected": .bool(false)]),
+            .map(["id": .integer(1), "type": .string("audio"), "selected": .bool(false)]),
+            .map(["id": .integer(1), "type": .string("sub"), "selected": .bool(true), "main-selection": .integer(0)]),
+        ]
+        let disabled = MPVSession.parseTrackList(inactive)
+        #expect(disabled.video == nil && disabled.audio == nil)
+
+        let inputs: [MPVNodeValue] = [
+            .map(["id": .integer(2), "type": .string("video"), "selected": .bool(true)]),
+            .map(["id": .integer(2), "type": .string("audio"), "selected": .bool(true)]),
+            .map(["id": .integer(3), "type": .string("video"), "selected": .bool(true), "codec": .string("av1")]),
+            .map(["id": .integer(3), "type": .string("audio"), "selected": .bool(true), "codec": .string("aac")]),
+        ]
+        let result = MPVSession.parseTrackList(inactive + inputs)
+        #expect(result.video == inputs[0])
+        #expect(result.audio == inputs[1])
     }
 
     @Test
