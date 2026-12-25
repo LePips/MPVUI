@@ -126,6 +126,7 @@ public final class MPVPlayer {
     private var activeRenderSurfaceToken: UUID?
     private var playbackGeneration: UInt64 = 0
 
+    private let prefetchCandidates = MPVPrefetchCandidates()
     private let textSubtitleSnapshots = TextSubtitleSnapshotBroadcaster()
     @ObservationIgnored
     private let playbackEvents = MPVPlaybackEventBroadcaster()
@@ -284,9 +285,95 @@ public final class MPVPlayer {
         await readAudioMeter { await $0.audioBandLevels() }
     }
 
+    /// Starts preparing a finite HTTP resource without disturbing playback. Keep the handle until selection or cancellation.
+    /// Loading the handle or an unambiguous matching URL takes over its validated ranges and active request.
+    /// A nonzero start uses mpv to locate the container metadata and packets within the same byte budget.
+    public nonisolated func startPrefetch(
+        _ url: URL,
+        startTime: Duration? = nil,
+        maximumBytes: Int64 = 4 * 1024 * 1024,
+        playbackCacheBytes: Int64 = 16 * 1024 * 1024,
+        concurrency: MPVHTTPConcurrency = .adaptive()
+    ) -> MPVPrefetchHandle {
+        let candidate = startPrefetch(
+            URLRequest(url: url),
+            startTime: startTime,
+            maximumBytes: maximumBytes,
+            playbackCacheBytes: playbackCacheBytes,
+            concurrency: concurrency
+        )
+        prefetchCandidates.register(candidate)
+        return candidate
+    }
+
+    /// Starts a finite HTTP GET with byte ranges and a strong ETag. Load the handle explicitly for custom requests.
+    /// Cross-origin redirects drop custom headers. The start defaults to the player configuration.
+    /// Each candidate stores up to `maximumBytes` (at least one). Playback adds a rolling cache
+    /// of `playbackCacheBytes` (at least 64 KiB) per reader for the remaining data.
+    public nonisolated func startPrefetch(
+        _ request: URLRequest,
+        startTime: Duration? = nil,
+        maximumBytes: Int64 = 4 * 1024 * 1024,
+        playbackCacheBytes: Int64 = 16 * 1024 * 1024,
+        concurrency: MPVHTTPConcurrency = .adaptive()
+    ) -> MPVPrefetchHandle {
+        MPVPrefetchHandle(
+            request: request,
+            startTime: startTime?.clampPositiveOrZero ?? configuration.startTime,
+            maximumBytes: maximumBytes,
+            playbackCacheBytes: playbackCacheBytes,
+            concurrency: concurrency,
+            options: configuration.additionalOptions
+        )
+    }
+
+    /// Waits for a finite HTTP resource to be prepared. Use `startPrefetch` to load it before preparation finishes.
+    /// Throws `URLError(.dataLengthExceedsMaximum)` if the metadata and seek require more than the byte budget.
+    public nonisolated func prefetch(
+        _ url: URL,
+        startTime: Duration? = nil,
+        maximumBytes: Int64 = 4 * 1024 * 1024,
+        playbackCacheBytes: Int64 = 16 * 1024 * 1024,
+        concurrency: MPVHTTPConcurrency = .adaptive()
+    ) async throws -> MPVMediaSource {
+        try Task.checkCancellation()
+        return try await startPrefetch(
+            url,
+            startTime: startTime,
+            maximumBytes: maximumBytes,
+            playbackCacheBytes: playbackCacheBytes,
+            concurrency: concurrency
+        ).waitForPreparation()
+    }
+
+    /// Waits for a finite, range-capable HTTP GET to finish preparing. Cancelling the task discards unused ranges.
+    public nonisolated func prefetch(
+        _ request: URLRequest,
+        startTime: Duration? = nil,
+        maximumBytes: Int64 = 4 * 1024 * 1024,
+        playbackCacheBytes: Int64 = 16 * 1024 * 1024,
+        concurrency: MPVHTTPConcurrency = .adaptive()
+    ) async throws -> MPVMediaSource {
+        try Task.checkCancellation()
+        return try await startPrefetch(
+            request,
+            startTime: startTime,
+            maximumBytes: maximumBytes,
+            playbackCacheBytes: playbackCacheBytes,
+            concurrency: concurrency
+        ).waitForPreparation()
+    }
+
+    /// Starts playback from the available bytes and continues the active request at playback priority.
+    /// The handle's prepared position applies unless overridden.
+    public func load(_ candidate: MPVPrefetchHandle, playAutomatically: Bool? = nil, startTime: Duration? = nil) {
+        load(candidate.playbackSource(), playAutomatically: playAutomatically, startTime: startTime)
+    }
+
     /// Loads new media. Audio-only media plays without a video view.
     ///
-    /// Omitted options use the configuration. Negative start times become zero.
+    /// Reuses a matching URL prefetch from this player when the choice is unambiguous.
+    /// Omitted options use the prepared position or configuration. Negative start times become zero.
     /// Media containing video waits for a view before starting either stream.
     /// On tvOS, autoplay also waits for the active display to finish matching the video.
     /// Call ``disableTrack(_:)`` with `.video` after loading to play only its audio.
@@ -298,12 +385,13 @@ public final class MPVPlayer {
         load(.init(url: url), playAutomatically: playAutomatically, startTime: startTime)
     }
 
-    /// Plays a media source, opening a fresh reader when playback restarts.
+    /// Plays a media source. The start time defaults to the prepared position, then the player configuration.
     public func load(_ source: MPVMediaSource, playAutomatically: Bool? = nil, startTime: Duration? = nil) {
         storedExternalPlayback?.invalidate(restore: false)
         cancelAutoplayDisplayPreparation()
 
-        let normalizedStartTime = startTime?.clampPositiveOrZero
+        let source = prefetchCandidates.resolve(source, startTime: startTime?.clampPositiveOrZero ?? configuration.startTime)
+        let normalizedStartTime = startTime?.clampPositiveOrZero ?? source.startTime
 
         isPaused = !(playAutomatically ?? configuration.automaticallyPlays)
 

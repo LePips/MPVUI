@@ -38,6 +38,10 @@ flowchart TB
 
 Swift callers use `MPVMediaSource` for both primary media and external tracks. A source can hold a URL, immutable bytes, or a factory for seekable readers. The session retains the factory across replay. Each native open gets an independent reader, and libmpv requests data on its own threads. Audio and video generators implement `MPVPCMReader` or `MPVVideoFrameReader` to supply Float32 audio or packed RGB video at an absolute frame position. The core handles container framing and byte seeks.
 
+On Apple platforms, [cached HTTP playback](../README.md#cached-http-playback-on-apple-platforms) pins a finite resource after redirects. Only validated ranges with a matching strong ETag enter the rolling disk cache. Servers that ignore ranges can supply a single bounded stream. Adaptive sources use the network demuxer cache when the player leaves caching on automatic.
+
+The session sends buffer observations only to the current primary reader. It compares aggregate response bytes per active download second with speed-adjusted packet demand. A shrinking buffer or cache wait can trigger a larger request window. The reader checks the measured gain, backs off after failures and returns to smaller windows as playback stabilizes. Window changes preserve disk slots and playback position. Demuxer read-ahead and HLS rendition selection remain independent.
+
 GPU outputs apply an ordered chain of mpv GLSL hooks to decoded video from any source. The initial rendering configuration and the live `setVideoShaders(_:)` control accept local files and inline shader text. Replacing the chain updates the current picture while preserving the playback timeline and track selections.
 
 | Component                                                            | Responsibility                                                                                              |

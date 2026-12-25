@@ -303,7 +303,7 @@ package extension MPVSession {
 
         let resumeProgress = Double(getInt64("cache-buffering-state") ?? 0) / 100
 
-        let buffer = MPVBufferStatus(
+        var buffer = MPVBufferStatus(
             waitReasons: bufferWaitReasons,
             progress: resumeProgress,
             bufferedDurationAhead: (cache?.duration ?? getDouble("demuxer-cache-duration"))
@@ -314,6 +314,23 @@ package extension MPVSession {
             inputRate: cache?.inputRate ?? 0,
             seekableRanges: cache?.seekableRanges ?? []
         )
+        if mediaSource?.open != nil, let stream = streams.primaryFeedback {
+            // An initial cache wait already supplies download and packet-rate
+            // evidence. Seek refills and intentional holds do not.
+            let measuring = isFileLoaded &&
+                !isPaused && !isSeeking && seeks.inFlight == nil && !isPlaybackHeldForDisplay &&
+                !didReachEnd && fatalPlaybackError == nil && (buffer.waitReasons.isEmpty || buffer.waitReasons.contains(.cache))
+            let idle = cache?.isIdle == true || buffer.bytesAhead >= configuration.cache.maximumBytes
+            buffer.httpRanges = stream.updatePlayback(.init(
+                buffer: buffer,
+                position: lastPosition,
+                duration: lastDuration,
+                rate: latestSnapshot.playbackRate,
+                isActive: measuring && hasPlaybackStarted && bufferingPhase == .playback,
+                isIdle: idle,
+                isFillingInitialBuffer: measuring && isPausedForCache && bufferingPhase == .initial
+            ))
+        }
         publish(.buffer(buffer))
         if lastState == .playing, !isPaused, !isSeeking, !isPlaybackHeldForDisplay, bufferWaitReasons.isEmpty {
             updateReadAhead(state: .playing, sample: latestSnapshot.buffer)

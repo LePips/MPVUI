@@ -5,6 +5,7 @@ package extension MPVSession {
     /// Native values whose defaults are adjusted at source or playback boundaries.
     static let automaticPlaybackPolicyOptions: Set<String> = [
         "hr-seek-demuxer-offset",
+        "cache",
         "cache-pause-wait",
         "cache-secs",
         "hls-bitrate",

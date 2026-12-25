@@ -109,6 +109,7 @@ package extension MPVSession {
         waitForDisplayMatching: Bool = false
     ) {
         let url = source.url
+        let startTime = startTime ?? source.startTime
         queue.async { [weak self] in
             guard let self, !self.isClosed else {
                 return
@@ -396,8 +397,21 @@ package extension MPVSession {
         streams.reset()
         let url = bindStream(mediaSource, as: .primary)
         var arguments = ["loadfile", sourceArgument ?? platform.mediaPath(url), "replace"]
+        var options: [String] = []
         if let start = seeks.startTime, start > .zero {
-            arguments += ["-1", "start=\(Self.format(start))"]
+            options.append("start=\(Self.format(start))")
+        }
+        // Unloading a file with a local cache policy can restore the old global
+        // value. Supply the accepted runtime choice before the next demuxer opens.
+        if let cache = desiredProperties["cache"].flatMap(MPVCacheConfiguration.Mode.init(rawValue:)) {
+            options.append("cache=\(cache.rawValue)")
+        } else if mediaSource.streamPolicy == .network, configuration.cache.mode == .automatic,
+                  playbackPolicyOverride(for: "cache") == nil
+        {
+            options.append("cache=yes")
+        }
+        if !options.isEmpty {
+            arguments += ["-1", options.joined(separator: ",")]
         }
 
         requestedPlaylistEntryID = nil

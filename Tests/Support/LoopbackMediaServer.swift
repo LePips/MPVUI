@@ -34,6 +34,19 @@ final class LoopbackMediaServer: @unchecked Sendable {
         let bytes: Data?
     }
 
+    enum Bandwidth {
+
+        case perRequest(Int)
+        case shared(Int)
+    }
+
+    struct Traffic {
+
+        var bodyBytes = 0
+        var peakRequests = 0
+        var activeRequests = 0
+    }
+
     private let listener: NWListener
     private let queue = DispatchQueue(label: "MPVUI.test.http")
     private let requestedNames = NSLock()
@@ -54,6 +67,7 @@ final class LoopbackMediaServer: @unchecked Sendable {
     private var requestHeaders: [String: [String]] = [:]
     private var heldFilename: String?
     private var heldOffset: Int?
+    private var heldPrefix = 0
     private var heldResponses: [ObjectIdentifier: Data] = [:]
     private var requests: Set<String> = []
     private var rangedRequests: [String: Set<Int>] = [:]
@@ -61,6 +75,12 @@ final class LoopbackMediaServer: @unchecked Sendable {
     private var failureResponses: Set<Int> = []
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var receivedConnection = false
+    private var bandwidth: Bandwidth?
+    private var pending: [ObjectIdentifier: Data] = [:]
+    private var timer: DispatchSourceTimer?
+    private var sent = Traffic()
+    private var failures: [Int: (status: Int, retryAfter: String?)] = [:]
+    private var invalidRange = false
 
     var acceptedConnection: Bool {
         queue.sync { receivedConnection }
@@ -68,6 +88,10 @@ final class LoopbackMediaServer: @unchecked Sendable {
 
     var heldResponseCount: Int {
         queue.sync { heldResponses.count }
+    }
+
+    var traffic: Traffic {
+        queue.sync { sent }
     }
 
     init(
@@ -110,6 +134,19 @@ final class LoopbackMediaServer: @unchecked Sendable {
         parameters.requiredLocalEndpoint = socketPath.map(NWEndpoint.unix(path:))
             ?? .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
+    }
+
+    /// Applies to outstanding requests too. A shared budget models a bottleneck across streams.
+    func setBandwidth(_ limit: Bandwidth) {
+        queue.sync { bandwidth = limit }
+    }
+
+    func reject(attempt: Int, status: Int, retryAfter: String? = nil) {
+        queue.sync { failures[attempt] = (status, retryAfter) }
+    }
+
+    func corruptRanges() {
+        queue.sync { invalidRange = true }
     }
 
     func start() async throws -> URL {
@@ -169,6 +206,9 @@ final class LoopbackMediaServer: @unchecked Sendable {
             connections.values.forEach { $0.cancel() }
             connections.removeAll()
             heldResponses.removeAll()
+            pending.removeAll()
+            timer?.cancel()
+            timer = nil
         }
     }
 
@@ -218,10 +258,11 @@ final class LoopbackMediaServer: @unchecked Sendable {
         }
     }
 
-    func holdResponse(_ filename: String, startingAt offset: Int? = nil) {
+    func holdResponse(_ filename: String, startingAt offset: Int? = nil, afterBytes: Int = 0) {
         queue.sync {
             heldFilename = filename
             heldOffset = offset
+            heldPrefix = afterBytes
         }
     }
 
@@ -253,7 +294,7 @@ final class LoopbackMediaServer: @unchecked Sendable {
                 {
                     // Let HLS finish opening a prefetched request. Hold the body
                     // or, for an interrupted response, the close after its prefix.
-                    let split = self.cutoffs[filename] == nil ? headers.upperBound : data.endIndex
+                    let split = self.cutoffs[filename] == nil ? min(data.endIndex, headers.upperBound + self.heldPrefix) : data.endIndex
                     connection.send(content: data[..<split], completion: .idempotent)
                     let id = ObjectIdentifier(connection)
                     self.heldResponses[id] = data[split...]
@@ -263,6 +304,11 @@ final class LoopbackMediaServer: @unchecked Sendable {
                             self?.close(connection)
                         }
                     }
+                } else if filename != nil, self.bandwidth != nil, let headers = data.range(of: Data(delimiter.utf8)),
+                          data.endIndex - headers.upperBound > 1
+                {
+                    connection.send(content: data[..<headers.upperBound], completion: .idempotent)
+                    self.pace(data[headers.upperBound...], on: connection)
                 } else {
                     self.send(data, on: connection)
                 }
@@ -274,6 +320,52 @@ final class LoopbackMediaServer: @unchecked Sendable {
         }
     }
 
+    private func pace(_ body: Data, on connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        if timer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
+            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.resume()
+            self.timer = timer
+        }
+        pending[id] = body
+        sent.activeRequests = pending.count
+        sent.peakRequests = max(sent.peakRequests, pending.count)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
+            if self?.pending.removeValue(forKey: id) != nil {
+                self?.close(connection)
+            }
+        }
+    }
+
+    private func tick() {
+        guard let bandwidth, !pending.isEmpty else {
+            timer?.cancel()
+            timer = nil
+            return
+        }
+
+        let rate = switch bandwidth {
+        case let .perRequest(bytes): bytes
+        case let .shared(bytes): bytes / pending.count
+        }
+        for (id, data) in pending {
+            guard let connection = connections[id] else { continue }
+
+            let chunk = data.prefix(max(1, rate / 50))
+            sent.bodyBytes += chunk.count
+            if chunk.count == data.count {
+                pending[id] = nil
+                send(chunk, on: connection)
+            } else {
+                pending[id] = data.dropFirst(chunk.count)
+                connection.send(content: chunk, completion: .idempotent)
+            }
+        }
+        sent.activeRequests = pending.count
+    }
+
     private func send(_ data: Data, on connection: NWConnection) {
         connection.send(content: data, completion: .contentProcessed { [weak self] _ in
             self?.close(connection)
@@ -282,6 +374,7 @@ final class LoopbackMediaServer: @unchecked Sendable {
 
     private func close(_ connection: NWConnection) {
         connections.removeValue(forKey: ObjectIdentifier(connection))
+        sent.activeRequests = pending.count
         connection.cancel()
     }
 
@@ -326,6 +419,9 @@ final class LoopbackMediaServer: @unchecked Sendable {
         let count = requestedNames.withLock {
             attempts[name, default: 0] += 1
             return attempts[name, default: 0]
+        }
+        if let error = failures[count] {
+            return failure(error.status, "Busy", headers: error.retryAfter.map { "Retry-After: \($0)\r\n" } ?? "")
         }
         if unavailableAttempts[name]?.contains(count) == true {
             return failure(503, "Service Unavailable")
@@ -373,7 +469,8 @@ final class LoopbackMediaServer: @unchecked Sendable {
                 _ = requestedNames.withLock { rangedRequests[name, default: []].insert(range.lowerBound) }
             }
             status = "206 Partial Content"
-            fields = "Content-Range: bytes \(range.lowerBound)-\(range.upperBound - 1)/\(asset.count)\r\n"
+            let lower = invalidRange ? range.lowerBound + 1 : range.lowerBound
+            fields = "Content-Range: bytes \(lower)-\(range.upperBound - 1)/\(asset.count)\r\n"
             body = asset[range]
         } else if rangeHeader != nil {
             status = "416 Range Not Satisfiable"

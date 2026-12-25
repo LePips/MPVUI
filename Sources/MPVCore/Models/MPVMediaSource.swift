@@ -32,6 +32,8 @@ public struct MPVMediaSource: Hashable, Sendable {
     package static let streamScheme = "mpvui"
     /// The address reported in snapshots. For app-supplied bytes, only a session holding this source can resolve it.
     public let url: URL
+    /// The prepared playback position. An explicit start time at load takes precedence.
+    public package(set) var startTime: Duration?
     package let open: (@Sendable () throws -> any MPVSeekableStream)?
     package var streamPolicy = StreamPolicy.automatic
 
@@ -45,8 +47,7 @@ public struct MPVMediaSource: Hashable, Sendable {
     /// Opens can run concurrently on native threads. Return promptly and put interruptible work in the reader.
     /// The factory and its readers must not call the owning session synchronously.
     public init(filename: String = "media", open: @escaping @Sendable () throws -> any MPVSeekableStream) {
-        self.open = open
-        url = Self.streamURL(filename: filename)
+        self.init(streamURL: Self.streamURL(filename: filename), open: open)
     }
 
     /// Creates a source from immutable container or subtitle bytes. A filename extension can help format detection.
@@ -54,12 +55,18 @@ public struct MPVMediaSource: Hashable, Sendable {
         self.init(filename: filename) { DataReader(data) }
     }
 
+    // A prefetch handle keeps the same playback address across handoff, completion and replay.
+    package init(streamURL: URL, open: @escaping @Sendable () throws -> any MPVSeekableStream) {
+        self.open = open
+        url = streamURL
+    }
+
     /// Compares playback addresses. Each new reader factory has its own identity.
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.url == rhs.url
     }
 
-    static func streamURL(filename: String) -> URL {
+    package static func streamURL(filename: String) -> URL {
         let name = ["", ".", ".."].contains(filename) ? "media" : filename
         return URL(string: "\(streamScheme)://stream/\(UUID().uuidString)")!.appending(component: name, directoryHint: .notDirectory)
     }

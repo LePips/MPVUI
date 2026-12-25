@@ -43,6 +43,9 @@ public struct MPVBufferStatus: Equatable, Sendable {
     /// The current input rate in bytes per second.
     public let inputRate: Int64
 
+    /// Request and throughput estimates for the current cached HTTP reader, when available.
+    public package(set) var httpRanges: MPVHTTPRangeStatus?
+
     /// The timeline ranges available for seeking in the current source.
     public let seekableRanges: [ClosedRange<Duration>]
 

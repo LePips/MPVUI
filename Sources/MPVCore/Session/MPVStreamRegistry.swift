@@ -1,6 +1,48 @@
 import CMPV
 import Foundation
 
+/// Feedback is scoped to the primary native open. Implementations cannot wait on I/O or the session.
+package protocol MPVPlaybackAwareStream: MPVSeekableStream {
+
+    func updatePlayback(_ sample: MPVStreamPlayback) -> MPVHTTPRangeStatus
+    func prepareForSeek()
+}
+
+/// Only wait for a resource's length after mpv can interrupt the open via cancel_fn.
+package protocol MPVDeferredStream: MPVSeekableStream {
+
+    func prepare() throws
+}
+
+package struct MPVStreamPlayback: Sendable {
+
+    package let buffer: MPVBufferStatus
+    package let position: Duration
+    package let duration: Duration
+    package let rate: Double
+    package let isActive: Bool
+    package let isIdle: Bool
+    package let isFillingInitialBuffer: Bool
+
+    package init(
+        buffer: MPVBufferStatus,
+        position: Duration,
+        duration: Duration,
+        rate: Double,
+        isActive: Bool,
+        isIdle: Bool,
+        isFillingInitialBuffer: Bool = false
+    ) {
+        self.buffer = buffer
+        self.position = position
+        self.duration = duration
+        self.rate = rate
+        self.isActive = isActive
+        self.isIdle = isIdle
+        self.isFillingInitialBuffer = isFillingInitialBuffer
+    }
+}
+
 /// Bridges only the current session's sources. Native readers never acquire the playback queue.
 final class MPVStreamRegistry: @unchecked Sendable {
 
@@ -17,6 +59,12 @@ final class MPVStreamRegistry: @unchecked Sendable {
         private let onFailure: @Sendable (Entry) -> Void
         private let lock = NSLock()
         private var firstFailure: String?
+        private weak var playbackStream: (any MPVPlaybackAwareStream)?
+
+        var feedback: (any MPVPlaybackAwareStream)? {
+            get { lock.withLock { playbackStream } }
+            set { lock.withLock { playbackStream = newValue } }
+        }
 
         var failure: String? {
             lock.withLock { firstFailure }
@@ -46,7 +94,18 @@ final class MPVStreamRegistry: @unchecked Sendable {
 
         let entry: Entry
         let stream: any MPVSeekableStream
-        let byteCount: Int64
+        private(set) lazy var byteCount: Int64 = {
+            do {
+                try (stream as? any MPVDeferredStream)?.prepare()
+                let count = stream.byteCount
+                guard count >= 0 else { return fail("The stream reported a negative byte count.") }
+
+                return count
+            } catch {
+                return fail(error.localizedDescription)
+            }
+        }()
+
         var offset: Int64 = 0
         var failed = false
         let cancellation = MPVOperationCancellation()
@@ -58,15 +117,15 @@ final class MPVStreamRegistry: @unchecked Sendable {
                 entry.fail(error.localizedDescription)
                 return nil
             }
-            byteCount = stream.byteCount
-            guard byteCount >= 0 else {
-                entry.fail("The stream reported a negative byte count.")
+            if !(stream is any MPVDeferredStream), byteCount < 0 {
                 return nil
             }
+
+            entry.feedback = stream as? any MPVPlaybackAwareStream
         }
 
         func read(_ bytes: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {
-            guard !failed, !cancellation.isCancelled else { return -1 }
+            guard !failed, !cancellation.isCancelled, byteCount >= 0 else { return -1 }
 
             let capacity = Int(min(UInt64(byteCount - offset), count, UInt64(Int.max)))
             guard capacity > 0 else { return 0 }
@@ -86,7 +145,8 @@ final class MPVStreamRegistry: @unchecked Sendable {
         }
 
         func seek(to position: Int64) -> Int64 {
-            guard !failed, !cancellation.isCancelled, (0 ... byteCount).contains(position) else { return -1 }
+            // mpv probes seekability at zero before wiring cancel_fn. Every valid stream permits this seek.
+            guard !failed, !cancellation.isCancelled, position >= 0, position == 0 || position <= byteCount else { return -1 }
 
             offset = position
             return offset
@@ -119,6 +179,10 @@ final class MPVStreamRegistry: @unchecked Sendable {
 
     var primaryFailure: String? {
         lock.withLock { primary }?.failure
+    }
+
+    var primaryFeedback: (any MPVPlaybackAwareStream)? {
+        lock.withLock { primary }?.feedback
     }
 
     func bind(_ source: MPVMediaSource, as role: Role, onFailure: @escaping @Sendable (Entry) -> Void) -> URL {

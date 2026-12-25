@@ -305,6 +305,7 @@ package extension MPVSession {
             return false
         }
 
+        streams.primaryFeedback?.prepareForSeek()
         seeks.didSubmit(destination, generation: currentGeneration, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
         return true
     }
