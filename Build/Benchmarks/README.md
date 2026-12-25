@@ -4,6 +4,8 @@ Device benchmarks require Xcode command-line tools, an Apple development team co
 
 `just benchmark` measures the host. Set `--device` to measure on a device, and `--step` for the other workflows below. Pass tool options after `--`, and add `-- --help` to list them.
 
+For cached HTTP playback, run `just benchmark --json -- --label ranges --suites http --repetitions 1` on macOS. This opt-in suite plays complete tracks over loopback with fast, per-request and shared bandwidth limits. It compares sequential, fixed and adaptive windows and includes smaller-block controls. Process memory includes the server and test runner.
+
 ## Playback measurements
 
 ```sh

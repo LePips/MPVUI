@@ -28,6 +28,7 @@ class RunnerTests(unittest.TestCase):
                 patch.object(benchmark.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=payload)) as run,
             ):
                 self.assertEqual(benchmark.display_session_identity(["stopped"]), {"displaySessionUnlocked": not locked})
+                self.assertEqual(benchmark.display_session_identity(["transport"]), {"displaySessionUnlocked": not locked})
                 if locked:
                     with self.assertRaisesRegex(ValueError, "Unlock this Mac") as error:
                         benchmark.display_session_identity(["playback", "stopped"])
@@ -122,8 +123,9 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("Unlock this Mac", errors.getvalue())
             self.assertFalse(output.exists())
 
-    def test_all_suites_exclude_audio_and_reject_ambiguous_selections(self):
-        self.assertEqual(benchmark.selected_suites("all"), [suite for suite in benchmark.SUITES if suite != "audio"])
+    def test_all_suites_exclude_opt_in_workloads_and_reject_ambiguous_selections(self):
+        self.assertEqual(benchmark.selected_suites("all"), [suite for suite in benchmark.SUITES if suite not in {"audio", "http"}])
+        self.assertEqual(benchmark.selected_suites("http"), ["http"])
         self.assertEqual(benchmark.selected_suites("cache,seek,audio"), ["cache", "seek", "audio"])
         for value in ("", "micro,micro", "micro,", "unknown", "all,audio"):
             with self.subTest(suites=value), self.assertRaises(ValueError):

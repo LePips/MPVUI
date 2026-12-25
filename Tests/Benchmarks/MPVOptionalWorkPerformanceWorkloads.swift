@@ -41,12 +41,286 @@ enum MPVOptionalWorkPerformanceWorkloads {
         }
     }
 
+    private final class RGBFrames: MPVVideoFrameReader {
+
+        let width = 1920
+        let height = 1080
+        let frameRateNumerator = 60
+        let frameCount: Int64 = 64
+
+        @inline(never)
+        func readFrame(at frame: Int64, into buffer: UnsafeMutableBufferPointer<UInt8>) {
+            buffer.update(repeating: UInt8(frame))
+        }
+    }
+
     static func measure(repetitions: Int) async throws -> [[String: Any]] {
         try await [
             overlayUpdates(repetitions: repetitions),
             ignoredLogs(repetitions: repetitions),
-            decoderSnapshots(repetitions: repetitions)
+            decoderSnapshots(repetitions: repetitions),
+            nativeNodeCopies(repetitions: repetitions),
+            bufferRefreshes(repetitions: repetitions),
+            hlsDecisions(repetitions: repetitions),
+            videoSignals(repetitions: repetitions),
+            subtitleTimelines(repetitions: repetitions),
+            subtitleTimelines(repetitions: repetitions, overlappingWebVTT: true),
+            trackQueries(repetitions: repetitions),
+            playbackTicks(repetitions: repetitions, subscribed: false),
+            playbackTicks(repetitions: repetitions, subscribed: true),
+            generatedFrames(repetitions: repetitions)
         ]
+    }
+
+    // Freeze the demuxer at EOF so a refresh can share the previous range storage.
+    private static func bufferRefreshes(repetitions: Int) async throws -> [String: Any] {
+        let engine = MPVSession(configuration: .init(
+            additionalOptions: ["ao": "null", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"],
+            cache: .init(mode: .enabled)
+        )) { _ in }
+        defer { engine.shutdownSynchronously() }
+        let pcm = MPVMediaSource(data: Data(count: 48000 * 4 * 4))
+        engine.load(pcm, playAutomatically: false, startTime: nil, generation: 1)
+        try await eventually("paused packet cache is complete") {
+            engine.queue.sync {
+                engine.hasPlaybackStarted && engine.getNode("demuxer-cache-state")?.mapValue?["eof"]?.boolValue == true
+            }
+        }
+
+        return try engine.queue.sync {
+            let iterations = 500
+            var measurement = Measurement(id: "buffer_refresh", iterations: iterations)
+            var replacements: [Double] = []
+            engine.refreshBuffer()
+            let ranges = engine.latestSnapshot.buffer.seekableRanges
+            try #require(!ranges.isEmpty)
+            for _ in 0 ..< repetitions {
+                var changed = 0
+                let start = Timing()
+                ranges.withUnsafeBufferPointer { reference in
+                    for _ in 0 ..< iterations {
+                        engine.refreshBuffer()
+                        engine.latestSnapshot.buffer.seekableRanges.withUnsafeBufferPointer {
+                            if $0.baseAddress != reference.baseAddress {
+                                changed += 1
+                            }
+                        }
+                    }
+                }
+                measurement.append(start, iterations: iterations)
+                try #require(engine.latestSnapshot.buffer.seekableRanges == ranges)
+                replacements.append(Double(changed))
+            }
+            var result = measurement.json
+            var metrics = result["metrics"] as! [String: Any]
+            metrics["distinctRangeStorageReads"] = ["unit": "count", "direction": "lower", "samples": replacements]
+            result["metrics"] = metrics
+            return result
+        }
+    }
+
+    private static func hlsDecisions(repetitions: Int) throws -> [String: Any] {
+        let tracks = (1 ... 12).flatMap { id in
+            [MPVTrackType.video, .audio].map {
+                MPVMediaTrack(id: id, type: $0, isSelected: id == 6, hlsBitrate: Int64(id * 100_000))
+            }
+        }
+        let iterations = 10000
+        var measurement = Measurement(id: "hls_variant_selection", iterations: iterations)
+        let now = ContinuousClock.now
+        for _ in 0 ..< repetitions {
+            var policy = MPVHLSAdaptation()
+            var total = 0
+            let start = Timing()
+            for index in 0 ..< iterations {
+                let choice = policy.select(
+                    tracks: tracks,
+                    state: .buffering,
+                    newCacheStall: true,
+                    buffer: .empty,
+                    playbackRate: 1,
+                    automaticAudio: true,
+                    at: now + .seconds(index * 10)
+                )
+                total += (choice?.video ?? 0) + (choice?.audio ?? 0)
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * 10)
+        }
+        return measurement.json
+    }
+
+    private static func videoSignals(repetitions: Int) throws -> [String: Any] {
+        let node = MPVNodeValue.map([
+            "pixelformat": .string("yuv420p10le"),
+            "primaries": .string("bt.2020"),
+            "gamma": .string("pq"),
+            "prim-red-x": .double(0.68),
+            "scene-max-r": .double(500)
+        ])
+        let iterations = 5000
+        var measurement = Measurement(id: "video_signal", iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for _ in 0 ..< iterations {
+                let signal = MPVVideoSignalParser.parse(node)
+                total += (signal.bitDepth ?? 0) + signal.masteringDisplayPrimaries.count + signal.hdr10PlusMetadata.count
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * 12)
+        }
+        return measurement.json
+    }
+
+    private static func subtitleTimelines(repetitions: Int, overlappingWebVTT: Bool = false) throws -> [String: Any] {
+        let duration = overlappingWebVTT ? 8 : 1
+        let node = MPVNodeValue.array((0 ..< 1024).map { index in
+            var fields: [String: MPVNodeValue] = [
+                "start": .double(Double(index)),
+                "end": .double(Double(index + duration)),
+                "text": .string("Cue \(index)")
+            ]
+            if overlappingWebVTT {
+                fields["format"] = .string("webvtt")
+                fields["settings"] = .string("line:-\(index % duration + 1) position:50%,center size:80% align:center")
+            }
+            return .map(fields)
+        })
+        let iterations = overlappingWebVTT ? 10 : 50
+        let id = overlappingWebVTT ? "subtitle_webvtt_overlap" : "subtitle_timeline"
+        var measurement = Measurement(id: id, iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for _ in 0 ..< iterations {
+                total += MPVTextSubtitleTimeline.snapshots(from: node)?.count ?? 0
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * (1024 + duration - 1))
+        }
+        return measurement.json
+    }
+
+    private static func trackQueries(repetitions: Int) throws -> [String: Any] {
+        let player = MPVPlayer()
+        var snapshot = MPVSessionSnapshot()
+        snapshot.mediaInformation = .init(tracks: (1 ... 12).flatMap { id in
+            [MPVTrackType.video, .audio, .subtitle].map { MPVMediaTrack(id: id, type: $0) }
+        })
+        player.apply(.init(generation: 0, update: .media(snapshot.mediaInformation), snapshot: snapshot))
+        let iterations = 10000
+        var measurement = Measurement(id: "player_track_queries", iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for _ in 0 ..< iterations {
+                total += player.videoTracks.count + player.audioTracks.count + player.subtitleTracks.count
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * 36)
+        }
+        return measurement.json
+    }
+
+    // A stable nested array of native maps isolates copy cost from playback and property queries.
+    private static func nativeNodeCopies(repetitions: Int) throws -> [String: Any] {
+        let handle = try #require(mpv_create())
+        defer { mpv_terminate_destroy(handle) }
+        try #require(mpv_initialize(handle) >= 0)
+        var node = mpv_node()
+        try #require(mpv_get_property(handle, "command-list", MPV_FORMAT_NODE, &node) >= 0)
+        defer { mpv_free_node_contents(&node) }
+        let count = try #require(MPVNodeValue(copying: node).arrayValue?.count)
+        try #require(count > 0)
+        let iterations = 100
+        var measurement = Measurement(id: "native_node_copy", iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for _ in 0 ..< iterations {
+                total += MPVNodeValue(copying: node).arrayValue?.count ?? 0
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * count)
+        }
+        return measurement.json
+    }
+
+    private static func playbackTicks(repetitions: Int, subscribed: Bool) async throws -> [String: Any] {
+        let iterations = 10000
+        var measurement = Measurement(id: subscribed ? "player_tick_streams" : "player_tick", iterations: iterations)
+        let player = MPVPlayer()
+        let events = subscribed ? player.makeEventStream() : nil
+        let timing = subscribed ? player.makeTimingStream() : nil
+        defer { withExtendedLifetime((events, timing)) {} }
+        var snapshot = MPVSessionSnapshot()
+        snapshot.state = .playing
+        snapshot.isPaused = false
+        snapshot.isPlaybackReady = true
+        snapshot.mediaInformation = .init(videoCodec: "h264", tracks: [.init(id: 1, type: .video), .init(id: 1, type: .audio)])
+        player.apply(.init(generation: 0, update: .media(snapshot.mediaInformation), snapshot: snapshot))
+        for _ in 0 ..< repetitions {
+            let start = Timing()
+            for index in 1 ... iterations {
+                let tick = MPVEngineUpdate.timing(position: .milliseconds(index * 20), duration: .seconds(300), isSeekable: true)
+                snapshot.apply(tick)
+                player.apply(.init(generation: 0, update: tick, snapshot: snapshot))
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(player.position == snapshot.position)
+        }
+        var replay = player.makeTimingStream().makeAsyncIterator()
+        try #require(await replay.next()?.position == snapshot.position)
+        return measurement.json
+    }
+
+    private static func generatedFrames(repetitions: Int) throws -> [String: Any] {
+        let reader = RGBFrames()
+        let source = MPVMediaSource.rgb24 { reader }
+        let open = try #require(source.open)
+        let stream = try open()
+        let size = reader.width * reader.height * 3
+        let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 64)
+        defer { bytes.deallocate() }
+        let movie = try stream.read(at: 0, into: bytes)
+        let header = try stream.read(at: Int64(movie), into: bytes)
+        let iterations = Int(reader.frameCount)
+        var measurement = Measurement(id: "rgb24_frame_1080p", iterations: iterations)
+        var relativeTimes: [Double] = []
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for frame in 0 ..< iterations {
+                let offset = movie + header + frame * (size + header)
+                total += try stream.read(at: Int64(offset), into: bytes)
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == size * iterations && Int(bytes[size - 1]) == iterations - 1)
+
+            // A 6 MB fill dominates each read and its throughput can change
+            // mid-run. Pair direct and container reads on the same destination.
+            var direct: UInt64 = 0
+            var container: UInt64 = 0
+            let pixels = bytes.bindMemory(to: UInt8.self)
+            for frame in 0 ..< iterations {
+                let offset = Int64(movie + header + frame * (size + header))
+                let before = DispatchTime.now().uptimeNanoseconds
+                reader.readFrame(at: Int64(iterations - 1 - frame), into: pixels)
+                let middle = DispatchTime.now().uptimeNanoseconds
+                _ = try stream.read(at: offset, into: bytes)
+                let after = DispatchTime.now().uptimeNanoseconds
+                direct += middle - before
+                container += after - middle
+            }
+            try #require(direct > 0 && Int(bytes[size - 1]) == iterations - 1)
+            relativeTimes.append(Double(container) / Double(direct))
+        }
+        var result = measurement.json
+        var metrics = result["metrics"] as! [String: Any]
+        metrics["timeRelativeToDirectFill"] = ["unit": "ratio", "direction": "lower", "samples": relativeTimes]
+        result["metrics"] = metrics
+        return result
     }
 
     private static func overlayUpdates(repetitions: Int) async throws -> [String: Any] {

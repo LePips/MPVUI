@@ -22,12 +22,12 @@ from validation import EVIDENCE_ENV, failure_excerpt, publish_evidence
 from comparison import compare_reports, render_markdown
 
 ROOT = Path(__file__).resolve().parents[2]
-SWIFT_SUITES = ("micro", "playback", "stopped", "cache", "seek", "audio")
+SWIFT_SUITES = ("micro", "playback", "transport", "stopped", "cache", "http", "seek", "audio")
 SUITES = (*SWIFT_SUITES, "subtitle", "size")
 
 
 def selected_suites(value):
-    suites = [suite for suite in SUITES if suite != "audio"] if value == "all" else value.split(",")
+    suites = [suite for suite in SUITES if suite not in {"audio", "http"}] if value == "all" else value.split(",")
     if not suites or len(suites) != len(set(suites)) or set(suites) - set(SUITES):
         raise ValueError("--suites must be all or a comma-separated selection of " + ",".join(SUITES))
     return suites
@@ -51,7 +51,7 @@ def validate_capture_options(args, suites):
 
 
 def display_session_identity(suites):
-    if not {"playback", "stopped"}.intersection(suites):
+    if not {"playback", "transport", "stopped"}.intersection(suites):
         return {}
     unavailable = "Cannot verify whether the macOS console is unlocked."
     try:
@@ -70,8 +70,8 @@ def display_session_identity(suites):
         raise ValueError(unavailable)
     if locked and "playback" in suites:
         raise ValueError("Playback benchmarking requires an unlocked macOS console. Unlock this Mac and rerun.")
-    # Stopped workloads measure native teardown or idle timers. Require a
-    # matching console state since it can affect the renderer before stop.
+    # Transport and stopped workloads don't inspect displayed pixels. Still
+    # match console state since it can affect the renderer.
     return {"displaySessionUnlocked": not locked}
 
 
@@ -99,8 +99,8 @@ def prepare_media(root, suites, args, logs, env):
                 logs / "prepare-media.log",
                 env=env,
             )
-    for suite, group in [("audio", "audio"), ("seek", "video"), ("stopped", "color")]:
-        if suite in suites:
+    for group, consumers in [("audio", {"audio"}), ("video", {"seek", "transport"}), ("color", {"stopped"})]:
+        if consumers.intersection(suites):
             run_step(
                 [sys.executable, str(root / "Build/Tests/prepare_test_media.py"), "--group", group],
                 logs / f"prepare-{group}.log",
@@ -111,6 +111,8 @@ def prepare_media(root, suites, args, logs, env):
 
 def media_identity(root, suites, media):
     files = {"playback": media} if "playback" in suites else {}
+    if "transport" in suites:
+        files["transport"] = root / ".build/test-media/video-h264-long-gop.mp4"
     if "seek" in suites:
         files.update(
             {f"seek/{extension}": root / f".build/test-media/video-h264-long-gop.{extension}" for extension in ("mp4", "mkv", "ts")}
@@ -210,7 +212,7 @@ def environment_identity(root, developer, xcode_build, suites, media_inputs=None
             raise ValueError("Missing Tests/Benchmarks Swift workloads in this checkout.")
         protocol_files += swift_protocol
         protocol_files += sorted((root / "Tests/Support").glob("*.swift"))
-    groups = {"playback": "baseline", "stopped": "color", "seek": "video", "audio": "audio"}
+    groups = {"playback": "baseline", "stopped": "color", "seek": "video", "transport": "video", "audio": "audio"}
     if set(suites).intersection(groups):
         protocol_files.append(root / "Build/Tests/prepare_test_media.py")
         protocol_files += [root / f"Build/Tests/generate_{group}.py" for suite, group in groups.items() if suite in suites]
@@ -560,7 +562,7 @@ def main(argv=None):
     run.add_argument("--label", required=True, type=label)
     run.add_argument("--package-path", type=Path, default=ROOT)
     run.add_argument("--output", type=Path)
-    run.add_argument("--suites", default="all", help="all (excludes audio) or comma-separated " + ",".join(SUITES))
+    run.add_argument("--suites", default="all", help="all (excludes audio and http) or comma-separated " + ",".join(SUITES))
     run.add_argument("--quick", action="store_true", help="One repetition and two-second playback samples; smoke checks only")
     run.add_argument("--repetitions", type=bounded_int(1, 20), default=3)
     run.add_argument("--seconds", type=finite_range(1, 60), default=3.0)

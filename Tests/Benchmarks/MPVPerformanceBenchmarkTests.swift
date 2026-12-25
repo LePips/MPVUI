@@ -32,6 +32,12 @@ struct MPVPerformanceBenchmarkTests {
         if settings.suites.contains("cache") {
             workloads += try await MPVCachePerformanceWorkloads.measure(repetitions: settings.repetitions)
         }
+        if settings.suites.contains("http") {
+            workloads += try await MPVHTTPPerformanceWorkloads.measure(repetitions: settings.repetitions)
+        }
+        if settings.suites.contains("transport") {
+            try await workloads.append(transportWorkload(repetitions: settings.repetitions))
+        }
         if settings.suites.contains("seek") {
             workloads += try await MPVSeekPerformanceWorkloads.measure(repetitions: settings.repetitions)
         }
@@ -204,6 +210,97 @@ struct MPVPerformanceBenchmarkTests {
             measurement.observations.append(["repetition": repetition, "acceptedRequests": accepted])
         }
 
+        return measurement.json
+    }
+
+    // Exercise the public player and real A/V pipeline without depending on screen presentation.
+    private func transportWorkload(repetitions: Int) async throws -> [String: Any] {
+        let media = try TestPaths.testMedia("video-h264-long-gop.mp4")
+        var measurement = try BenchmarkMeasurement(
+            id: "transport_mp4",
+            parameters: [
+                "fixtureSHA256": sha256(media),
+                "backend": "sampleBuffer",
+                "decoder": "software",
+                "audioOutput": "null",
+                "diagnostics": false,
+                "readinessPollMilliseconds": 1,
+                "warmupSeconds": 0.5,
+                "sampleSeconds": 2,
+                "targetSeconds": 10.25,
+            ]
+        )
+        for repetition in 1 ... repetitions {
+            let fixture = PlaybackFixture(configuration: .init(
+                additionalOptions: ["ao": "null"],
+                hardwareDecoding: .disabled,
+                videoOutput: .sampleBuffer
+            ))
+            defer { fixture.close() }
+            let player = fixture.player
+            let load = ProcessTiming()
+            player.load(media, playAutomatically: true)
+            try await eventually("first playback restart", pollInterval: .milliseconds(1)) {
+                if let error = player.lastError {
+                    throw error
+                }
+                return player.isPlaybackReady && player.hasVideoFrame && player.state == .playing
+            }
+            let ready = load.elapsed()
+            let startup = await player.lifecycleDiagnostics().engineActivity
+            let restart = try #require(player.playbackDiagnostics.startLatencySeconds)
+            try #require(player.mediaInformation.audioCodec != nil && player.sampleBufferDisplayLayer.controlTimebase != nil)
+            measurement.add("loadToReadySeconds", value: ready.wallSeconds, unit: "seconds", direction: "lower")
+            measurement.add("loadCPUSeconds", value: ready.cpuSeconds, unit: "cpu-seconds", direction: "lower")
+            measurement.add("restartSeconds", value: restart, unit: "seconds", direction: "lower")
+            measurement.add("startupPropertyReads", value: Double(startup.propertyReads), unit: "reads", direction: "lower")
+            measurement.add("startupMediaSnapshots", value: Double(startup.mediaSnapshots), unit: "snapshots", direction: "lower")
+
+            try await Task.sleep(for: .milliseconds(500))
+            let before = await player.lifecycleDiagnostics().engineActivity
+            let position = player.position
+            let start = ProcessTiming()
+            try await Task.sleep(for: .seconds(2))
+            let elapsed = start.elapsed()
+            let progress = (player.position - position).seconds
+            let after = await player.lifecycleDiagnostics().engineActivity
+            try #require(progress >= elapsed.wallSeconds * 0.9 && player.state == .playing && player.lastError == nil)
+            measurement.add(
+                "cpuSecondsPerWallSecond",
+                value: elapsed.cpuSeconds / elapsed.wallSeconds,
+                unit: "cpu-seconds/wall-second",
+                direction: "lower"
+            )
+            measurement.add(
+                "propertyReadsPerSecond",
+                value: Double(after.propertyReads - before.propertyReads) / elapsed.wallSeconds,
+                unit: "reads/second",
+                direction: "lower"
+            )
+            measurement.add(
+                "nativeEventsPerSecond",
+                value: Double(after.nativeEvents - before.nativeEvents) / elapsed.wallSeconds,
+                unit: "events/second",
+                direction: "lower"
+            )
+            measurement.observations.append([
+                "repetition": repetition,
+                "progressSeconds": progress,
+                "wallSeconds": elapsed.wallSeconds,
+                "startupEvents": startup.propertyChangeEvents,
+                "steadyEvents": after.propertyChangeEvents
+                    .merging(before.propertyChangeEvents, uniquingKeysWith: -)
+                    .filter { $0.value > 0 },
+            ])
+
+            player.pause()
+            try await eventually("playback pauses") { player.state == .paused }
+            let seek = ProcessTiming()
+            let result = try await player.seekAndWait(to: .seconds(10.25))
+            let completed = seek.elapsed()
+            try #require(abs(result.position.seconds - 10.25) < 0.15 && player.lastError == nil)
+            measurement.add("seekSeconds", value: completed.wallSeconds, unit: "seconds", direction: "lower")
+        }
         return measurement.json
     }
 
@@ -1118,7 +1215,16 @@ private struct BenchmarkSettings {
         try #require((1 ... 20).contains(repetitions))
         try #require(sampleSeconds.isFinite && (0.5 ... 60).contains(sampleSeconds))
         try #require(warmupSeconds.isFinite && (0.5 ... 30).contains(warmupSeconds))
-        try #require(!suites.isEmpty && suites.isSubset(of: ["micro", "playback", "stopped", "cache", "seek", "audio"]))
+        try #require(!suites.isEmpty && suites.isSubset(of: [
+            "micro",
+            "playback",
+            "transport",
+            "stopped",
+            "cache",
+            "http",
+            "seek",
+            "audio"
+        ]))
 
         try #require(
             ["required", "optional"].contains(nativeReadbackPolicy),
@@ -1242,7 +1348,7 @@ private struct ProcessTiming {
     }
 }
 
-private func residentMemoryBytes() -> Double? {
+func residentMemoryBytes() -> Double? {
     var info = mach_task_basic_info()
     var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
 
