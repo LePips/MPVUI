@@ -6,6 +6,23 @@ import Testing
 struct MPVTextSubtitleParsingTests {
 
     @Test
+    func `repeated cues share storage but a changed role produces a new presentation`() {
+        func line(_ role: String) -> MPVNodeValue {
+            .map(["text": .string("Same cue"), "role": .string(role)])
+        }
+        let old = MPVTextSubtitleParser.snapshot(from: .array([line("primary")]))
+        let same = MPVTextSubtitleParser.snapshot(from: .array([.none, line("primary")]), reusing: old)
+        let reused = old.regions.withUnsafeBufferPointer { prior in
+            same.regions.withUnsafeBufferPointer { $0.baseAddress == prior.baseAddress }
+        }
+        #expect(reused)
+        let changed = MPVTextSubtitleParser.snapshot(from: .array([line("secondary")]), reusing: same)
+        #expect(old.regions.first?.role == .primary && changed.regions.first?.role == .secondary)
+        #expect(changed.text == old.text)
+        #expect(MPVTextSubtitleParser.snapshot(from: .array([.none]), reusing: changed).isEmpty)
+    }
+
+    @Test
     func `malformed snapshot regions are ignored and omitted WebVTT settings use defaults`() {
         #expect(MPVTextSubtitleParser.snapshot(from: nil).isEmpty)
         #expect(MPVTextSubtitleParser.snapshot(from: .string("not a list")).isEmpty)
@@ -50,6 +67,8 @@ struct MPVTextSubtitleParsingTests {
         ("line:25%,center", Float(0.25), WebVTTPlacement.VerticalAnchor.center),
         ("line:25%,end", 0.25, .bottom),
         ("line:-2", 0.91, .bottom),
+        ("line:-2.5", 0.91, .bottom),
+        ("line:32.5%,center line:-0%", 0.325, .center),
     ])
 
     func `horizontal line anchors preserve authored percentages and negative lines`(
@@ -86,6 +105,10 @@ struct MPVTextSubtitleParsingTests {
         "vertical:up line:nan position:nan% size:inf%",
         "line:25%,bad position:101% size:-1%",
         "line:25%, position:bad size:101%",
+        "line:1e2 position:0x1p2% size:+5%",
+        "line:+1 position:.5% size:12.%",
+        "line:1.2.3 position:30%,center, size:1e-3%",
+        "line:- position:% size:%",
     ])
 
     func `invalid cue settings leave the default placement intact`(settings: String) {
@@ -237,6 +260,19 @@ struct MPVTextSubtitleParsingTests {
         #expect(placement.horizontalPosition == 0.25)
         #expect(placement.horizontalAnchor == .left)
         #expect(placement.textAlignment == .left)
+    }
+
+    @Test
+    func `malformed duplicate settings preserve earlier values across whitespace`() {
+        let expected = MPVTextSubtitleParser.webVTTPlacement(
+            from: "vertical:rl line:12.5%,end position:20.25%,line-left size:30.5% align:right"
+        )
+        let actual = MPVTextSubtitleParser.webVTTPlacement(
+            from: "  vertical:rl\tline:12.5%,end   position:20.25%,line-left\nsize:30.5% align:right "
+                + "vertical:up line:5%, position:10%,center,unknown size:4e1% align:  ",
+            cueText: "مرحبا"
+        )
+        #expect(actual == expected)
     }
 
     @Test

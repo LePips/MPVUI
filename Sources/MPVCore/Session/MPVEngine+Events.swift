@@ -205,14 +205,9 @@ package extension MPVSession {
                 query.continuation.resume(throwing: subtitleQueryError(MPV_ERROR_LOADING_FAILED.rawValue, message: failure))
             } else if event.error < 0 {
                 query.continuation.resume(throwing: subtitleQueryError(event.error))
-            } else if let data = event.data,
-                      let snapshots = MPVTextSubtitleTimeline.snapshots(
-                          from: MPVNodeValue(
-                              copying: data.assumingMemoryBound(to: mpv_event_command.self).pointee.result
-                          )
-                      )
-            {
-                query.continuation.resume(returning: snapshots)
+            } else if let data = event.data {
+                let result = data.assumingMemoryBound(to: mpv_event_command.self).pointee.result
+                query.continuation.resume(returning: MPVNodeValue(copying: result))
             } else {
                 query.continuation.resume(throwing: subtitleQueryError(MPV_ERROR_GENERIC.rawValue))
             }

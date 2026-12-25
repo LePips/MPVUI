@@ -10,7 +10,10 @@ public struct TextSubtitleSnapshot: Sendable, Hashable {
     ///
     /// - Complexity: O(n + m), where n is the number of regions and m is their total text length.
     public var text: String {
-        regions.map(\.text).joined(separator: "\n")
+        if regions.count == 1 {
+            return regions[0].text
+        }
+        return regions.lazy.map(\.text).joined(separator: "\n")
     }
 
     /// Whether this snapshot represents a cleared subtitle presentation.

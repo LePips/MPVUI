@@ -816,7 +816,7 @@ struct MPVEngineEventTests {
         }
 
         do {
-            let snapshots: [TimedTextSubtitleSnapshot] = try await withCheckedThrowingContinuation { continuation in
+            let cues: MPVNodeValue = try await withCheckedThrowingContinuation { continuation in
                 engine.queue.sync {
                     engine.subtitleQueries[7] = .init(cancellation: cancellation, continuation: continuation)
 
@@ -840,7 +840,7 @@ struct MPVEngineEventTests {
             }
 
             #expect(outcome == "empty-timeline")
-            #expect(snapshots.isEmpty)
+            #expect(cues == .array([]))
         } catch is CancellationError {
             #expect(outcome == "cancelled")
         } catch let error as MPVPlayerError {

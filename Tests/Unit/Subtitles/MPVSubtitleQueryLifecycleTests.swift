@@ -55,7 +55,7 @@ struct MPVSubtitleQueryLifecycleTests {
         }
 
         let first = Task {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[TimedTextSubtitleSnapshot], any Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<MPVNodeValue, any Error>) in
                 engine.queue.sync {
                     engine.subtitleQueries[1] = .init(cancellation: selected, continuation: continuation)
                     registered.yield(())
@@ -67,7 +67,7 @@ struct MPVSubtitleQueryLifecycleTests {
         await readiness.next()
 
         do {
-            let result: [TimedTextSubtitleSnapshot] = try await withCheckedThrowingContinuation { continuation in
+            let result: MPVNodeValue = try await withCheckedThrowingContinuation { continuation in
                 engine.queue.sync {
                     engine.subtitleQueries[2] = .init(cancellation: unrelated, continuation: continuation)
                     engine.cancelSubtitleQueries(matching: selected)
@@ -75,11 +75,11 @@ struct MPVSubtitleQueryLifecycleTests {
                     #expect(engine.subtitleQueries[1] == nil)
                     #expect(engine.subtitleQueries[2] != nil)
 
-                    engine.subtitleQueries.removeValue(forKey: 2)?.continuation.resume(returning: [])
+                    engine.subtitleQueries.removeValue(forKey: 2)?.continuation.resume(returning: .array([]))
                 }
             }
 
-            #expect(result.isEmpty)
+            #expect(result == .array([]))
         } catch {
             Issue.record("Unrelated query was cancelled: \(error)")
         }

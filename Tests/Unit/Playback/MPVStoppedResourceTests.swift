@@ -23,7 +23,7 @@ struct MPVStoppedResourceTests {
         let cancellation = MPVOperationCancellation()
 
         do {
-            let _: [TimedTextSubtitleSnapshot] = try await withCheckedThrowingContinuation { continuation in
+            let _: MPVNodeValue = try await withCheckedThrowingContinuation { continuation in
                 engine.queue.sync {
                     engine.mediaSource = .init(url: source)
                     engine.securityScopedURL = source

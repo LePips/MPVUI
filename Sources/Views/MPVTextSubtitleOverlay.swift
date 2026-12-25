@@ -63,7 +63,8 @@ public struct MPVTextSubtitleOverlay<Caption: View>: View {
                 insets: insets,
                 spacing: spacing
             ) {
-                ForEach(Array(regions.enumerated()), id: \.offset) { _, region in
+                ForEach(regions.indices, id: \.self) { index in
+                    let region = regions[index]
                     let placement = MPVSubtitleGeometry.placement(region)
                     let vertical = placement.map { $0.writingDirection != .horizontal } ?? false
 

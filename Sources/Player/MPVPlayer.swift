@@ -707,22 +707,14 @@ public final class MPVPlayer {
     public func textSubtitleSnapshots(
         for track: MPVMediaTrackIdentifier
     ) async throws -> [TimedTextSubtitleSnapshot] {
-        guard let engine else { throw MPVPlayerError.clientUnavailable }
-
-        let generation = playbackGeneration
-        let snapshots = try await engine.textSubtitleSnapshots(for: track)
-
-        try Task.checkCancellation()
-        guard generation == playbackGeneration else { throw CancellationError() }
-
-        return snapshots
+        try await readTextSubtitles { try await $0.textSubtitleSnapshots(for: track) }
     }
 
     /// Returns all text cues containing a source timestamp (`start <= time < end`).
     ///
-    /// Returns an empty snapshot in a gap. Has the same source requirements and
-    /// scan cost as ``textSubtitleSnapshots(for:)``. For repeated queries, read
-    /// all snapshots once and use ``TimedTextSubtitleSnapshot/contains(_:)``.
+    /// Returns an empty snapshot in a gap. Scans the same source as
+    /// ``textSubtitleSnapshots(for:)`` and builds only the requested presentation.
+    /// For repeated queries, read all snapshots once and use ``TimedTextSubtitleSnapshot/contains(_:)``.
     ///
     /// - Parameters:
     ///   - track: The identifier of a text subtitle track in the current media.
@@ -732,8 +724,7 @@ public final class MPVPlayer {
         for track: MPVMediaTrackIdentifier,
         at timestamp: Duration
     ) async throws -> TextSubtitleSnapshot {
-        let snapshots = try await textSubtitleSnapshots(for: track)
-        return snapshots.first { $0.contains(timestamp) }?.snapshot ?? TextSubtitleSnapshot()
+        try await readTextSubtitles { try await $0.textSubtitleSnapshot(for: track, at: timestamp) }
     }
 
     /// Requests features before selecting native subtitles or configuring zoom and
@@ -818,6 +809,18 @@ public final class MPVPlayer {
         storedExternalPlayback = controller
 
         return controller
+    }
+
+    private func readTextSubtitles<Value: Sendable>(_ read: @Sendable (MPVSession) async throws -> Value) async throws -> Value {
+        guard let engine else { throw MPVPlayerError.clientUnavailable }
+
+        let generation = playbackGeneration
+        let result = try await read(engine)
+
+        try Task.checkCancellation()
+        guard generation == playbackGeneration else { throw CancellationError() }
+
+        return result
     }
 
     private func readAudioMeter<Value: Sendable>(_ read: @Sendable (MPVSession) async -> Value?) async -> Value? {

@@ -1,9 +1,36 @@
 import CMPV
 import Foundation
 
+extension RandomAccessCollection {
+
+    // Validate every native entry, but share the published array while the
+    // projected values match. Invalid entries don't consume an output slot.
+    func compactMap<Value: Equatable>(reusing previous: [Value], _ transform: (Element) -> Value?) -> [Value] {
+        var matched = 0
+        var result: [Value] = []
+        for entry in self {
+            guard let value = transform(entry) else { continue }
+
+            if result.isEmpty {
+                if matched < previous.count, previous[matched] == value {
+                    matched += 1
+                    continue
+                }
+                result.reserveCapacity(count)
+                result.append(contentsOf: previous.prefix(matched))
+            }
+            result.append(value)
+        }
+        if !result.isEmpty {
+            return result
+        }
+        return matched == previous.count ? previous : Array(previous.prefix(matched))
+    }
+}
+
 /// A Swift copy of an `mpv_node`, independent of C pointer lifetimes.
 /// Copy event nodes before reading the next event, which invalidates them.
-package indirect enum MPVNodeValue: Equatable, Sendable {
+package enum MPVNodeValue: Equatable, Sendable {
 
     case none
     case string(String)
