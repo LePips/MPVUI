@@ -255,6 +255,10 @@ package extension MPVSession {
         queue.async { [weak self] in
             guard let self, !self.isClosed, self.isDisplaySwitchInProgress != switching else { return }
 
+            if switching, self.isFileLoaded {
+                // A raw command can precede its property notification on this queue.
+                self.refreshPauseState()
+            }
             self.isDisplaySwitchInProgress = switching
             self.applyDisplayPause()
             if self.playbackRequestIsActive {
@@ -321,6 +325,27 @@ package extension MPVSession {
         publishFatalError(error)
     }
 
+    // An unusable client cannot service seeks or track imports. Preserve the
+    // destination and pause intent so a different surface can retry the load.
+    internal func failInitialization(_ error: MPVPlayerError, globally: Bool) {
+        guard playbackRequestIsActive else {
+            destroyHandle(preservePlayback: true)
+            publishFatalError(error, globally: globally)
+            return
+        }
+
+        // A failed, unsent wait must not move the retry position.
+        seeks.cancelWaiter(throwing: error)
+        let destination = seeks.pendingDestination() ?? .init(position: lastPosition, precision: .exact)
+        if isFileLoaded {
+            refreshPauseState()
+        }
+        retirePlayback(forSurfaceRetry: true)
+        publishFatalError(error, globally: globally)
+        seeks.prepareLoad(at: destination)
+        needsSourceLoad = true
+    }
+
     func frameStep(backward: Bool) {
         command(.init([backward ? "frame-back-step" : "frame-step"]))
     }
@@ -365,16 +390,6 @@ package extension MPVSession {
             arguments += ["-1", "start=\(Self.format(start))"]
         }
 
-        // Apply the transport state before mpv can start the new file, including
-        // replacements on a client that was previously playing.
-        let pauseStatus = applyNativePause()
-
-        guard pauseStatus >= 0 else {
-            failActivePlayback(.loadFailed(code: pauseStatus, message: mpvErrorMessage(pauseStatus)))
-
-            return
-        }
-
         requestedPlaylistEntryID = nil
         resetPlaylistExpansion()
 
@@ -382,18 +397,20 @@ package extension MPVSession {
         let (status, result) = runCommandReturningValue(arguments)
 
         guard status >= 0 else {
-            isLoading = false
-            needsSourceLoad = false
-            playbackRequestIsActive = false
-
-            publishFatalError(
-                .loadFailed(code: status, message: mpvErrorMessage(status))
-            )
-
+            // A rejected replacement leaves the previous file running.
+            failActivePlayback(.loadFailed(code: status, message: mpvErrorMessage(status)))
             return
         }
 
         requestedPlaylistEntryID = result?.mapValue?["playlist_entry_id"]?.integerValue
+
+        // Replace the previous item before changing pause. Otherwise it can briefly
+        // resume or reassert keep-open's EOF pause. The preload hook gates decoding.
+        let pauseStatus = applyNativePause()
+        guard pauseStatus >= 0 else {
+            failActivePlayback(.loadFailed(code: pauseStatus, message: mpvErrorMessage(pauseStatus)))
+            return
+        }
 
         // The replacement command aborts the old item before its held hook is
         // released, so it cannot briefly start audio during source changes.
@@ -435,12 +452,7 @@ package extension MPVSession {
         let status = setPropertyImmediately("vid", to: selection)
 
         guard status >= 0 else {
-            _ = runCommand(["stop"])
-            releasePendingPreload()
-            isLoading = false
-            playbackRequestIsActive = false
-            publishFatalError(.loadFailed(code: status, message: mpvErrorMessage(status)))
-
+            failActivePlayback(.loadFailed(code: status, message: mpvErrorMessage(status)))
             return
         }
 
@@ -536,38 +548,11 @@ package extension MPVSession {
         }
     }
 
-    private func retirePlayback() {
-        // Keep the source for explicit replay. Do not capture a new position
-        // or restart a stopped load when the surface changes.
-        playbackRequestIsActive = false
-        isStoppedForResourceRelease = true
-        requestedPlaylistEntryID = nil
-        activePlaylistEntryID = nil
-        isLoading = false
-        isFileLoaded = false
-        isSeeking = false
-        isPausedForCache = false
-        isIdle = true
-        isPaused = true
-        didReachEnd = false
-        hasPlaybackStarted = false
-        shouldAutoPlay = false
-        isWaitingForDisplayPreparation = false
-        needsSourceLoad = false
-        destroyHandle(preservePlayback: true)
-        stopSecurityScopedAccess()
-        stopExternalSecurityScopedAccess()
+    internal func replayCurrentSource() {
+        reloadCurrentSource(at: seeks.queued ?? .init(position: seeks.startTime?.clampPositiveOrZero ?? .zero, precision: .exact))
     }
 
-    private func releaseDisplayPreparation() {
-        isWaitingForDisplayPreparation = false
-        guard playbackRequestIsActive, fatalPlaybackError == nil else { return }
-
-        applyDisplayPause()
-        refreshState()
-    }
-
-    private func applyDisplayPause() {
+    internal func applyDisplayPause() {
         guard playbackRequestIsActive, handle != nil else { return }
 
         let status = applyNativePause()
@@ -580,19 +565,28 @@ package extension MPVSession {
         }
     }
 
-    private func applyNativePause() -> Int32 {
-        setPropertyImmediately("pause", to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isPlaybackHeldForDisplay))
+    // Native commands and frame stepping can change intent. A display hold or
+    // mpv's automatic keep-open pause at EOF must not replace it.
+    func refreshPauseState() {
+        if isPlaybackHeldForDisplay {
+            isPaused = !shouldAutoPlay
+        } else if let paused = getFlag("pause") {
+            isPaused = paused
+            if !paused || getFlag("eof-reached") != true {
+                shouldAutoPlay = !paused
+            }
+        }
     }
 
-    private func setPlayingImmediately(_ playing: Bool) {
+    internal func setPlayingImmediately(_ playing: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !isClosed else { return }
 
         shouldAutoPlay = playing
         isPaused = !playing
 
-        if playing, !isFileLoaded, !isLoading, sourceURL != nil {
-            reloadCurrentSource(at: seeks.queued ?? .init(position: seeks.startTime?.clampPositiveOrZero ?? .zero, precision: .exact))
+        if playing, !isLoading, sourceURL != nil, !isFileLoaded || (didReachEnd && seeks.inFlight == nil) {
+            replayCurrentSource()
             return
         }
 
@@ -608,5 +602,41 @@ package extension MPVSession {
         if handle != nil {
             refreshState()
         }
+    }
+
+    private func retirePlayback(forSurfaceRetry: Bool = false) {
+        // Keep the source for explicit replay. Surface changes must not restart a stopped item.
+        playbackRequestIsActive = false
+        if !forSurfaceRetry {
+            isStoppedForResourceRelease = true
+            isPaused = true
+            shouldAutoPlay = false
+            isWaitingForDisplayPreparation = false
+        }
+        requestedPlaylistEntryID = nil
+        activePlaylistEntryID = nil
+        isLoading = false
+        isFileLoaded = false
+        isSeeking = false
+        isPausedForCache = false
+        isIdle = true
+        didReachEnd = false
+        hasPlaybackStarted = false
+        needsSourceLoad = false
+        destroyHandle(preservePlayback: true)
+        stopSecurityScopedAccess()
+        stopExternalSecurityScopedAccess()
+    }
+
+    private func releaseDisplayPreparation() {
+        isWaitingForDisplayPreparation = false
+        guard playbackRequestIsActive, fatalPlaybackError == nil else { return }
+
+        applyDisplayPause()
+        refreshState()
+    }
+
+    private func applyNativePause() -> Int32 {
+        setPropertyImmediately("pause", to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isPlaybackHeldForDisplay))
     }
 }

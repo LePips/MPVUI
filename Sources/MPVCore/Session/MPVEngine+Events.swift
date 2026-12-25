@@ -311,6 +311,11 @@ package extension MPVSession {
             isSeeking = false
             isIdle = false
             hasPlaybackStarted = true
+            if didReachEnd {
+                // A restart can precede the EOF flag notification when seeking
+                // away from a retained last frame.
+                didReachEnd = getFlag("eof-reached") ?? didReachEnd
+            }
             if bufferingPhase == .seek, seeks.inFlight?.sawSeek == true {
                 bufferingPhase = .seekRefill
             }
@@ -343,7 +348,9 @@ package extension MPVSession {
             refreshTextSubtitleSnapshot()
             refreshState()
 
-            publish(.playbackReady(true))
+            if !lastState.isTerminal {
+                publish(.playbackReady(true))
+            }
 
             // FILE_LOADED can publish .paused before a frame exists. A restart
             // also occurs for paused playback after its first frame is ready.
@@ -452,8 +459,7 @@ package extension MPVSession {
 
             if playbackRequestIsActive {
                 // The last property change for each of these may have been lost.
-                // Preserve user intent while display matching holds native pause.
-                isPaused = isPlaybackHeldForDisplay ? !shouldAutoPlay : (getFlag("pause") ?? isPaused)
+                refreshPauseState()
                 isSeeking = getFlag("seeking") ?? isSeeking
                 isIdle = getFlag("idle-active") ?? isIdle
                 didReachEnd = getFlag("eof-reached") ?? didReachEnd
@@ -540,7 +546,7 @@ package extension MPVSession {
 
         switch name {
         case "pause":
-            isPaused = isPlaybackHeldForDisplay ? !shouldAutoPlay : (getFlag(name) ?? isPaused)
+            refreshPauseState()
             refreshState()
 
         case "core-idle", "idle-active":
@@ -649,9 +655,7 @@ package extension MPVSession {
         }
         guard let data = event.data else {
             seeks.reset()
-            playbackRequestIsActive = false
-            publishState(.ended)
-
+            finishPlayback(reason: MPV_END_FILE_REASON_EOF)
             return
         }
 

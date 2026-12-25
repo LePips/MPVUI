@@ -286,7 +286,23 @@ package extension MPVSession {
                 self.createStoppedClientForExplicitCommandIfNeeded()
             }
 
-            let status = self.withExternalTrackFallback(for: command.property.map(Self.canonicalOptionName)) {
+            // A display hold already set mpv's pause flag. Apply explicit clock
+            // commands to the user's intent without briefly releasing the hold.
+            let property = command.property.map(Self.canonicalOptionName)
+            if self.playbackRequestIsActive, self.isPlaybackHeldForDisplay, property == "pause" {
+                if command.name == "set", command.arguments.count == 2, let value = command.arguments.last,
+                   value == "yes" || value == "no"
+                {
+                    self.setPlayingImmediately(value == "no")
+                    return
+                }
+                if command.name == "cycle", command.arguments.count == 1 {
+                    self.setPlayingImmediately(!self.shouldAutoPlay)
+                    return
+                }
+            }
+
+            let status = self.withExternalTrackFallback(for: property) {
                 self.runCommand(command)
             }
             self.finishRawCommand(command, status: status)
@@ -389,8 +405,7 @@ package extension MPVSession {
         guard !name.contains("\0"), !value.contains("\0") else { return MPV_ERROR_INVALID_PARAMETER.rawValue }
         guard let handle else { return MPV_ERROR_UNINITIALIZED.rawValue }
 
-        let property = MPVOptionOwnership.normalizedProperty(name)
-        let effectiveValue = renderTarget == nil && ["vid", "video"].contains(property) ? "no" : value
+        let effectiveValue = renderTarget == nil && ["vid", "video"].contains(MPVOptionOwnership.normalizedProperty(name)) ? "no" : value
         let status = native.setProperty(handle, name, effectiveValue)
 
         if status >= 0 {
@@ -487,6 +502,15 @@ package extension MPVSession {
     }
 
     private func didWriteProperty(_ name: String) {
+        if name == "pause", playbackRequestIsActive, let paused = getFlag("pause") {
+            // An explicit pause at keep-open EOF may not generate a notification.
+            shouldAutoPlay = !paused
+            isPaused = paused
+            if isPlaybackHeldForDisplay, !paused {
+                applyDisplayPause()
+            }
+            refreshState()
+        }
         if MPVOptionOwnership.timelineProperties.contains(name) {
             seeks.reset()
             retireSeekBuffering()

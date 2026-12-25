@@ -117,7 +117,7 @@ package extension MPVSession {
                     renderingQuality: self.requestedRenderingQuality
                 )
 
-                self.createHandle()
+                self.createHandleForSurface()
 
                 return
             }
@@ -148,7 +148,7 @@ package extension MPVSession {
 
             self.renderTarget = target
             self.outputHeadroom = max(1, target.outputHeadroom)
-            self.createHandle()
+            self.createHandleForSurface()
         }
     }
 
@@ -284,6 +284,14 @@ package extension MPVSession {
             queue.sync {
                 detachCurrentRenderTargetImmediately()
             }
+        }
+    }
+
+    private func createHandleForSurface() {
+        if needsSourceLoad, !playbackRequestIsActive {
+            replayCurrentSource()
+        } else {
+            createHandle()
         }
     }
 
@@ -480,7 +488,7 @@ package extension MPVSession {
 
         renderTarget = nil
 
-        if needsSourceLoad {
+        if needsSourceLoad, playbackRequestIsActive {
             createHandle()
         }
 
@@ -557,7 +565,7 @@ package extension MPVSession {
             loadPendingSourceIfPossible()
             refreshMediaInformation()
         } catch {
-            publishFatalError(error)
+            failInitialization(error, globally: false)
         }
     }
 }

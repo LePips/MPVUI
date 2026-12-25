@@ -39,16 +39,15 @@ package extension MPVSession {
 
         guard !isClosed, handle == nil, !didRejectNativeOutput, allowStopped || !isStoppedForResourceRelease else { return }
 
+        // Only a replay or a new surface can reactivate a failed load.
+        guard !needsSourceLoad || playbackRequestIsActive else { return }
+
         resetMediaObservations()
         liveConfigurationFailure = nil
         fatalPlaybackError = nil
 
         guard let newHandle = mpv_create() else {
-            publishFatalError(
-                .clientCreationFailed,
-                globally: true
-            )
-
+            failInitialization(.clientCreationFailed, globally: true)
             return
         }
 
@@ -185,11 +184,10 @@ package extension MPVSession {
             try check(mpv_hook_add(newHandle, 0, "on_preloaded", 0), context: "Observe available tracks")
             try observeProperties()
         } catch {
-            publishFatalError(error, globally: true)
             mpv_destroy(newHandle)
             handle = nil
             renderingResolution = nil
-
+            failInitialization(error, globally: true)
             return
         }
 
@@ -252,9 +250,7 @@ package extension MPVSession {
             needsSourceLoad = sourceURL != nil
             seeks.prepareLoad(at: destination)
 
-            if !isPlaybackHeldForDisplay {
-                shouldAutoPlay = !(getFlag("pause") ?? isPaused)
-            }
+            refreshPauseState()
 
             snapshotRuntimeProperties()
         }

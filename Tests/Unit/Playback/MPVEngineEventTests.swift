@@ -644,6 +644,23 @@ struct MPVEngineEventTests {
     }
 
     @Test
+    func `a restart while the player is held at EOF cannot restore readiness`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            engine.didReachEnd = true
+            engine.refreshState()
+            var event = mpv_event()
+            event.event_id = MPV_EVENT_PLAYBACK_RESTART
+            engine.handleEvent(event)
+            #expect(engine.latestSnapshot.state == .ended)
+            #expect(!engine.latestSnapshot.isPlaybackReady)
+        }
+    }
+
+    @Test
     func `missing payloads and unknown events do not dereference unavailable native storage`() {
         let engine = MPVSession(configuration: .init()) { _ in }
 
@@ -658,12 +675,15 @@ struct MPVEngineEventTests {
                 #expect(engine.lastState == .idle)
             }
 
+            engine.isFileLoaded = true
+            engine.hasPlaybackStarted = true
             var event = mpv_event()
             event.event_id = MPV_EVENT_END_FILE
             engine.handleEvent(event)
 
             #expect(engine.lastState == .ended)
             #expect(!engine.playbackRequestIsActive)
+            #expect(engine.didReachEnd && !engine.isFileLoaded && !engine.hasPlaybackStarted)
             event.event_id = MPV_EVENT_SHUTDOWN
             engine.handleEvent(event)
 
