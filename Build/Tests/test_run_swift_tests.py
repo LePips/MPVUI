@@ -13,8 +13,9 @@ class SwiftTestRunnerTests(unittest.TestCase):
             root = Path(directory) / "project's checkout"
             events = []
 
-            def prepare(output):
+            def prepare(output, *, include_inband_dolby_vision):
                 self.assertEqual(output, root / ".build/test-media")
+                self.assertTrue(include_inband_dolby_vision)
                 output.mkdir(parents=True)
                 (output / "baseline.mp4").write_bytes(b"fixture")
                 events.append("prepare")

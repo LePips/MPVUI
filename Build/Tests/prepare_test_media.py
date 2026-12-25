@@ -202,7 +202,7 @@ def tool_environment():
     return environment
 
 
-def prepare(output, groups=tuple(GROUPS)):
+def prepare(output, groups=tuple(GROUPS), *, include_inband_dolby_vision=False):
     unknown = set(groups) - GROUPS.keys()
     if unknown:
         raise ValueError(f"Unknown test media groups: {', '.join(sorted(unknown))}")
@@ -287,10 +287,12 @@ def prepare(output, groups=tuple(GROUPS)):
                 cached = {"recipe": recipe, "files": checksums}
                 state[group] = cached
                 write_json(state_path, state)
+        if include_inband_dolby_vision:
+            prepare_inband_dolby_vision(output)
 
 
 def prepare_inband_dolby_vision(output, chart=None):
-    """Derive the optional untagged Dolby Vision stream for Android detection tests from the local chart."""
+    """Derive the optional untagged Dolby Vision stream for macOS and Android tests from the local chart."""
     source = Path(chart or os.environ.get("MPVUI_DOLBY_VISION_CHART") or DOLBY_VISION_CHART)
     target = output / INBAND_DOLBY_VISION
     if not source.is_file():
@@ -341,9 +343,7 @@ def main():
     parser.add_argument("--group", action="append", choices=GROUPS, help="Generate only this group (repeatable); default: all groups")
     args = parser.parse_args()
     try:
-        prepare(args.output, args.group or tuple(GROUPS))
-        if not args.group:
-            prepare_inband_dolby_vision(args.output.resolve())
+        prepare(args.output, args.group or tuple(GROUPS), include_inband_dolby_vision=not args.group)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Test media preparation failed: {error}\n")
 

@@ -22,7 +22,7 @@ def main(argv=None):
     command = ["swift", "test", "--package-path", str(ROOT), "--no-parallel", *arguments]
     inspection = {"-h", "--help", "--version", "--list-tests", "--show-codecov-path"}
     if not inspection.intersection(arguments) and arguments[:1] != ["list"]:
-        prepare(ROOT / ".build/test-media")
+        prepare(ROOT / ".build/test-media", include_inband_dolby_vision=True)
         command = keep_awake(command)
     return subprocess.run(command, cwd=ROOT).returncode
 

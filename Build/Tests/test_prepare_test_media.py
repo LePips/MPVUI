@@ -161,6 +161,12 @@ class TestMediaPreparationTests(unittest.TestCase):
         self.assertNotIn("retired", state)
         self.assertNotIn("image-retired.webp", state["image"]["files"])
 
+    def test_playback_preparation_derives_inband_media_even_with_cached_groups(self):
+        self.prepare()
+        with patch.object(media, "prepare_inband_dolby_vision") as derive:
+            media.prepare(self.output, include_inband_dolby_vision=True)
+        derive.assert_called_once_with(self.output.resolve())
+
     def test_inband_dolby_vision_derives_from_the_chart_and_survives_preparation(self):
         self.output.mkdir()
         chart = Path(self.directory.name) / "chart.mp4"
