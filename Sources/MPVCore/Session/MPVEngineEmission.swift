@@ -13,6 +13,8 @@ package struct MPVEngineEmission: Sendable {
 
 package enum MPVEngineDelivery: Sendable {
 
-    case update(MPVEngineEmission)
-    case barrier(CheckedContinuation<Void, Never>)
+    case observersOnly
+    case presentation(MPVSession.Sink)
+    // Release the sink while retaining the ordering boundary for queued work.
+    case finished
 }

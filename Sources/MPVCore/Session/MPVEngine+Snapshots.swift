@@ -242,7 +242,6 @@ package extension MPVSession {
         guard fatalPlaybackError == nil || state.isTerminal else { return }
 
         if lastPublishedPaused != isPaused {
-            lastPublishedPaused = isPaused
             publish(.paused(isPaused))
         }
 
@@ -315,12 +314,24 @@ package extension MPVSession {
     }
 
     func refreshAudioState() {
-        let volume = clamped(getDouble("volume") ?? desiredProperties["volume"].flatMap(Double.init) ?? configuration.volume, to: 0 ... 100)
+        let savedVolume = desiredProperties["volume"].flatMap(Double.init)
+        let savedRate = desiredProperties["speed"].flatMap(Double.init)
+        let volume = clamped(getDouble("volume") ?? savedVolume ?? configuration.volume, to: 0 ... 100)
         let isMuted = getFlag("mute") ?? (desiredProperties["mute"] == "yes")
-        let playbackRate = getDouble("speed") ?? desiredProperties["speed"].flatMap(Double.init) ?? configuration.playbackRate
-        desiredProperties["volume"] = Self.format(volume)
-        desiredProperties["mute"] = isMuted ? "yes" : "no"
-        desiredProperties["speed"] = Self.format(playbackRate)
+        let playbackRate = getDouble("speed") ?? savedRate ?? configuration.playbackRate
+
+        // Typed controls already saved the formatted value before their native
+        // notifications arrive. Reconcile only values changed by the client.
+        if savedVolume != volume {
+            desiredProperties["volume"] = Self.format(volume)
+        }
+        if savedRate != playbackRate {
+            desiredProperties["speed"] = Self.format(playbackRate)
+        }
+        let mute = isMuted ? "yes" : "no"
+        if desiredProperties["mute"] != mute {
+            desiredProperties["mute"] = mute
+        }
         publish(.audio(volume: volume, isMuted: isMuted, playbackRate: playbackRate))
     }
 
@@ -455,18 +466,7 @@ package extension MPVSession {
     }
 
     func publish(_ update: MPVEngineUpdate) {
-        record(update)
-        lifecycleDiagnostics.engineActivity.publishedUpdates &+= 1
-
-        updateContinuation.yield(
-            .update(
-                MPVEngineEmission(
-                    generation: currentGeneration,
-                    update: update,
-                    snapshot: latestSnapshot
-                )
-            )
-        )
+        publish(update, generation: currentGeneration)
     }
 
     func publishFatalError(_ error: MPVPlayerError, globally: Bool = false) {
@@ -502,18 +502,18 @@ package extension MPVSession {
     }
 
     func publishGlobally(_ update: MPVEngineUpdate) {
+        publish(update, generation: nil)
+    }
+
+    private func publish(_ update: MPVEngineUpdate, generation: UInt64?) {
         record(update)
         lifecycleDiagnostics.engineActivity.publishedUpdates &+= 1
+        guard case let .presentation(sink) = updateDelivery else { return }
 
-        updateContinuation.yield(
-            .update(
-                MPVEngineEmission(
-                    generation: nil,
-                    update: update,
-                    snapshot: latestSnapshot
-                )
-            )
-        )
+        // Dispatch directly from the serial engine queue. Retain only the
+        // copied emission and its sink while the main queue catches up.
+        let emission = MPVEngineEmission(generation: generation, update: update, snapshot: latestSnapshot)
+        DispatchQueue.main.async { sink(emission) }
     }
 
     private func updateStalls(_ state: MPVPlaybackState) {

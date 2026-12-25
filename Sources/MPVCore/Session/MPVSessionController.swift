@@ -79,17 +79,14 @@ public final class MPVSessionController {
     public init(session: MPVSession) {
         self.session = session
         configuration = session.configuration
-        apply(session.snapshot)
-
-        let events = session.makeEventStream()
+        let (initial, snapshots) = session.observeSnapshots()
+        apply(initial)
 
         delivery = Task { [weak self] in
-            for await event in events {
+            for await snapshot in snapshots {
                 guard !Task.isCancelled else { break }
 
-                if case let .snapshot(snapshot) = event {
-                    self?.apply(snapshot)
-                }
+                self?.apply(snapshot)
             }
         }
     }
@@ -231,6 +228,19 @@ public final class MPVSessionController {
             playbackRate = value.playbackRate
         }
 
+        // Timing and cache samples do not change the renderer or the set
+        // of requested features. Only rescan tracks when an input changes.
+        if videoFeatureRequestResult?.requestedFeatures != value.requestedVideoFeatures ||
+            (value.requestedVideoFeatures != nil &&
+                (videoOutput != value.mediaInformation.hdr.presentation.backend ||
+                    dolbyVisionStatus != value.dolbyVision || mediaInformation.tracks != value.mediaInformation.tracks))
+        {
+            let result = value.videoFeatureRequestResult
+            if videoFeatureRequestResult != result {
+                videoFeatureRequestResult = result
+            }
+        }
+
         if mediaInformation != value.mediaInformation {
             mediaInformation = value.mediaInformation
         }
@@ -261,10 +271,6 @@ public final class MPVSessionController {
 
         if lastError != value.error {
             lastError = value.error
-        }
-
-        if videoFeatureRequestResult != value.videoFeatureRequestResult {
-            videoFeatureRequestResult = value.videoFeatureRequestResult
         }
 
         if currentChapterIndex != value.currentChapterIndex {

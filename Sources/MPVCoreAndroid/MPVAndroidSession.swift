@@ -80,6 +80,6 @@ public enum MPVAndroidSession {
             ]
         }
 
-        return MPVSession(settings: configuration, platform: platform) { _ in }
+        return MPVSession(settings: configuration, platform: platform)
     }
 }

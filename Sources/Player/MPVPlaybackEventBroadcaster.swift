@@ -9,11 +9,12 @@ final class MPVPlaybackEventBroadcaster {
     private var timing: [UUID: AsyncStream<MPVPlaybackTiming>.Continuation] = [:]
     private var features: MPVVideoFeatureCapabilities?
 
-    func subscribe() -> AsyncStream<MPVPlaybackEvent> {
+    func subscribe(replaying initial: MPVSessionSnapshot? = nil) -> AsyncStream<MPVPlaybackEvent> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<MPVPlaybackEvent>.makeStream()
         events[id] = continuation
-        continuation.yield(.init(generation: snapshot.generation, change: .snapshot(snapshot)))
+        let replay = initial ?? snapshot
+        continuation.yield(.init(generation: replay.generation, change: .snapshot(replay)))
         continuation.onTermination = { [weak self] _ in
             Task { @MainActor in
                 self?.events.removeValue(forKey: id)
@@ -38,13 +39,63 @@ final class MPVPlaybackEventBroadcaster {
     func reset(_ value: MPVSessionSnapshot) {
         snapshot = value
         features = nil
-        publish(.snapshot(value))
+        if !events.isEmpty {
+            publish(.snapshot(value))
+        }
         publishTiming()
     }
 
-    func update(_ value: MPVSessionSnapshot, features: MPVVideoFeatureCapabilities) {
-        let previous = snapshot
-        snapshot = value
+    func update(
+        _ value: MPVSessionSnapshot,
+        after update: MPVEngineUpdate? = nil,
+        features: @autoclosure () -> MPVVideoFeatureCapabilities
+    ) {
+        let timingChanged = !timing.isEmpty && (
+            snapshot.position != value.position || snapshot.duration != value.duration ||
+                snapshot.isSeekable != value.isSeekable || snapshot.generation != value.generation || snapshot.buffer != value.buffer
+        )
+        let replayOnly = switch update {
+        case .timing, .buffer, .frameRate, .diagnostics, .color, .videoFrame, .textSubtitles: true
+        default: false
+        }
+
+        // These samples update replay and dedicated streams without changing
+        // lifecycle, tracks, audio settings or renderer capabilities.
+        if replayOnly, self.features != nil, snapshot.generation == value.generation {
+            snapshot = value
+        } else {
+            let previous = snapshot
+            snapshot = value
+            let currentFeatures = features()
+            if !events.isEmpty {
+                publishChanges(from: previous, to: value, features: currentFeatures)
+            }
+            self.features = currentFeatures
+        }
+        if timingChanged {
+            publishTiming()
+        }
+    }
+
+    func publish(_ change: MPVPlaybackEvent.Change) {
+        let event = MPVPlaybackEvent(generation: snapshot.generation, change: change)
+        for continuation in events.values {
+            continuation.yield(event)
+        }
+    }
+
+    func terminate() {
+        for continuation in events.values {
+            continuation.finish()
+        }
+        for continuation in timing.values {
+            continuation.finish()
+        }
+        events.removeAll()
+        timing.removeAll()
+    }
+
+    private func publishChanges(from previous: MPVSessionSnapshot, to value: MPVSessionSnapshot, features: MPVVideoFeatureCapabilities) {
         if previous.isPlaybackReady != value.isPlaybackReady {
             publish(.readinessChanged(value.isPlaybackReady))
         }
@@ -68,33 +119,13 @@ final class MPVPlaybackEventBroadcaster {
             publish(.chapterChanged(value.currentChapterIndex))
         }
         if self.features != features {
-            self.features = features
             publish(.videoFeaturesChanged(features))
         }
-        if MPVPlaybackTiming(snapshot: previous) != MPVPlaybackTiming(snapshot: value) {
-            publishTiming()
-        }
-    }
-
-    func publish(_ change: MPVPlaybackEvent.Change) {
-        let event = MPVPlaybackEvent(generation: snapshot.generation, change: change)
-        for continuation in events.values {
-            continuation.yield(event)
-        }
-    }
-
-    func terminate() {
-        for continuation in events.values {
-            continuation.finish()
-        }
-        for continuation in timing.values {
-            continuation.finish()
-        }
-        events.removeAll()
-        timing.removeAll()
     }
 
     private func publishTiming() {
+        guard !timing.isEmpty else { return }
+
         let value = MPVPlaybackTiming(snapshot: snapshot)
         for continuation in timing.values {
             continuation.yield(value)

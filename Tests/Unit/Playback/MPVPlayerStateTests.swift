@@ -30,6 +30,50 @@ struct MPVPlayerStateTests {
 
     @MainActor
     @Test
+    func `filtered track lists share storage until tracks change and stay observable`() async {
+        let player = MPVPlayer()
+        var snapshot = MPVSessionSnapshot()
+        func apply(_ update: MPVEngineUpdate) {
+            snapshot.apply(update)
+            player.apply(.init(generation: 0, update: update, snapshot: snapshot))
+        }
+
+        let tracks: [MPVMediaTrack] = [
+            .init(id: 1, type: .audio, isSelected: true),
+            .init(id: 1, type: .video),
+            .init(id: 1, type: .subtitle),
+            .init(id: 2, type: .audio),
+        ]
+        #expect(player.audioTracks.isEmpty)
+        apply(.media(.init(tracks: tracks)))
+        let original = player.audioTracks
+        #expect(original == [tracks[0], tracks[3]])
+        #expect(player.videoTracks == [tracks[1]] && player.subtitleTracks == [tracks[2]])
+        apply(.timing(position: .seconds(1), duration: .seconds(30), isSeekable: true))
+        apply(.frameRate(24))
+        apply(.media(.init(title: "Movie", tracks: tracks)))
+        let reused = original.withUnsafeBufferPointer { prior in
+            player.audioTracks.withUnsafeBufferPointer { $0.baseAddress == prior.baseAddress }
+        }
+        #expect(reused)
+        await confirmation("A cached read observes track selection") { change in
+            withObservationTracking {
+                _ = player.audioTracks
+            } onChange: {
+                change()
+            }
+            var updated = tracks
+            updated[0] = .init(id: 1, type: .audio)
+            updated[3] = .init(id: 2, type: .audio, isSelected: true)
+            apply(.media(.init(tracks: updated)))
+        }
+        #expect(original[0].isSelected && player.audioTracks.last?.isSelected == true)
+        apply(.media(.empty))
+        #expect(player.audioTracks.isEmpty && player.videoTracks.isEmpty && player.subtitleTracks.isEmpty)
+    }
+
+    @MainActor
+    @Test
     func `player reflects configuration before surface attachment`() {
         let configuration = MPVPlayerConfiguration(
             automaticallyPlays: false,

@@ -253,7 +253,7 @@ package extension MPVSession {
     /// mechanical pause separate from the user's play/pause intention.
     func setDisplaySwitchInProgress(_ switching: Bool) {
         queue.async { [weak self] in
-            guard let self, self.isDisplaySwitchInProgress != switching else { return }
+            guard let self, !self.isClosed, self.isDisplaySwitchInProgress != switching else { return }
 
             self.isDisplaySwitchInProgress = switching
             self.applyDisplayPause()
@@ -289,6 +289,9 @@ package extension MPVSession {
                 self.currentGeneration = generation
             }
 
+            // Subtitle clears, command errors and timing updates can all publish
+            // before the final state notification. They belong to the stopped generation.
+            self.latestSnapshot.apply(.state(.stopped))
             self.clearTextSubtitleSnapshot()
             self.fatalPlaybackError = nil
 
@@ -323,7 +326,9 @@ package extension MPVSession {
     }
 
     func setVolume(_ volume: Double) {
-        setProperty("volume", to: Self.format(clamped(volume, to: 0 ... 100)))
+        guard !volume.isNaN else { return }
+
+        setProperty("volume", to: Self.format(MPVSessionConfiguration.normalizedVolume(volume)))
     }
 
     func setMuted(_ muted: Bool) {
@@ -342,9 +347,9 @@ package extension MPVSession {
     }
 
     func setPlaybackRate(_ rate: Double) {
-        guard rate > 0 else { return }
+        guard rate.isFinite, rate > 0 else { return }
 
-        setProperty("speed", to: Self.format(clamped(rate, to: 0.01 ... 100)))
+        setProperty("speed", to: Self.format(MPVSessionConfiguration.normalizedPlaybackRate(rate)))
     }
 
     func loadPendingSourceIfPossible() {

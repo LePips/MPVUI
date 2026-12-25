@@ -16,6 +16,10 @@ final class TextSubtitleSnapshotBroadcaster: @unchecked Sendable {
     private let lock = NSLock()
     private var state = State()
 
+    var latest: TextSubtitleSnapshot {
+        lock.withLock { state.latest }
+    }
+
     func subscribe() -> AsyncStream<TextSubtitleSnapshot> {
         let (stream, continuation) = AsyncStream<TextSubtitleSnapshot>.makeStream(
             bufferingPolicy: .bufferingNewest(1)
@@ -56,7 +60,7 @@ final class TextSubtitleSnapshotBroadcaster: @unchecked Sendable {
 
         state.latest = snapshot
 
-        let continuations = Array(state.continuations.values)
+        let continuations = state.continuations.values
 
         lock.unlock()
 
@@ -83,7 +87,7 @@ final class TextSubtitleSnapshotBroadcaster: @unchecked Sendable {
         state.latest = TextSubtitleSnapshot()
         state.isTerminated = true
 
-        let continuations = Array(state.continuations.values)
+        let continuations = state.continuations.values
 
         state.continuations.removeAll()
         lock.unlock()

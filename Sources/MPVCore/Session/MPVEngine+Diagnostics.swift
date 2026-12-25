@@ -171,7 +171,7 @@ package extension MPVSession {
 
     func setDiagnosticsEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
-            guard let self, self.isDiagnosticsEnabled != enabled else { return }
+            guard let self, !self.isClosed, self.isDiagnosticsEnabled != enabled else { return }
 
             self.isDiagnosticsEnabled = enabled
             self.publish(.diagnostics(self.playbackDiagnostics))

@@ -9,6 +9,29 @@ import Testing
 struct MPVPlaybackRecoveryTests {
 
     @Test
+    func `clearing a recoverable error updates new subscribers and survives resume`() async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"], automaticallyPlays: false))
+        defer { player.stop() }
+        try player.load(TestPaths.testMedia("audio-pcm-stereo.mka"))
+        try await eventually("paused and ready") { player.isPlaybackReady && player.state == .paused }
+        player.setProperty("vo", to: "null")
+        try await eventually("reserved property rejected") { player.lastError == .reservedProperty(name: "vo") }
+        player.clearLastError()
+        var events = player.makeEventStream().makeAsyncIterator()
+        guard case let .snapshot(snapshot) = await events.next()?.change else {
+            Issue.record("Missing initial snapshot")
+            return
+        }
+
+        #expect(snapshot.error == nil)
+        player.play()
+        try await eventually("playback resumes") { player.state == .playing }
+        #expect(player.lastError == nil)
+        player.setProperty("wid", to: "1")
+        try await eventually("new errors remain visible") { player.lastError == .reservedProperty(name: "wid") }
+    }
+
+    @Test
     func `a rejected stop still retires the client and permits clean replay`() async throws {
         let engine = session()
         defer { engine.shutdownSynchronously() }

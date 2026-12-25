@@ -9,7 +9,7 @@ import Foundation
 /// permanently. Closed sessions reject further commands.
 public final class MPVSession: @unchecked Sendable {
 
-    package typealias Sink = @Sendable (MPVEngineEmission) async -> Void
+    package typealias Sink = @MainActor @Sendable (MPVEngineEmission) -> Void
 
     // MARK: - Handle and rendering state
 
@@ -30,19 +30,18 @@ public final class MPVSession: @unchecked Sendable {
     package var nextOperationID: UInt64 = 1
     package var isClosed = false
     package var latestSnapshot = MPVSessionSnapshot()
-    package var observers: [UUID: AsyncStream<MPVSessionEvent>.Continuation] = [:]
+    package var observers: [UUID: StreamObserver] = [:]
     package var nativeObservers: [UUID: @Sendable (MPVSessionEvent) -> Void] = [:]
     package let queue = DispatchQueue(label: "com.lepips.MPVUI.engine", qos: .userInitiated)
     package let queueKey = DispatchSpecificKey<UInt8>()
     package let queueValue: UInt8 = 1
     package let platform: MPVPlatformServices
     package let eventDrainSource: DispatchSourceUserDataAdd
-    package let updateContinuation: AsyncStream<MPVEngineDelivery>.Continuation
+    package var updateDelivery: MPVEngineDelivery
     package lazy var wakeupContext = WeakBox(self)
     package var isCoalescingPropertySnapshots = false
     package var pendingBufferSnapshot = false
     package var pendingMediaSnapshot = false
-
     package var handle: OpaquePointer?
     package var videoOutput: MPVSessionConfiguration.VideoOutput
     package var didFallbackFromAndroidNative = false
@@ -64,7 +63,6 @@ public final class MPVSession: @unchecked Sendable {
     package var shouldAutoPlay: Bool
     package var isDisplaySwitchInProgress = false
     package var isWaitingForDisplayPreparation = false
-
     package var securityScopedURL: URL?
     package var externalTracks: [ExternalTrack] = []
     package var externalTrackRequests: [ExternalTrackRequest] = []
@@ -147,8 +145,6 @@ public final class MPVSession: @unchecked Sendable {
 
     var requestedRenderingQuality: MPVRenderingQuality
 
-    private let updateDeliveryTask: Task<Void, Never>
-
     package var isInitialBufferingPending: Bool {
         bufferingPhase == .initial
     }
@@ -163,7 +159,7 @@ public final class MPVSession: @unchecked Sendable {
 
     // MARK: - Initialization and teardown
 
-    package init(settings configuration: MPVSessionConfiguration, platform: MPVPlatformServices, sink: @escaping Sink) {
+    package init(settings configuration: MPVSessionConfiguration, platform: MPVPlatformServices, sink: Sink? = nil) {
         requestedRenderingQuality = configuration.renderingQuality
         latestSnapshot.videoShaders = [.metal, .gpu, .automaticAndroid].contains(configuration.videoOutput) ? configuration.renderingQuality
             .shaderSources : []
@@ -176,23 +172,7 @@ public final class MPVSession: @unchecked Sendable {
         dolbyVisionResolver = MPVDolbyVisionStatusResolver(policy: configuration.dolbyVisionPolicy)
         videoOutput = configuration.videoOutput == .automaticAndroid ? .gpu : configuration.videoOutput
 
-        // This unified stream carries state and errors as well as diagnostics;
-        // it must remain lossless. If logging needs backpressure in the future,
-        // move logs to a separately bounded channel with explicit drop reporting.
-        let (updates, continuation) = AsyncStream<MPVEngineDelivery>.makeStream()
-        updateContinuation = continuation
-
-        updateDeliveryTask = Task {
-            for await update in updates {
-                switch update {
-                case let .update(emission):
-                    await sink(emission)
-                case let .barrier(continuation):
-                    continuation.resume()
-                }
-            }
-        }
-
+        updateDelivery = sink.map(MPVEngineDelivery.presentation) ?? .observersOnly
         shouldAutoPlay = configuration.automaticallyPlays
         seeks.reset(startTime: configuration.startTime)
 
@@ -230,8 +210,5 @@ public final class MPVSession: @unchecked Sendable {
         for observer in observers.values {
             observer.finish()
         }
-
-        updateContinuation.finish()
-        // Drain accepted updates and delivery barriers after finishing the stream.
     }
 }

@@ -26,9 +26,7 @@ extension MPVSession {
         platform.endSourceAccess = { $0.stopAccessingSecurityScopedResource() }
         platform.codecSupportsHardware = { MPVAppleHardwareProbe.supports($0) }
 
-        self.init(settings: configuration.sessionConfiguration, platform: platform, sink: { emission in
-            await sink(emission)
-        })
+        self.init(settings: configuration.sessionConfiguration, platform: platform, sink: sink)
     }
 
     private static func appleInitialOptions(configuration: MPVSessionConfiguration, target: MPVRenderTarget?, output: MPVVideoOutput) -> [(

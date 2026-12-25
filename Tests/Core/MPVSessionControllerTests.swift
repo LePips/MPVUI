@@ -8,6 +8,62 @@ import Testing
 struct MPVSessionControllerTests {
 
     @Test
+    func `controller subscription takes one baseline and preserves subsequent transitions through close`() async {
+        let session = MPVSession(settings: .init(), platform: .init())
+        session.queue.async { session.publishState(.playing) }
+        let (initial, updates) = session.observeSnapshots()
+        #expect(initial.state == .playing)
+
+        session.queue.async {
+            session.publishState(.buffering)
+            session.publish(.log(.init(prefix: "test", level: .info, message: "diagnostic")))
+            session.publishState(.playing)
+        }
+        session.close()
+
+        var states: [MPVPlaybackState] = []
+        for await snapshot in updates {
+            if snapshot.isClosed {
+                #expect(snapshot.state == .stopped && snapshot.isPaused && !snapshot.isPlaybackReady)
+            }
+            states.append(snapshot.state)
+        }
+        #expect(states.prefix(2).elementsEqual([.buffering, .playing]))
+        #expect(states.last == .stopped)
+        #expect(session.queue.sync { session.observers.isEmpty })
+
+        let (final, late) = session.observeSnapshots()
+        #expect(final.isClosed && final.state == .stopped)
+        var iterator = late.makeAsyncIterator()
+        #expect(await iterator.next() == nil)
+    }
+
+    @Test
+    func `controller reconciles renderer requests when capabilities change`() async throws {
+        let session = MPVSession(settings: .init(), platform: .init())
+        defer { session.close() }
+        _ = session.requestVideoFeatures([.nativeSubtitles])
+        let controller = MPVSessionController(session: session)
+        #expect(controller.videoFeatureRequestResult?.outcome == .awaitingVideoMetadata)
+
+        let tracks: [MPVMediaTrack] = [.init(id: 1, type: .video)]
+        session.queue.sync {
+            session.publish(.media(.init(tracks: tracks, hdr: .init(presentation: .init(backend: .sampleBuffer)))))
+        }
+        try await wait { controller.videoFeatureRequestResult?.outcome == .available }
+        session.queue.sync {
+            session.publish(.dolbyVision(.init(sourceProfile: 5)))
+        }
+        try await wait { controller.videoFeatureRequestResult?.outcome == .unavailable }
+        session.queue.sync {
+            session.publish(.media(.init(tracks: tracks, hdr: .init(presentation: .init(backend: .gpu)))))
+        }
+        try await wait { controller.videoFeatureRequestResult?.outcome == .available }
+        controller.stop()
+        try await wait { controller.videoFeatureRequestResult == nil }
+    }
+
+    @Test
     func `observable projection copies complete states without another native client`() async throws {
         let session = MPVSession(settings: .init(automaticallyPlays: false), platform: .init()) { _ in }
         defer { session.close() }

@@ -49,7 +49,13 @@ public final class MPVPlayer {
     public private(set) var bufferStatus: MPVBufferStatus = .empty
 
     /// Metadata, tracks, codecs, dimensions, and HDR information.
-    public private(set) var mediaInformation: MPVMediaInformation = .empty
+    public private(set) var mediaInformation: MPVMediaInformation = .empty {
+        didSet {
+            if !tracksByType.isEmpty, oldValue.tracks != mediaInformation.tracks {
+                tracksByType.removeAll(keepingCapacity: true)
+            }
+        }
+    }
 
     /// Decoder and rendering counters reported by the active engine.
     public private(set) var playbackDiagnostics = MPVPlaybackDiagnostics()
@@ -84,6 +90,8 @@ public final class MPVPlayer {
     /// Whether plain text subtitles are intercepted for app presentation.
     public private(set) var isTextSubtitleInterceptionEnabled = false
     private var hasPlaybackFrame = false
+    @ObservationIgnored
+    private var tracksByType: [MPVTrackType: [MPVMediaTrack]] = [:]
 
     @ObservationIgnored
     private var storedExternalPlayback: MPVExternalPlaybackController?
@@ -183,21 +191,21 @@ public final class MPVPlayer {
     ///
     /// - Complexity: O(n), where n is the number of reported tracks.
     public var videoTracks: [MPVMediaTrack] {
-        mediaInformation.tracks.filter { $0.type == .video }
+        tracks(of: .video)
     }
 
     /// All reported audio tracks.
     ///
     /// - Complexity: O(n), where n is the number of reported tracks.
     public var audioTracks: [MPVMediaTrack] {
-        mediaInformation.tracks.filter { $0.type == .audio }
+        tracks(of: .audio)
     }
 
     /// All reported subtitle tracks.
     ///
     /// - Complexity: O(n), where n is the number of reported tracks.
     public var subtitleTracks: [MPVMediaTrack] {
-        mediaInformation.tracks.filter { $0.type == .subtitle }
+        tracks(of: .subtitle)
     }
 
     var isUsingExternalPlayback: Bool {
@@ -243,7 +251,17 @@ public final class MPVPlayer {
     /// or canceled, and finishes when the player is released. Position ticks, diagnostics,
     /// subtitles, and logs use their own APIs. Events are enqueued after observable state updates.
     public func makeEventStream() -> AsyncStream<MPVPlaybackEvent> {
-        playbackEvents.subscribe()
+        // Player settings and cue clears can precede the corresponding engine update.
+        var snapshot = playbackEvents.snapshot
+        snapshot.volume = volume
+        snapshot.isMuted = isMuted
+        snapshot.playbackRate = playbackRate
+        snapshot.isDiagnosticsEnabled = isDiagnosticsEnabled
+        snapshot.interceptsTextSubtitles = isTextSubtitleInterceptionEnabled
+        snapshot.subtitles = textSubtitleSnapshots.latest
+        snapshot.error = lastError
+        snapshot.videoShaders = videoShaders
+        return playbackEvents.subscribe(replaying: snapshot)
     }
 
     /// Replays the current timeline, then buffers only the newest update for each subscriber.
@@ -396,6 +414,7 @@ public final class MPVPlayer {
         state = .stopped
         isPaused = true
         position = .zero
+        currentChapterIndex = nil
         hasPlaybackFrame = false
         bufferStatus = .empty
         playbackEvents.reset(makePlaybackSnapshot())
@@ -491,7 +510,7 @@ public final class MPVPlayer {
     public func setVolume(_ newVolume: Double) {
         guard !newVolume.isNaN else { return }
 
-        let normalized = clamped(newVolume, to: 0 ... 100)
+        let normalized = MPVSessionConfiguration.normalizedVolume(newVolume)
         volume = normalized
         storedExternalPlayback?.updateAudio()
         engine?.setVolume(normalized)
@@ -514,11 +533,7 @@ public final class MPVPlayer {
     public func setPlaybackRate(_ rate: Double) {
         guard rate.isFinite, rate > 0 else { return }
 
-        let normalized = clamped(
-            rate,
-            to: MPVPlayerConfiguration
-                .minimumPlaybackRate ... MPVPlayerConfiguration.maximumPlaybackRate
-        )
+        let normalized = MPVSessionConfiguration.normalizedPlaybackRate(rate)
         playbackRate = normalized
         storedExternalPlayback?.updateAudio()
         engine?.setPlaybackRate(normalized)
@@ -567,7 +582,7 @@ public final class MPVPlayer {
 
         if let id {
             guard id.type == .subtitle,
-                  let track = subtitleTracks.first(where: { $0.id == id })
+                  let track = mediaInformation.tracks.first(where: { $0.id == id })
             else {
                 lastError = .invalidSubtitleTrack(id)
                 return
@@ -585,7 +600,7 @@ public final class MPVPlayer {
     ///
     /// - Complexity: O(n), where n is the number of reported tracks.
     public func selectedSubtitle(for role: MPVSubtitleRole = .primary) -> MPVMediaTrack? {
-        subtitleTracks.first { $0.subtitleRole == role }
+        mediaInformation.tracks.first { $0.type == .subtitle && $0.subtitleRole == role }
     }
 
     /// Loads an external video, audio, or subtitle file.
@@ -675,6 +690,9 @@ public final class MPVPlayer {
 
         isTextSubtitleInterceptionEnabled = enabled
         textSubtitleSnapshots.clear()
+        if !enabled {
+            refreshVideoFeatureRequests(checkSubtitles: true)
+        }
         engine?.setTextSubtitleInterceptionEnabled(enabled)
     }
 
@@ -735,6 +753,10 @@ public final class MPVPlayer {
     /// Unavailable features never switch the renderer or reload the item.
     @discardableResult
     public func requestVideoFeatures(_ features: Set<MPVVideoFeature>) -> MPVVideoFeatureRequestResult {
+        if let videoFeatureRequestResult, features.isSubset(of: requestedVideoFeatures) {
+            return videoFeatureRequestResult
+        }
+
         requestedVideoFeatures.formUnion(features)
         return resolveRequestedVideoFeatures()
     }
@@ -788,7 +810,7 @@ public final class MPVPlayer {
     public func executeCommand(_ name: String, arguments: [String] = []) {
         guard allowLocalPlaybackOperation("mpv commands") else { return }
 
-        engine?.performCommand(name, arguments: arguments)
+        engine?.performCommand(name, arguments: arguments) { _ in stop() }
     }
 
     /// Clears the last nonfatal command error.
@@ -798,6 +820,7 @@ public final class MPVPlayer {
         }
 
         lastError = nil
+        engine?.clearLastError()
     }
 
     func externalPlayback(using makeSystemPlayer: () -> AVPlayer) -> MPVExternalPlaybackController {
@@ -809,6 +832,18 @@ public final class MPVPlayer {
         storedExternalPlayback = controller
 
         return controller
+    }
+
+    private func tracks(of type: MPVTrackType) -> [MPVMediaTrack] {
+        // Keep SwiftUI subscribed to media changes even on a cache hit.
+        let tracks = mediaInformation.tracks
+        if let cached = tracksByType[type] {
+            return cached
+        }
+
+        let result = tracks.filter { $0.type == type }
+        tracksByType[type] = result
+        return result
     }
 
     private func readTextSubtitles<Value: Sendable>(_ read: @Sendable (MPVSession) async throws -> Value) async throws -> Value {
@@ -926,14 +961,9 @@ extension MPVPlayer {
     }
 
     func updateDolbyVisionStatus(_ status: MPVDolbyVisionStatus) {
+        guard dolbyVisionStatus != status else { return }
+
         dolbyVisionStatus = status
-
-        if mediaInformation.tracks.contains(where: {
-            $0.type == .subtitle && $0.isSelected && subtitleUsesNativeComposition(codec: $0.codec)
-        }) {
-            requestedVideoFeatures.insert(.inlineSubtitles)
-        }
-
         if !requestedVideoFeatures.isEmpty {
             _ = resolveRequestedVideoFeatures()
         }
@@ -1263,6 +1293,16 @@ extension MPVPlayer {
         engine?.detachSynchronously(fromLayerAddress: layerAddress)
     }
 
+    private func refreshVideoFeatureRequests(checkSubtitles: Bool, videoChanged: Bool = false) {
+        if checkSubtitles, !requestedVideoFeatures.contains(.inlineSubtitles), mediaInformation.tracks.contains(where: {
+            $0.type == .subtitle && $0.isSelected && subtitleUsesNativeComposition(codec: $0.codec)
+        }) {
+            requestVideoFeatures([.inlineSubtitles])
+        } else if videoChanged, !requestedVideoFeatures.isEmpty {
+            _ = resolveRequestedVideoFeatures()
+        }
+    }
+
     private func cancelAutoplayDisplayPreparation() {
         autoplayDisplayTask?.cancel()
         autoplayDisplayTask = nil
@@ -1319,7 +1359,12 @@ extension MPVPlayer {
         }
 
         let update = emission.update
-        let snapshot = emission.snapshot
+
+        // A log handler can synchronously replace or stop this item.
+        if case let .log(log) = update {
+            logHandler?(log)
+            return
+        }
 
         // A shader selection belongs to the player and can arrive after the current item or route changes.
         if case let .videoShaders(shaders) = update {
@@ -1327,12 +1372,13 @@ extension MPVPlayer {
             return
         }
 
-        if isUsingExternalPlayback {
-            if case let .log(log) = update {
-                logHandler?(log)
-            }
+        guard !isUsingExternalPlayback else { return }
 
-            return
+        var snapshot = emission.snapshot
+        // A global error can outlive the load that produced it. Only the error belongs to the new item.
+        if emission.generation == nil, snapshot.generation != playbackGeneration {
+            snapshot = playbackEvents.snapshot
+            snapshot.apply(update)
         }
 
         var refreshPictureInPicture = false
@@ -1349,7 +1395,7 @@ extension MPVPlayer {
             hasPlaybackFrame = snapshot.hasPlaybackFrame
             currentChapterIndex = snapshot.currentChapterIndex
 
-            if let error = snapshot.error {
+            if let error = newState.error {
                 lastError = error
             }
 
@@ -1380,7 +1426,7 @@ extension MPVPlayer {
         case .prepareDisplayForAutoplay:
             prepareDisplayForAutoplay()
 
-        case .playbackReady, .seekCompleted, .externalTrackLoaded, .videoShaders:
+        case .playbackReady, .seekCompleted, .externalTrackLoaded, .videoShaders, .log:
             break
 
         case let .buffer(status):
@@ -1388,7 +1434,12 @@ extension MPVPlayer {
 
         case let .media(information):
             refreshPictureInPicture = mediaInformation != information
-            mediaInformation = information
+            if refreshPictureInPicture {
+                let videoChanged = (mediaInformation.videoCodec == nil) != (information.videoCodec == nil)
+                let tracksChanged = mediaInformation.tracks != information.tracks
+                mediaInformation = information
+                refreshVideoFeatureRequests(checkSubtitles: tracksChanged, videoChanged: videoChanged)
+            }
             duration = snapshot.duration
 
         case let .diagnostics(diagnostics):
@@ -1422,16 +1473,13 @@ extension MPVPlayer {
                 currentChapterIndex = snapshot.currentChapterIndex
                 refreshPictureInPicture = true
             }
-
-        case let .log(log):
-            logHandler?(log)
         }
 
         if refreshPictureInPicture {
             storedPictureInPicture?.refreshPlaybackState()
         }
 
-        playbackEvents.update(snapshot, features: videoFeatureCapabilities)
+        playbackEvents.update(snapshot, after: update, features: videoFeatureCapabilities)
         switch update {
         case let .seekCompleted(result):
             playbackEvents.publish(.seekCompleted(result))

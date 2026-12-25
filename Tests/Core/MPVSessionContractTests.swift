@@ -398,6 +398,40 @@ struct MPVSessionContractTests {
     }
 
     @Test
+    func `observer only sessions deliver ordered updates without a presentation stream`() async {
+        let player = session()
+        guard case .observersOnly = player.updateDelivery else {
+            Issue.record("An observer-only session created a presentation sink")
+            return
+        }
+
+        let events = player.makeEventStream()
+        let positions = Mutex<[Duration]>([])
+        player.queue.sync {
+            player.nativeObservers[UUID()] = { event in
+                if case let .snapshot(snapshot) = event {
+                    positions.withLock { $0.append(snapshot.position) }
+                }
+            }
+            player.publish(.timing(position: .seconds(1), duration: .seconds(10), isSeekable: true))
+            player.publishGlobally(.error(.seekUnavailable, fatal: false))
+            player.publish(.timing(position: .seconds(2), duration: .seconds(10), isSeekable: true))
+        }
+        await player.synchronizeUpdates()
+        #expect(positions.withLock { $0 } == [.seconds(1), .seconds(1), .seconds(2)])
+        #expect(player.snapshot.error == .seekUnavailable)
+        player.close()
+        await player.synchronizeUpdates()
+        var observed: [Duration] = []
+        for await event in events {
+            if case let .snapshot(snapshot) = event {
+                observed.append(snapshot.position)
+            }
+        }
+        #expect(observed == [.zero] + positions.withLock { $0 })
+    }
+
+    @Test
     func `close finishes observers and rejects attempts to create another handle`() async throws {
         let player = session()
         let events = player.makeEventStream()
@@ -424,6 +458,26 @@ struct MPVSessionContractTests {
         var late = player.makeEventStream().makeAsyncIterator()
         _ = await late.next()
         #expect(await late.next() == nil)
+    }
+
+    @Test
+    func `close freezes state before outstanding command work can run`() {
+        let player = session()
+        let final = player.queue.sync {
+            player.setVolume(18)
+            player.setDiagnosticsEnabled(true)
+            player.setTextSubtitleInterceptionEnabled(true)
+            player.setDisplaySwitchInProgress(true)
+            player.performPropertySet("vo", value: "gpu")
+            player.performCommand("seek", arguments: ["1"])
+            player.performCommand("loadfile", arguments: ["/rejected.mp4"])
+            player.closeImmediately()
+            return player.latestSnapshot
+        }
+
+        #expect(final.isClosed)
+        #expect(player.snapshot == final)
+        #expect(player.queue.sync { !player.isDisplaySwitchInProgress && player.handle == nil })
     }
 
     @Test
@@ -573,6 +627,31 @@ struct MPVSessionContractTests {
     }
 
     @Test
+    func `malformed runtime audio values cannot poison the snapshot or deferred settings`() throws {
+        let player = session()
+        defer { player.close() }
+        try player.send(.setVolume(42))
+        try player.send(.setPlaybackRate(1.25))
+        let desired = player.queue.sync { player.desiredProperties }
+        try player.send(.setVolume(.nan))
+        for rate in [Double.nan, .infinity, -.infinity, -1, 0] {
+            try player.send(.setPlaybackRate(rate))
+        }
+        #expect(player.snapshot.volume == 42)
+        #expect(player.snapshot.playbackRate == 1.25)
+        #expect(player.queue.sync { player.desiredProperties == desired })
+
+        try player.send(.setVolume(.infinity))
+        try player.send(.setPlaybackRate(1000))
+        #expect(player.snapshot.volume == 100)
+        #expect(player.snapshot.playbackRate == MPVSessionConfiguration.maximumPlaybackRate)
+        try player.send(.setVolume(-.infinity))
+        try player.send(.setPlaybackRate(0.001))
+        #expect(player.snapshot.volume == 0)
+        #expect(player.snapshot.playbackRate == MPVSessionConfiguration.minimumPlaybackRate)
+    }
+
+    @Test
     func `queued mute toggles use core state before UI delivery`() throws {
         let player = session()
         defer { player.close() }
@@ -704,6 +783,6 @@ struct MPVSessionContractTests {
     private func session() -> MPVSession {
         var platform = MPVPlatformServices()
         platform.initialOptions = { _, _, _ in [("ao", "null"), ("hwdec", "no")] }
-        return MPVSession(settings: .init(automaticallyPlays: false), platform: platform) { _ in }
+        return MPVSession(settings: .init(automaticallyPlays: false), platform: platform)
     }
 }

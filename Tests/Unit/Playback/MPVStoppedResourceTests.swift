@@ -250,6 +250,11 @@ struct MPVStoppedResourceTests {
         engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: .seconds(8), generation: 1)
         engine.stop(generation: 2)
         engine.seek(to: .seconds(2))
+        #expect(engine.snapshot.position == .seconds(2))
+        try engine.send(.clearLastError)
+        #expect(engine.snapshot.position == .seconds(2))
+        engine.requestVideoFeatures([.inlineOverlays])
+        #expect(engine.snapshot.position == .seconds(2))
         engine.play()
 
         try await eventually("headless replay at the requested seek") {

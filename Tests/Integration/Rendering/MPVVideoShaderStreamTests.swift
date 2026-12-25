@@ -78,6 +78,24 @@ struct MPVVideoShaderStreamTests {
     }
 
     @Test
+    func `subscriptions replay shader changes before the first load`() async throws {
+        let player = MPVPlayer(configuration: .init(videoOutput: .metal))
+        let shader = MPVRenderingQuality.ShaderSource.glsl("//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }")
+        for chain in [[shader], []] {
+            player.setVideoShaders(chain)
+            try await eventually("shader chain accepted") { player.videoShaders == chain }
+            var events = player.makeEventStream().makeAsyncIterator()
+            guard case let .snapshot(snapshot) = await events.next()?.change else {
+                Issue.record("Missing initial snapshot")
+                return
+            }
+
+            #expect(snapshot.videoShaders == chain)
+            #expect(snapshot.generation == player.generation)
+        }
+    }
+
+    @Test
     func `live shaders color the paused file in place and persist across loads`() async throws {
         let files = try TemporaryTestDirectory()
         defer { files.remove() }

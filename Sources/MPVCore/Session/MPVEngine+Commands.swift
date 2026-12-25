@@ -9,6 +9,8 @@ import Darwin
 // Bridges commands and properties to libmpv and preserves desired runtime settings.
 package extension MPVSession {
 
+    private static let numericLocale = Locale(identifier: "en_US_POSIX")
+
     private static let replayScalarProperties = [
         "volume",
         "mute",
@@ -33,7 +35,7 @@ package extension MPVSession {
     }
 
     static func format(_ number: Double) -> String {
-        String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), number)
+        String(format: "%.6f", locale: numericLocale, number)
     }
 
     static func format(_ duration: Duration) -> String {
@@ -80,14 +82,7 @@ package extension MPVSession {
         let propertyName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !propertyName.isEmpty else { return }
         guard !isManagedOption(propertyName) else {
-            queue.async { [weak self] in
-                self?.publish(
-                    .error(
-                        .reservedProperty(name: propertyName),
-                        fatal: false
-                    )
-                )
-            }
+            enqueueIfOpen { $0.publish(.error(.reservedProperty(name: propertyName), fatal: false)) }
 
             return
         }
@@ -99,21 +94,19 @@ package extension MPVSession {
         MPVOptionOwnership.isManaged(rawName, deinterlace: configuration.deinterlace)
     }
 
-    func performCommand(_ name: String, arguments: [String]) {
+    func performCommand(_ name: String, arguments: [String], onStop: (MPVSession) -> Void = { $0.stop() }) {
         guard !name.isEmpty else {
             return
         }
 
         let parsed = MPVOptionOwnership.Command([name] + arguments)
         guard !parsed.tokens.contains(where: { $0.contains("\0") }) else {
-            queue.async { [weak self] in self?.publishCommandError(MPV_ERROR_INVALID_PARAMETER.rawValue, context: "Command") }
+            enqueueIfOpen { $0.publishCommandError(MPV_ERROR_INVALID_PARAMETER.rawValue, context: "Command") }
             return
         }
 
         if let property = parsed.protectedProperty {
-            queue.async { [weak self] in
-                self?.publish(.error(.reservedProperty(name: property), fatal: false))
-            }
+            enqueueIfOpen { $0.publish(.error(.reservedProperty(name: property), fatal: false)) }
 
             return
         }
@@ -121,8 +114,8 @@ package extension MPVSession {
         if ["loadfile", "loadlist", "playlist-next", "playlist-prev", "playlist-play-index", "playlist-remove", "playlist-clear"]
             .contains(parsed.name)
         {
-            queue.async { [weak self] in
-                self?.publish(
+            enqueueIfOpen { session in
+                session.publish(
                     .error(
                         .commandFailed(
                             context: name,
@@ -137,8 +130,15 @@ package extension MPVSession {
             return
         }
 
-        if parsed.name == "stop", parsed.arguments.isEmpty {
-            stop()
+        if parsed.name == "stop" {
+            // The session retains the source for replay. A native-only stop leaves
+            // the old file marked as loaded and prevents play() from reopening it.
+            guard parsed.arguments.isEmpty || parsed.arguments.elementsEqual(["keep-playlist"]) else {
+                enqueueIfOpen { $0.publishCommandError(MPV_ERROR_INVALID_PARAMETER.rawValue, context: "Stop") }
+                return
+            }
+
+            onStop(self)
             return
         }
 
@@ -278,7 +278,7 @@ package extension MPVSession {
 
     func command(_ command: MPVOptionOwnership.Command, allowsStoppedClient: Bool = false) {
         queue.async { [weak self] in
-            guard let self else {
+            guard let self, !self.isClosed else {
                 return
             }
 
@@ -327,9 +327,7 @@ package extension MPVSession {
     }
 
     func setProperty(_ name: String, to value: String) {
-        queue.async { [weak self] in
-            self?.setPropertyImmediatelyOrDefer(name, to: value)
-        }
+        enqueueIfOpen { $0.setPropertyImmediatelyOrDefer(name, to: value) }
     }
 
     func setPropertyImmediatelyOrDefer(_ name: String, to value: String, supersedesSelection: Bool = true) {
@@ -467,6 +465,15 @@ package extension MPVSession {
 
     func mpvErrorMessage(_ code: Int32) -> String {
         mpv_error_string(code).map { String(cString: $0) } ?? "Unknown mpv error"
+    }
+
+    // Close can run between command submission and the queued write or rejection.
+    private func enqueueIfOpen(_ action: @escaping @Sendable (MPVSession) -> Void) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+
+            action(self)
+        }
     }
 
     private func runCommand(_ command: MPVOptionOwnership.Command) -> Int32 {

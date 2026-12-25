@@ -128,6 +128,13 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
                 nativeVideoOutput = nil
             }
 
+            if value == .stopped {
+                isPaused = true
+                position = .zero
+                buffer = .empty
+                subtitles = TextSubtitleSnapshot()
+            }
+
             if let failure = value.error {
                 error = failure
             }
@@ -213,19 +220,50 @@ public enum MPVSessionEvent: Sendable {
 
 package extension MPVSession {
 
+    enum StreamObserver {
+
+        case events(AsyncStream<MPVSessionEvent>.Continuation)
+        case snapshots(AsyncStream<MPVSessionSnapshot>.Continuation)
+
+        package func yield(_ event: MPVSessionEvent) {
+            switch self {
+            case let .events(continuation):
+                continuation.yield(event)
+            case let .snapshots(continuation):
+                if case let .snapshot(snapshot) = event {
+                    continuation.yield(snapshot)
+                }
+            }
+        }
+
+        func finish() {
+            switch self {
+            case let .events(continuation): continuation.finish()
+            case let .snapshots(continuation): continuation.finish()
+            }
+        }
+    }
+
     func record(_ update: MPVEngineUpdate) {
         latestSnapshot.generation = currentGeneration
         latestSnapshot.isDiagnosticsEnabled = isDiagnosticsEnabled
         latestSnapshot.interceptsTextSubtitles = isTextSubtitleInterceptionEnabled
         latestSnapshot.isClosed = isClosed
         latestSnapshot.apply(update)
-
-        let event: MPVSessionEvent = if case let .log(log) = update {
-            .log(log)
-        } else {
-            .snapshot(latestSnapshot)
+        if case let .paused(value) = update {
+            lastPublishedPaused = value
         }
 
+        guard !observers.isEmpty || !nativeObservers.isEmpty else { return }
+
+        if case let .log(log) = update {
+            notifyObservers(.log(log))
+        } else {
+            notifyObservers(.snapshot(latestSnapshot))
+        }
+    }
+
+    internal func notifyObservers(_ event: MPVSessionEvent) {
         for observer in observers.values {
             observer.yield(event)
         }

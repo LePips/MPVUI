@@ -7,6 +7,46 @@ import Testing
 @MainActor
 struct MPVStoppedRawCommandTests {
 
+    @Test(arguments: [[], ["keep-playlist"]])
+    func `raw stop retires the current generation and keeps the source replayable`(flags: [String]) async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        try player.load(TestPaths.testMedia("audio-pcm-stereo.mka"))
+        try await eventually("audio is playing") { player.isPlaybackReady && player.position > .zero }
+        let generation = player.generation
+        player.executeCommand("no-osd", arguments: ["stop"] + flags)
+        #expect(player.generation == generation + 1)
+        #expect(player.state == .stopped && !player.isPlaybackReady && player.isPaused)
+        #expect(await player.lifecycleDiagnostics().handlesDestroyed == 1)
+        player.play()
+        try await eventually("replay advances") { player.isPlaybackReady && player.state == .playing && player.position > .zero }
+        #expect(await player.lifecycleDiagnostics().loadCommands == 2)
+        #expect(player.lastError == nil)
+    }
+
+    @Test(arguments: [MPVSessionCommand.stop, .executeCommand("stop", arguments: ["keep-playlist"])])
+    func `every snapshot in the stop generation describes a stopped player`(command: MPVSessionCommand) async throws {
+        let session = MPVSession(configuration: .init(additionalOptions: ["ao": "null"])) { _ in }
+        defer { session.close() }
+        let load = try session.send(.load(TestPaths.testMedia("audio-pcm-stereo.mka")))
+        try await eventually("audio has advanced") { session.snapshot.isPlaybackReady && session.snapshot.position > .zero }
+        let events = session.makeEventStream()
+        let stop = try session.send(command)
+        #expect(stop.generation == load.generation + 1)
+        #expect(session.snapshot.state == .stopped)
+        session.close()
+
+        var count = 0
+        for await event in events {
+            guard case let .snapshot(snapshot) = event, snapshot.generation == stop.generation else { continue }
+
+            count += 1
+            #expect(snapshot.state == .stopped && snapshot.isPaused && !snapshot.isPlaybackReady)
+            #expect(snapshot.position == .zero && snapshot.buffer == .empty)
+        }
+        #expect(count > 0)
+    }
+
     @Test(arguments: MPVPlayerConfiguration.VideoOutput.allCases)
     func `explicit raw commands while stopped preserve native ordering without starting media`(
         output: MPVPlayerConfiguration.VideoOutput

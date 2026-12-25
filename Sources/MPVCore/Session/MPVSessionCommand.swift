@@ -76,8 +76,12 @@ public extension MPVSession {
     package func synchronizeUpdates() async {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
-                if case .terminated = updateContinuation.yield(.barrier(continuation)) {
+                if case .observersOnly = updateDelivery {
                     continuation.resume()
+                } else {
+                    // The session queue submits emissions and this barrier in FIFO order,
+                    // including updates already accepted when the session closed.
+                    DispatchQueue.main.async { continuation.resume() }
                 }
             }
         }
@@ -88,6 +92,9 @@ public extension MPVSession {
 
         isClosed = true
         latestSnapshot.requestedVideoFeatures = nil
+        // Teardown can publish a pause or subtitle clear before the state
+        // transition. A closed snapshot must already describe stopped playback.
+        latestSnapshot.apply(.state(.stopped))
         eventDrainSource.cancel()
         destroyHandle(preservePlayback: false)
 
@@ -102,7 +109,24 @@ public extension MPVSession {
         }
 
         observers.removeAll()
-        updateContinuation.finish()
+        if case .presentation = updateDelivery {
+            updateDelivery = .finished
+        }
+    }
+
+    package func clearLastError() {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed, self.latestSnapshot.state.error == nil else { return }
+
+            self.latestSnapshot.error = nil
+            self.notifyObservers(.snapshot(self.latestSnapshot))
+        }
+    }
+
+    // Controllers need the initial value synchronously and each later change in
+    // order. Subscribe on the same queue turn to avoid a gap or a second replay.
+    package func observeSnapshots() -> (initial: MPVSessionSnapshot, stream: AsyncStream<MPVSessionSnapshot>) {
+        observe(StreamObserver.snapshots)
     }
 
     /// Submits a command and returns its operation identifier and load generation.
@@ -176,18 +200,16 @@ public extension MPVSession {
             case let .setProperty(name, value): performPropertySet(name, value: value)
 
             case let .executeCommand(name, arguments):
-                performCommand(name, arguments: arguments)
+                performCommand(name, arguments: arguments) { session in
+                    generation &+= 1
+                    session.stop(generation: generation)
+                }
 
             case let .loadExternalTrack(url, type, select, role):
                 loadExternalTrack(url, type: type, select: select, subtitleRole: role ?? .primary)
 
             case .clearLastError:
-                queue.async { [weak self] in
-                    guard let self, self.latestSnapshot.state.error == nil else { return }
-
-                    self.latestSnapshot.error = nil
-                    self.record(.state(self.latestSnapshot.state))
-                }
+                clearLastError()
             }
         }
     }
@@ -206,7 +228,7 @@ public extension MPVSession {
             guard !isClosed else { return latestSnapshot.videoFeatureCapabilities.requestResult(for: features) }
 
             latestSnapshot.requestedVideoFeatures = (latestSnapshot.requestedVideoFeatures ?? []).union(features)
-            record(.state(latestSnapshot.state))
+            notifyObservers(.snapshot(latestSnapshot))
 
             return latestSnapshot.videoFeatureCapabilities.requestResult(for: latestSnapshot.requestedVideoFeatures ?? features)
         }
@@ -218,30 +240,40 @@ public extension MPVSession {
     /// Canceling iteration removes the observer. Closing the session finishes every stream.
     /// A stream created after closing yields the final state and then finishes.
     func makeEventStream() -> AsyncStream<MPVSessionEvent> {
-        let id = UUID()
-        let (stream, continuation) = AsyncStream<MPVSessionEvent>.makeStream()
-
-        continuation.onTermination = { [weak self] _ in
-            self?.queue.async { [weak self] in self?.observers.removeValue(forKey: id) }
-        }
-
-        queue.sync {
-            continuation.yield(.snapshot(latestSnapshot))
-
-            if isClosed {
-                continuation.finish()
-            } else {
-                observers[id] = continuation
-            }
-        }
-
-        return stream
+        observe(StreamObserver.events).stream
     }
 
     /// Permanently closes the session after detaching native notification sources.
     /// Repeated calls are harmless, and further commands are rejected.
     func close() {
         shutdownSynchronously()
+    }
+
+    private func observe<Element: Sendable>(
+        _ makeObserver: (AsyncStream<Element>.Continuation) -> StreamObserver
+    ) -> (initial: MPVSessionSnapshot, stream: AsyncStream<Element>) {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Element>.makeStream()
+
+        continuation.onTermination = { [weak self] _ in
+            self?.queue.async { [weak self] in self?.observers.removeValue(forKey: id) }
+        }
+
+        let observer = makeObserver(continuation)
+        let initial = queue.sync {
+            if case let .events(events) = observer {
+                events.yield(.snapshot(latestSnapshot))
+            }
+
+            if isClosed {
+                continuation.finish()
+            } else {
+                observers[id] = observer
+            }
+            return latestSnapshot
+        }
+
+        return (initial, stream)
     }
 
     private func submit(_ accept: (inout UInt64) -> Void) throws -> MPVSessionOperation {

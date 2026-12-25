@@ -172,8 +172,7 @@ public extension MPVVideoFeatureCapabilities {
     /// Returns the result of evaluating a request against the current renderer capabilities.
     /// Evaluating a request does not enable features or change the renderer.
     func requestResult(for features: Set<MPVVideoFeature>) -> MPVVideoFeatureRequestResult {
-        let unavailable = Set(features.filter { self[$0].availability == .unavailable })
-        let unknown = features.contains { self[$0].availability == .unknown }
+        let unavailable = features.filter { self[$0].availability == .unavailable }
         let outcome: MPVVideoFeatureRequestResult.Outcome
         let reason: String?
 
@@ -187,7 +186,7 @@ public extension MPVVideoFeatureCapabilities {
             } else {
                 reason = "The requested picture-in-picture feature is unavailable on this platform or backend."
             }
-        } else if unknown {
+        } else if features.contains(where: { self[$0].availability == .unknown }) {
             outcome = .awaitingVideoMetadata
             reason = "Video metadata is not yet available."
         } else {

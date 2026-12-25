@@ -143,6 +143,30 @@ struct MPVPlayerEmissionTests {
     }
 
     @Test
+    func `pending video requests follow codec changes without a Dolby Vision update`() {
+        let player = MPVPlayer()
+        #expect(player.requestVideoFeatures([.zoomAndPan]).outcome == .awaitingVideoMetadata)
+
+        player.applyTestEmission(.init(generation: nil, update: .media(.init(videoCodec: "h264"))))
+        #expect(player.videoFeatureRequestResult?.outcome == .available)
+        player.applyTestEmission(.init(generation: nil, update: .media(.empty)))
+        #expect(player.videoFeatureRequestResult?.outcome == .awaitingVideoMetadata)
+    }
+
+    @Test
+    func `disabling text interception requests inline composition for selected text`() {
+        let player = MPVPlayer()
+        player.setTextSubtitleInterceptionEnabled(true)
+        let text = MPVMediaTrack(id: 1, type: .subtitle, codec: "webvtt", isSelected: true)
+        player.applyTestEmission(.init(generation: nil, update: .media(.init(videoCodec: "h264", tracks: [text]))))
+        #expect(player.videoFeatureRequestResult == nil)
+
+        player.setTextSubtitleInterceptionEnabled(false)
+        #expect(player.videoFeatureRequestResult?.requestedFeatures == [.inlineSubtitles])
+        #expect(player.videoFeatureRequestResult?.outcome == .available)
+    }
+
+    @Test
     func `selected authored subtitles reevaluate feature policy when Dolby Vision metadata arrives`() {
         let player = MPVPlayer(configuration: .init(videoOutput: .sampleBuffer))
         let subtitle = MPVMediaTrack(id: 1, type: .subtitle, codec: "ass", isSelected: true)
