@@ -75,8 +75,10 @@ struct MPVVideoFrameReaderTests {
         for frame in (0 ..< Int(reader.frameCount)).reversed() {
             let firstPixel = movie.count + frame * sampleBytes + image.count
             for offset in (firstPixel - 2 ..< firstPixel + stride * reader.height).reversed() {
-                let chunk = try read(stream, at: Int64(offset), count: min(23, expected.count - offset))
-                #expect(!chunk.isEmpty && chunk == expected[offset ..< offset + chunk.count])
+                for capacity in [1, 7, 23] {
+                    let chunk = try read(stream, at: Int64(offset), count: min(capacity, expected.count - offset))
+                    #expect(!chunk.isEmpty && chunk == expected[offset ..< offset + chunk.count])
+                }
             }
         }
         #expect(reader.requested.withLock { $0 } == [2, 1, 0])
@@ -199,7 +201,8 @@ struct MPVVideoFrameReaderTests {
     }
 
     private func read(_ stream: any MPVSeekableStream, at offset: Int64, count: Int) throws -> Data {
-        var bytes = Data(count: count)
+        // A pre-zeroed buffer would hide unwritten padding.
+        var bytes = Data(repeating: 255, count: count)
         let length = try bytes.withUnsafeMutableBytes { try stream.read(at: offset, into: $0) }
         return bytes.prefix(length)
     }

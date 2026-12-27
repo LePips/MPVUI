@@ -43,10 +43,14 @@ enum MPVOptionalWorkPerformanceWorkloads {
 
     private final class RGBFrames: MPVVideoFrameReader {
 
-        let width = 1920
+        let width: Int
         let height = 1080
         let frameRateNumerator = 60
         let frameCount: Int64 = 64
+
+        init(width: Int = 1920) {
+            self.width = width
+        }
 
         @inline(never)
         func readFrame(at frame: Int64, into buffer: UnsafeMutableBufferPointer<UInt8>) {
@@ -68,7 +72,8 @@ enum MPVOptionalWorkPerformanceWorkloads {
             trackQueries(repetitions: repetitions),
             playbackTicks(repetitions: repetitions, subscribed: false),
             playbackTicks(repetitions: repetitions, subscribed: true),
-            generatedFrames(repetitions: repetitions)
+            generatedFrames(repetitions: repetitions),
+            fragmentedFrames(repetitions: repetitions)
         ]
     }
 
@@ -321,6 +326,36 @@ enum MPVOptionalWorkPerformanceWorkloads {
         metrics["timeRelativeToDirectFill"] = ["unit": "ratio", "direction": "lower", "samples": relativeTimes]
         result["metrics"] = metrics
         return result
+    }
+
+    // Exercise reads that split the padded DPX rows across the demuxer's buffers.
+    private static func fragmentedFrames(repetitions: Int) throws -> [String: Any] {
+        let reader = RGBFrames(width: 1919)
+        let source = MPVMediaSource.rgb24 { reader }
+        let open = try #require(source.open)
+        let stream = try open()
+        let size = ((reader.width * 3 + 3) & ~3) * reader.height
+        let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 1024, alignment: 64)
+        defer { bytes.deallocate() }
+        let movie = try stream.read(at: 0, into: bytes)
+        let header = try stream.read(at: Int64(movie), into: bytes)
+        let iterations = Int(reader.frameCount)
+        var measurement = Measurement(id: "rgb24_fragmented_1919x1080", iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for frame in 0 ..< iterations {
+                let offset = movie + header + frame * (size + header)
+                for fragment in stride(from: 0, to: size, by: bytes.count) {
+                    let destination = UnsafeMutableRawBufferPointer(rebasing: bytes.prefix(size - fragment))
+                    total += try stream.read(at: Int64(offset + fragment), into: destination)
+                }
+            }
+            measurement.append(start, iterations: iterations)
+            let end = (size - 1) % bytes.count + 1
+            try #require(total == size * iterations && Int(bytes[end - 4]) == iterations - 1 && bytes[end - 1] == 0)
+        }
+        return measurement.json
     }
 
     private static func overlayUpdates(repetitions: Int) async throws -> [String: Any] {

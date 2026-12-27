@@ -73,7 +73,7 @@ private final class RGB24Stream: MPVSeekableStream, @unchecked Sendable {
     private let stride: Int
     private let height: Int
 
-    // Native reads are serialized. Only partial pixel reads need a one-frame cache.
+    // Native reads are serialized. Only partial reads need a cache of packed pixels.
     private var pixels = Data()
     private var cachedFrame: Int64?
 
@@ -156,17 +156,23 @@ private final class RGB24Stream: MPVSeekableStream, @unchecked Sendable {
                 if !pixels.isEmpty {
                     pixels = Data()
                 }
-                try render(frame, into: .init(rebasing: buffer.prefix(length)))
+                try render(frame, into: buffer)
+                if stride > rowBytes {
+                    expandRows(in: buffer)
+                }
                 return length
             }
 
             if pixels.isEmpty {
-                pixels = Data(count: length)
+                pixels = Data(count: rowBytes * height)
             }
             try pixels.withUnsafeMutableBytes { try render(frame, into: $0) }
             cachedFrame = frame
         }
-        return pixels.copyStreamBytes(at: pixelOffset, into: buffer)
+        if rowBytes == stride {
+            return pixels.copyStreamBytes(at: pixelOffset, into: buffer)
+        }
+        return copyPaddedRows(at: pixelOffset, into: buffer)
     }
 
     func cancel() {
@@ -176,8 +182,34 @@ private final class RGB24Stream: MPVSeekableStream, @unchecked Sendable {
     private func render(_ frame: Int64, into bytes: UnsafeMutableRawBufferPointer) throws {
         let packed = UnsafeMutableRawBufferPointer(rebasing: bytes.prefix(rowBytes * height))
         try packed.withMemoryRebound(to: UInt8.self) { try reader.readFrame(at: frame, into: $0) }
-        guard stride > rowBytes else { return }
+    }
 
+    // Insert DPX padding as each fragment leaves the cache, avoiding a second pass over the frame.
+    private func copyPaddedRows(at offset: Int, into buffer: UnsafeMutableRawBufferPointer) -> Int {
+        let length = min(buffer.count, stride * height - offset)
+        pixels.withUnsafeBytes { source in
+            var row = offset / stride
+            var column = offset % stride
+            var written = 0
+            while written < length {
+                let count = min(stride - column, length - written)
+                let packed = min(count, max(0, rowBytes - column))
+                let destination = buffer.baseAddress!.advanced(by: written)
+                if packed > 0 {
+                    destination.copyMemory(from: source.baseAddress!.advanced(by: row * rowBytes + column), byteCount: packed)
+                }
+                if count > packed {
+                    destination.advanced(by: packed).initializeMemory(as: UInt8.self, repeating: 0, count: count - packed)
+                }
+                written += count
+                row += 1
+                column = 0
+            }
+        }
+        return length
+    }
+
+    private func expandRows(in bytes: UnsafeMutableRawBufferPointer) {
         // Expand in place from the last row so DPX's word alignment never overwrites unread pixels.
         for row in (0 ..< height).reversed() {
             let destination = bytes.baseAddress!.advanced(by: row * stride)
