@@ -67,7 +67,9 @@ struct MPVBufferObservationTests {
             let deadline = Date().addingTimeInterval(5)
 
             engine.coalescingPropertySnapshots {
-                while !sawCacheInvalidation || !sawFullProgress || !sawResumedCache || nativeDuration == nil, Date() < deadline {
+                while !engine.isFileLoaded || !sawCacheInvalidation || !sawFullProgress || !sawResumedCache || nativeDuration == nil,
+                      Date() < deadline
+                {
                     guard let event = mpv_wait_event(handle, 0.02)?.pointee else {
                         continue
                     }
@@ -107,6 +109,18 @@ struct MPVBufferObservationTests {
             let duration = try #require(nativeDuration.flatMap(Duration.init(mpvSeconds:)))
             #expect(engine.latestSnapshot.buffer.bufferedDurationAhead >= duration)
             #expect(engine.latestSnapshot.buffer.progress == 1)
+
+            // Compare steady playback with a simulated cache wait, which
+            // still needs the native percentage in addition to the map.
+            try #require(engine.isFileLoaded)
+            let before = engine.lifecycleDiagnostics.engineActivity.propertyReads
+            engine.refreshBuffer()
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads - before == 1)
+            #expect(engine.latestSnapshot.buffer.progress == 1)
+            engine.isPausedForCache = true
+            engine.refreshBuffer()
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads - before == 3)
+            #expect(engine.latestSnapshot.buffer.waitReasons.contains(.cache))
         }
 
         try await eventually("native cache snapshot reaches the main actor") {

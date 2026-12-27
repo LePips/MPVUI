@@ -317,13 +317,16 @@ package extension MPVSession {
             MPVDemuxCache($0, reusing: latestSnapshot.buffer.seekableRanges)
         }
 
-        let resumeProgress = Double(getInt64("cache-buffering-state") ?? 0) / 100
+        // mpv reports 100% outside a cache pause. Only query partial progress
+        // during a wait or when the loaded demuxer's state is unavailable.
+        let resumeProgress = isFileLoaded && cache != nil && !isPausedForCache
+            ? 1.0 : Double(getInt64("cache-buffering-state") ?? 0) / 100
+        let duration = cache == nil ? getDouble("demuxer-cache-duration") : cache?.duration
 
         var buffer = MPVBufferStatus(
             waitReasons: bufferWaitReasons,
             progress: resumeProgress,
-            bufferedDurationAhead: (cache?.duration ?? getDouble("demuxer-cache-duration"))
-                .flatMap(Duration.init(mpvSeconds:)) ?? .zero,
+            bufferedDurationAhead: duration.flatMap(Duration.init(mpvSeconds:)) ?? .zero,
             bufferedEnd: cache?.end,
             bytesAhead: cache?.bytesAhead ?? 0,
             totalBytes: cache?.totalBytes,

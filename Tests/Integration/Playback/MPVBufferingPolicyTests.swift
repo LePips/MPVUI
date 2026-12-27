@@ -81,6 +81,7 @@ struct MPVBufferingPolicyTests {
             if initial > .zero {
                 engine.queue.sync {
                     #expect(engine.getFlag("paused-for-cache") == true)
+                    #expect(engine.latestSnapshot.buffer.progress < 1)
                     #expect(engine.isInitialBufferingPending)
                     #expect(engine.getDouble("cache-pause-wait") == initial.seconds)
                 }
