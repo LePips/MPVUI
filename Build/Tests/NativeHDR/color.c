@@ -108,9 +108,12 @@ static void reference_blend_pixel(const struct avf_overlay_color *color, const u
 static void test_blend_fast_paths(void) {
     const uint8_t alphas[] = {0, 1, 64, 128, 254, 255};
     const uint8_t colors[][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {37, 151, 229}, {255, 255, 255}, {0, 0, 0}};
-    const double sources[][3] = {{.03, -.15, .28}, {.85, .25, -.17}, {-.1, .8, -.7}, {.99, 0, 0}};
+    // Repeat a background, then change just one component at a time.
+    const double sources[][3] = {{.03, -.15, .28}, {.03, -.15, .28}, {.85, -.15, .28}, {.85, .25, .28},
+                                 {.85, .25, -.17}, {-.1, .8, -.7},   {.99, 0, 0}};
     for (int transfer = AVF_SRGB; transfer <= AVF_LINEAR; transfer++) {
         struct avf_overlay_color color = setup(transfer);
+        struct avf_blend_palette palette = {0};
         for (size_t a = 0; a < sizeof(alphas); a++) {
             for (size_t c = 0; c < sizeof(colors) / sizeof(colors[0]); c++) {
                 uint8_t bgra[4] = {0, 0, 0, alphas[a]};
@@ -129,6 +132,14 @@ static void test_blend_fast_paths(void) {
                         near(actual[channel], expected[channel], 1e-14);
                     if (!alphas[a])
                         assert(!memcmp(actual, sources[s], sizeof(actual)));
+
+                    uint8_t cell[4][4] = {{0}};
+                    memcpy(cell[0], bgra, 4);
+                    double y[4] = {sources[s][0]}, uv[2] = {sources[s][1], sources[s][2]};
+                    assert(avf_blend_chroma_cell(&color, &palette, cell, y, uv, 1) == (alphas[a] != 0));
+                    near(y[0], expected[0], 1e-14);
+                    near(uv[0], expected[1], 1e-14);
+                    near(uv[1], expected[2], 1e-14);
                 }
             }
         }
@@ -157,7 +168,7 @@ static void test_blend_fast_paths(void) {
                     delta[0] += sample[1] - actual_uv[0];
                     delta[1] += sample[2] - actual_uv[1];
                 }
-                assert(avf_blend_chroma_cell(&color, bgra, actual_y, actual_uv, count) == (mask != 0));
+                assert(avf_blend_chroma_cell(&color, &palette, bgra, actual_y, actual_uv, count) == (mask != 0));
                 for (int pixel = 0; pixel < 4; pixel++)
                     near(actual_y[pixel], expected_y[pixel], 1e-14);
                 near(actual_uv[0], .12 + delta[0] / count, 1e-14);
@@ -229,10 +240,11 @@ int main(void) {
         near(rgb[2], 203 * .016391439, 1e-4);
         // Odd-position red coverage; all other luma stays bit-exact.
         uint8_t cell[4][4] = {{0}};
+        struct avf_blend_palette palette = {0};
         memcpy(cell[3], red, 4);
         double ys[4] = {.1, .2, .3, .4}, uv[2] = {.1, -.05}, single[3] = {.4, .1, -.05};
         avf_blend_pixel(&color, red, single);
-        assert(avf_blend_chroma_cell(&color, cell, ys, uv, 4));
+        assert(avf_blend_chroma_cell(&color, &palette, cell, ys, uv, 4));
         assert(ys[0] == .1 && ys[1] == .2 && ys[2] == .3);
         near(ys[3], single[0], 1e-15);
         near(uv[0], .1 + (single[1] - .1) / 4, 1e-15);
@@ -242,7 +254,7 @@ int main(void) {
         double origy[4], origuv[2];
         memcpy(origy, ys, sizeof(ys));
         memcpy(origuv, uv, sizeof(uv));
-        assert(!avf_blend_chroma_cell(&color, cell, ys, uv, 4));
+        assert(!avf_blend_chroma_cell(&color, &palette, cell, ys, uv, 4));
         assert(!memcmp(origy, ys, sizeof(ys)));
         assert(!memcmp(origuv, uv, sizeof(uv)));
         double untouched[3] = {-.1, .8, -.7}, before[3];
@@ -253,7 +265,7 @@ int main(void) {
         ys[0] = .4;
         uv[0] = .1;
         uv[1] = -.05;
-        avf_blend_chroma_cell(&color, cell, ys, uv, 1);
+        avf_blend_chroma_cell(&color, &palette, cell, ys, uv, 1);
         near(uv[0], single[1], 1e-15);
     }
     puts("Native HDR math: PQ/HLG anchors, gamut, reference white, exhaustive grayscale conversion, linear alpha, opaque/transparent fast "

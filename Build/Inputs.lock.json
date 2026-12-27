@@ -1205,7 +1205,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "f306bb5e869e8637af0e6b42278f5b127055ee04b6d8fb92d7642461d28dd4a4"
+          "sha256": "dd79edcc71067c191af4789565718d4d7c973ef4d3f78befe61b27a12c80f811"
         },
         {
           "id": "0020-unavailable-pixel-aspect-ratio",
