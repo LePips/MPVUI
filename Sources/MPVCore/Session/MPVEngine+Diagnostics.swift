@@ -243,9 +243,10 @@ package extension MPVSession {
         result.nominalDisplayFramesPerSecond = MPVPlaybackDiagnosticsParser.finite(getDouble("display-fps"))
         result.estimatedDisplayFramesPerSecond = MPVPlaybackDiagnosticsParser.finite(getDouble("estimated-display-fps"))
 
-        let passes = (videoOutput == .metal || videoOutput == .gpu) ? getNode("vo-passes")?.mapValue : nil
-        result.freshRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["fresh"])
-        result.redrawRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["redraw"])
+        let passes = (videoOutput == .metal || videoOutput == .gpu)
+            ? withNode("vo-passes", MPVPlaybackDiagnosticsParser.renderPasses) : nil
+        result.freshRenderPasses = passes?.fresh
+        result.redrawRenderPasses = passes?.redraw
 
         let statistics = videoOutput == .sampleBuffer ? getNode("avfoundation-video-statistics") : nil
         result.nativeOutputStatistics = MPVPlaybackDiagnosticsParser.nativeStatistics(statistics)

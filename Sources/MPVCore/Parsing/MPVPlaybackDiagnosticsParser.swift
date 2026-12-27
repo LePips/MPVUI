@@ -1,3 +1,5 @@
+import CMPV
+
 package enum MPVPlaybackDiagnosticsParser {
 
     package enum VideoToolboxSessionResult {
@@ -13,19 +15,6 @@ package enum MPVPlaybackDiagnosticsParser {
 
     package static func nonnegative(_ value: Int64?) -> Int64? {
         value.flatMap { $0 >= 0 ? $0 : nil }
-    }
-
-    package static func renderPasses(_ node: MPVNodeValue?) -> [MPVPlaybackDiagnostics.RenderPass]? {
-        node?.arrayValue?.compactMap { value in
-            guard let pass = value.mapValue, let name = pass["desc"]?.stringValue else { return nil }
-
-            return .init(
-                name: name,
-                lastNanoseconds: nonnegative(pass["last"]?.integerValue),
-                averageNanoseconds: nonnegative(pass["avg"]?.integerValue),
-                peakNanoseconds: nonnegative(pass["peak"]?.integerValue)
-            )
-        }
     }
 
     package static func nativeStatistics(_ node: MPVNodeValue?) -> MPVPlaybackDiagnostics.NativeOutputStatistics? {
@@ -99,5 +88,24 @@ package enum MPVPlaybackDiagnosticsParser {
         }
 
         return result
+    }
+
+    static func renderPasses(_ node: mpv_node)
+    -> (fresh: [MPVPlaybackDiagnostics.RenderPass]?, redraw: [MPVPlaybackDiagnostics.RenderPass]?) {
+        // Each pass also carries a history of samples. Keep only the aggregate timings.
+        func read(_ passes: mpv_node?) -> [MPVPlaybackDiagnostics.RenderPass]? {
+            passes?.borrowedArray?.compactMap { pass in
+                guard let name = pass.field("desc")?.borrowedString else { return nil }
+
+                return .init(
+                    name: String(cString: name),
+                    lastNanoseconds: nonnegative(pass.field("last")?.scalar.integerValue),
+                    averageNanoseconds: nonnegative(pass.field("avg")?.scalar.integerValue),
+                    peakNanoseconds: nonnegative(pass.field("peak")?.scalar.integerValue)
+                )
+            }
+        }
+
+        return (read(node.field("fresh")), read(node.field("redraw")))
     }
 }

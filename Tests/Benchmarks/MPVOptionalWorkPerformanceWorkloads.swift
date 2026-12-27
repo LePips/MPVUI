@@ -64,6 +64,7 @@ enum MPVOptionalWorkPerformanceWorkloads {
             ignoredLogs(repetitions: repetitions),
             decoderSnapshots(repetitions: repetitions),
             nativeNodeCopies(repetitions: repetitions),
+            renderPassDiagnostics(repetitions: repetitions),
             bufferRefreshes(repetitions: repetitions),
             hlsDecisions(repetitions: repetitions),
             videoSignals(repetitions: repetitions),
@@ -205,6 +206,36 @@ enum MPVOptionalWorkPerformanceWorkloads {
             try #require(total == iterations * (1024 + duration - 1))
         }
         return measurement.json
+    }
+
+    // A 4K downscale reports multiple passes, each carrying its own timing history.
+    private static func renderPassDiagnostics(repetitions: Int) throws -> [String: Any] {
+        typealias Node = NativeNodeFixture
+        let time = Node.integer(250_000)
+        let keys = ["desc", "last", "avg", "peak", "count", "samples"]
+        return try Node.withString("color decoding") { name in
+            try Node.withList(Array(repeating: time, count: 64)) { samples in
+                try Node.withList([name, time, time, time, Node.integer(64), samples], keys: keys) { pass in
+                    try Node.withList(Array(repeating: pass, count: 3)) { passes in
+                        try Node.withList([passes, passes], keys: ["fresh", "redraw"]) { node in
+                            let iterations = 1000
+                            var measurement = Measurement(id: "render_pass_diagnostics", iterations: iterations)
+                            for _ in 0 ..< repetitions {
+                                var total = 0
+                                let start = Timing()
+                                for _ in 0 ..< iterations {
+                                    let result = MPVPlaybackDiagnosticsParser.renderPasses(node)
+                                    total += (result.fresh?.count ?? 0) + (result.redraw?.count ?? 0)
+                                }
+                                measurement.append(start, iterations: iterations)
+                                try #require(total == 6 * iterations)
+                            }
+                            return measurement.json
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static func trackQueries(repetitions: Int) throws -> [String: Any] {

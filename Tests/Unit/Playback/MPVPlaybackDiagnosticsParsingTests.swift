@@ -97,15 +97,26 @@ struct MPVPlaybackDiagnosticsParsingTests {
 
     @Test
     func `absent and invalid timing is unknown`() {
-        #expect(MPVPlaybackDiagnosticsParser.renderPasses(nil) == nil)
-
-        let passes = MPVPlaybackDiagnosticsParser.renderPasses(.array([
-            .map(["desc": .string("scale"), "last": .integer(300), "avg": .integer(-1), "peak": .double(.infinity)])
-        ]))
-
-        #expect(passes?.first?.lastNanoseconds == 300)
-        #expect(passes?.first?.averageNanoseconds == nil)
-        #expect(passes?.first?.peakNanoseconds == nil)
+        typealias Node = NativeNodeFixture
+        let keys = ["desc", "last", "avg", "peak"]
+        let result = Node.withString("scale") { name in
+            Node.withList([name, Node.integer(300), Node.integer(-1), Node.double(.infinity)], keys: keys) { pass in
+                Node.withList([Node.integer(42), pass]) { passes in
+                    Node.withList([passes], keys: ["fresh"], MPVPlaybackDiagnosticsParser.renderPasses)
+                }
+            }
+        }
+        #expect(result.redraw == nil)
+        #expect(result.fresh?.count == 1)
+        #expect(result.fresh?.first?.name == "scale")
+        #expect(result.fresh?.first?.lastNanoseconds == 300)
+        #expect(result.fresh?.first?.averageNanoseconds == nil)
+        #expect(result.fresh?.first?.peakNanoseconds == nil)
+        let empty = Node.withList([]) { passes in
+            Node.withList([passes, Node.integer(1)], keys: ["redraw", "fresh"], MPVPlaybackDiagnosticsParser.renderPasses)
+        }
+        #expect(empty.redraw == [])
+        #expect(empty.fresh == nil)
         #expect(MPVPlaybackDiagnosticsParser.finite(.nan) == nil)
     }
 }

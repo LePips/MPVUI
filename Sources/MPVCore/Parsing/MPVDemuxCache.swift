@@ -30,19 +30,8 @@ package struct MPVDemuxCache {
 
 private extension mpv_node {
 
-    var scalar: MPVNodeValue {
-        switch format {
-        case MPV_FORMAT_DOUBLE, MPV_FORMAT_INT64, MPV_FORMAT_FLAG: MPVNodeValue(copying: self)
-        default: .none
-        }
-    }
-
     var rangeNodes: UnsafeBufferPointer<mpv_node> {
-        guard let node = field("seekable-ranges"), node.format == MPV_FORMAT_NODE_ARRAY,
-              let list = node.u.list?.pointee, list.num > 0, let values = list.values
-        else { return UnsafeBufferPointer(start: nil, count: 0) }
-
-        return UnsafeBufferPointer(start: values, count: Int(list.num))
+        field("seekable-ranges")?.borrowedArray ?? UnsafeBufferPointer(start: nil, count: 0)
     }
 
     var seekableRange: ClosedRange<Duration>? {
@@ -51,21 +40,5 @@ private extension mpv_node {
               start <= end else { return nil }
 
         return start ... end
-    }
-
-    // Native maps are small. Search backwards to keep the same last-value
-    // semantics as a copied dictionary, without allocating a string per key.
-    func field(_ key: UnsafePointer<CChar>) -> mpv_node? {
-        guard format == MPV_FORMAT_NODE_MAP, let list = u.list?.pointee, list.num > 0,
-              let keys = list.keys, let values = list.values else { return nil }
-
-        for index in (0 ..< Int(list.num)).reversed() {
-            guard let name = keys[index], name.pointee == key.pointee else { continue }
-
-            if strcmp(name, key) == 0 {
-                return values[index]
-            }
-        }
-        return nil
     }
 }
