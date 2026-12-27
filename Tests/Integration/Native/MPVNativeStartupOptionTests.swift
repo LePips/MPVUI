@@ -27,6 +27,7 @@ struct MPVNativeStartupOptionTests {
         ("avfoundation-native-dovi-profile7", "p8.1"),
         ("hwdec", "auto-safe"),
         ("hwdec", "videotoolbox,auto-safe"),
+        ("hwdec-threads", "1"),
         ("hwdec-threads", "2"),
         ("swapchain-depth", "2"),
         ("hwdec-software-fallback", "auto"),

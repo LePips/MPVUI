@@ -79,10 +79,10 @@ package enum MPVRenderingOptions {
         var options = ["hwdec": decoding == .automatic && backend == .metal ? "videotoolbox,auto-safe" : decoding.rawValue]
 
         if backend == .metal, decoding != .disabled {
-            // Retain decode parallelism without four FFmpeg frame-thread
-            // contexts and their extra VideoToolbox surfaces. Hosts can
-            // override this through additionalOptions for heavier workloads.
-            options["hwdec-threads"] = "2"
+            // VideoToolbox schedules hardware decoding. Avoid an extra FFmpeg
+            // frame-thread context and its retained surfaces. Hosts can still
+            // override this through additionalOptions.
+            options["hwdec-threads"] = "1"
         }
 
         return options

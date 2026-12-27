@@ -37,7 +37,7 @@ struct MPVRenderingOptionsTests {
     func `Metal bounds hardware decoder threads without changing software or native output`(output: MPVPlayerConfiguration.VideoOutput) {
         for decoding in [MPVPlayerConfiguration.HardwareDecoding.automatic, .videoToolbox] {
             #expect(MPVRenderingOptions.hardwareDecodingOptions(decoding.coreValue, backend: output.coreValue)["hwdec-threads"]
-                == (output == .metal ? "2" : nil))
+                == (output == .metal ? "1" : nil))
         }
 
         #expect(!MPVOptionOwnership.isManaged("hwdec-threads", deinterlace: .init()))
