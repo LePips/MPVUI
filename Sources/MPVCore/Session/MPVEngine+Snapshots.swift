@@ -63,6 +63,18 @@ package extension MPVSession {
         externalTracks: [ExternalTrack] = [],
         reusing previous: [MPVMediaTrack] = []
     ) -> (tracks: [MPVMediaTrack], video: MPVNodeValue?, audio: MPVNodeValue?) {
+        struct ExternalKey: Hashable {
+
+            let type: MPVTrackType
+            let path: String
+        }
+
+        // Resolve each playback path once, only if a native track needs the index.
+        lazy var descriptors = Dictionary(
+            externalTracks.lazy.map { (ExternalKey(type: $0.type, path: mpvPath(for: $0.url)), $0.descriptor) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         var video: MPVNodeValue?
         var audio: MPVNodeValue?
         let tracks = values.compactMap(reusing: previous) { value in
@@ -108,8 +120,12 @@ package extension MPVSession {
             }
 
             let path = track["external-filename"]?.stringValue
-            let external = path.flatMap { path in
-                externalTracks.first { $0.type == type && path == mpvPath(for: $0.url) }?.descriptor
+            let external = path.flatMap { path -> MPVExternalTrack? in
+                guard externalTracks.count > 1 else {
+                    return externalTracks.first { $0.type == type && path == mpvPath(for: $0.url) }?.descriptor
+                }
+
+                return descriptors[ExternalKey(type: type, path: path)]
             }
             let externalURL = path.flatMap { value in
                 value.hasPrefix("/") ? URL(fileURLWithPath: value) : URL(string: value)

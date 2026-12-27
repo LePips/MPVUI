@@ -66,6 +66,7 @@ enum MPVOptionalWorkPerformanceWorkloads {
             nativeNodeCopies(repetitions: repetitions),
             renderPassDiagnostics(repetitions: repetitions),
             subtitlePointQueries(repetitions: repetitions),
+            externalTrackRefreshes(repetitions: repetitions),
             bufferRefreshes(repetitions: repetitions),
             hlsDecisions(repetitions: repetitions),
             videoSignals(repetitions: repetitions),
@@ -205,6 +206,35 @@ enum MPVOptionalWorkPerformanceWorkloads {
             }
             measurement.append(start, iterations: iterations)
             try #require(total == iterations * (1024 + duration - 1))
+        }
+        return measurement.json
+    }
+
+    private static func externalTrackRefreshes(repetitions: Int) throws -> [String: Any] {
+        let external = (1 ... 64).map { id in
+            let url = URL(fileURLWithPath: "/tmp/Playback subtitles/Track \(id).vtt")
+            return MPVSession.ExternalTrack(descriptor: .init(url: url, type: .subtitle, clientID: "sub-\(id)"))
+        }
+        let values: [MPVNodeValue] = external.reversed().enumerated().map { index, track in
+            .map([
+                "id": .integer(Int64(index + 1)),
+                "type": .string("sub"),
+                "external": .bool(true),
+                "external-filename": .string(track.url.path),
+            ])
+        }
+        let previous = MPVSession.parseTrackList(values, externalTracks: external).tracks
+        try #require(previous.first?.clientID == "sub-64")
+        let iterations = 40
+        var measurement = Measurement(id: "external_track_refresh_64", iterations: iterations)
+        for _ in 0 ..< repetitions {
+            var total = 0
+            let start = Timing()
+            for _ in 0 ..< iterations {
+                total += MPVSession.parseTrackList(values, externalTracks: external, reusing: previous).tracks.count
+            }
+            measurement.append(start, iterations: iterations)
+            try #require(total == iterations * values.count)
         }
         return measurement.json
     }

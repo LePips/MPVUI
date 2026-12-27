@@ -120,6 +120,51 @@ struct MPVPlaybackParsingTests {
     }
 
     @Test
+    func `external tracks use the first descriptor matching both type and playback path`() throws {
+        let local = URL(fileURLWithPath: "/tmp/extra tracks.mkv")
+        let remote = try #require(URL(string: "https://example.org/captions.vtt?lang=fr"))
+        var external: [MPVSession.ExternalTrack] = [
+            .init(descriptor: .init(url: local, type: .subtitle, clientID: "first", title: "Captions")),
+            .init(descriptor: .init(url: local, type: .audio, clientID: "audio")),
+            .init(descriptor: .init(url: remote, type: .subtitle, clientID: "remote", language: "fr")),
+            .init(descriptor: .init(url: local, type: .subtitle, clientID: "duplicate")),
+        ]
+
+        func track(_ id: Int64, _ type: String, _ path: String) -> MPVNodeValue {
+            .map([
+                "id": .integer(id),
+                "type": .string(type),
+                "external": .bool(true),
+                "external-filename": .string(path),
+                "title": .string("Native"),
+                "lang": .string("en"),
+            ])
+        }
+
+        let values = [
+            track(1, "sub", remote.absoluteString),
+            track(1, "audio", local.path),
+            track(2, "sub", local.path),
+            track(3, "sub", "/tmp/other.vtt"),
+        ]
+        let original = MPVSession.parseTrackList(values, externalTracks: external).tracks
+        #expect(original.map(\.clientID) == ["remote", "audio", "first", nil])
+        #expect(original.map(\.title) == ["Native", "Native", "Captions", "Native"])
+        #expect(original.map(\.language) == ["fr", "en", "en", "en"])
+
+        let repeated = MPVSession.parseTrackList(values, externalTracks: external, reusing: original).tracks
+        let reused = original.withUnsafeBufferPointer { prior in
+            repeated.withUnsafeBufferPointer { $0.baseAddress == prior.baseAddress }
+        }
+        #expect(reused)
+
+        external.swapAt(0, 3)
+        let changed = MPVSession.parseTrackList(values, externalTracks: external, reusing: original).tracks
+        #expect(changed.map(\.clientID) == ["remote", "audio", "duplicate", nil])
+        #expect(original.map(\.clientID) == ["remote", "audio", "first", nil])
+    }
+
+    @Test
     func `unchanged track projections reuse storage without losing native metadata changes`() {
         func video(_ profile: Int64) -> MPVNodeValue {
             .map([

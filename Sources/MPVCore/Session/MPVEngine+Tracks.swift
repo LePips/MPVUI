@@ -64,7 +64,7 @@ package extension MPVSession {
             descriptor.type
         }
 
-        init(descriptor: MPVExternalTrack) {
+        package init(descriptor: MPVExternalTrack) {
             self.descriptor = descriptor
         }
 
