@@ -67,6 +67,23 @@ struct MPVTextSubtitleTimelineTests {
     }
 
     @Test
+    func `repeated WebVTT settings still resolve direction for each cue`() throws {
+        let text = ["Hello", "שלום", "Again"]
+        let cues = try MPVNodeValue.array(text.enumerated().map { index, line in
+            var fields = try #require(cue(Double(index), Double(index + 2), line).mapValue)
+            fields["format"] = .string("webvtt")
+            fields["settings"] = .string("line:-1 align:start")
+            return .map(fields)
+        })
+        let snapshots = try #require(MPVTextSubtitleTimeline.snapshots(from: cues))
+        #expect(snapshots.count == 4)
+        for interval in snapshots {
+            let live = MPVTextSubtitleTimeline.snapshot(from: cues, at: interval.startTime)
+            #expect(interval.snapshot == live)
+        }
+    }
+
+    @Test
     func `late overlaps and reordered cues agree with independent point queries`() throws {
         let cues = MPVNodeValue.array([
             cue(0, 1, "same"),

@@ -9,25 +9,31 @@ package enum MPVTextSubtitleParser {
         private let text: String
 
         var timeRange: Range<Duration>? {
-            // sub-text-cues encodes integer milliseconds as floating-point seconds.
-            // Restore exact boundaries before comparing against Swift durations.
-            func time(_ key: String) -> Duration? {
-                guard let seconds = fields[key]?.doubleValue,
-                      let milliseconds = Int64(exactly: (seconds * 1000).rounded())
-                else { return nil }
-
-                return .milliseconds(milliseconds)
-            }
-
-            guard let start = time("start"), let end = time("end"), start < end else { return nil }
-
-            return start ..< end
+            Self.timeRange(start: fields["start"]?.doubleValue, end: fields["end"]?.doubleValue)
         }
 
-        var region: TextSubtitleRegion {
+        init?(_ value: MPVNodeValue) {
+            guard let fields = value.mapValue, let text = fields["text"]?.stringValue, !text.isEmpty else { return nil }
+
+            self.fields = fields
+            self.text = text
+        }
+
+        // sub-text-cues encodes integer milliseconds as floating-point seconds.
+        // Restore exact boundaries before comparing against Swift durations.
+        static func timeRange(start: Double?, end: Double?) -> Range<Duration>? {
+            guard let start, let end,
+                  let lower = Int64(exactly: (start * 1000).rounded()),
+                  let upper = Int64(exactly: (end * 1000).rounded()),
+                  lower < upper else { return nil }
+
+            return .milliseconds(lower) ..< .milliseconds(upper)
+        }
+
+        func region(resolvingWebVTT resolve: (String, String) -> WebVTTPlacement = webVTTPlacement) -> TextSubtitleRegion {
             let placement: TextSubtitlePlacement =
                 if fields["format"]?.stringValue == "webvtt" {
-                    .webVTT(webVTTPlacement(from: fields["settings"]?.stringValue ?? "", cueText: text))
+                    .webVTT(resolve(fields["settings"]?.stringValue ?? "", text))
                 } else {
                     .automatic
                 }
@@ -45,12 +51,27 @@ package enum MPVTextSubtitleParser {
                 role: fields["role"]?.stringValue.flatMap(MPVSubtitleRole.init(rawValue:))
             )
         }
+    }
 
-        init?(_ value: MPVNodeValue) {
-            guard let fields = value.mapValue, let text = fields["text"]?.stringValue, !text.isEmpty else { return nil }
+    // A track often repeats the same line and position settings. Keep a bounded
+    // set per query, resolving start/end alignment from each cue's own text.
+    struct TimelineSettings {
 
-            self.fields = fields
-            self.text = text
+        private var parsed: [String: CueSettings] = [:]
+
+        mutating func region(for cue: Cue) -> TextSubtitleRegion {
+            cue.region { raw, text in
+                let settings: CueSettings
+                if let previous = parsed[raw] {
+                    settings = previous
+                } else {
+                    settings = CueSettings(rawValue: raw)
+                    if parsed.count < 32 {
+                        parsed[raw] = settings
+                    }
+                }
+                return webVTTPlacement(settings, cueText: text)
+            }
         }
     }
 
@@ -62,14 +83,17 @@ package enum MPVTextSubtitleParser {
     private static let estimatedSnapLineStep: Float = 0.05
 
     package static func snapshot(from node: MPVNodeValue?, reusing previous: TextSubtitleSnapshot = .init()) -> TextSubtitleSnapshot {
-        TextSubtitleSnapshot(regions: node?.arrayValue?.compactMap(reusing: previous.regions) { Cue($0)?.region } ?? [])
+        TextSubtitleSnapshot(regions: node?.arrayValue?.compactMap(reusing: previous.regions) { Cue($0)?.region() } ?? [])
     }
 
     package static func webVTTPlacement(
         from rawSettings: String,
         cueText: String = ""
     ) -> WebVTTPlacement {
-        let settings = CueSettings(rawValue: rawSettings)
+        webVTTPlacement(CueSettings(rawValue: rawSettings), cueText: cueText)
+    }
+
+    private static func webVTTPlacement(_ settings: CueSettings, cueText: String) -> WebVTTPlacement {
         let writingDirection = settings.writingDirection
         let textAlignment = physicalTextAlignment(for: settings.alignment, cueText: cueText)
 

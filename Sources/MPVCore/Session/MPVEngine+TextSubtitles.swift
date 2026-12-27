@@ -8,6 +8,7 @@ extension MPVSession {
 
         let cancellation: MPVOperationCancellation
         let continuation: CheckedContinuation<MPVNodeValue, any Error>
+        var timestamp: Duration?
     }
 
     package static let textSubtitleSnapshotRefreshProperties: Set<String> = [
@@ -41,7 +42,7 @@ extension MPVSession {
     }
 
     package func textSubtitleSnapshot(for track: MPVMediaTrackIdentifier, at timestamp: Duration) async throws -> TextSubtitleSnapshot {
-        try await queryTextSubtitles(for: track) { MPVTextSubtitleTimeline.snapshot(from: $0, at: timestamp) }
+        try await queryTextSubtitles(for: track, at: timestamp) { MPVTextSubtitleTimeline.snapshot(from: $0, at: timestamp) }
     }
 
     package func setTextSubtitleInterceptionEnabled(_ enabled: Bool) {
@@ -150,6 +151,7 @@ extension MPVSession {
     @concurrent
     private func queryTextSubtitles<Value: Sendable>(
         for track: MPVMediaTrackIdentifier,
+        at timestamp: Duration? = nil,
         parse: @Sendable (MPVNodeValue) -> Value?
     ) async throws -> Value {
         let cancellation = MPVOperationCancellation()
@@ -182,7 +184,8 @@ extension MPVSession {
                     streams.beginQuery(id)
                     subtitleQueries[id] = SubtitleQuery(
                         cancellation: cancellation,
-                        continuation: continuation
+                        continuation: continuation,
+                        timestamp: timestamp
                     )
 
                     let status = Self.withCommandArguments(["sub-text-cues", String(track.mpvID)]) {

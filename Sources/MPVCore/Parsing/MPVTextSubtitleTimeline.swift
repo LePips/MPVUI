@@ -1,3 +1,5 @@
+import CMPV
+
 /// Builds complete presentations from native cue boundaries without sampling
 /// time, which would miss short cues and cues containing a seek destination.
 package enum MPVTextSubtitleTimeline {
@@ -11,7 +13,7 @@ package enum MPVTextSubtitleTimeline {
             guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.timeRange else { return nil }
 
             if range.contains(timestamp) {
-                regions.append(cue.region)
+                regions.append(cue.region())
             }
         }
 
@@ -25,11 +27,12 @@ package enum MPVTextSubtitleTimeline {
 
         var cues: [(range: Range<Duration>, region: TextSubtitleRegion)] = []
         cues.reserveCapacity(values.count)
+        var settings = MPVTextSubtitleParser.TimelineSettings()
         var ordered = true
         for value in values {
             guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.timeRange else { return nil }
 
-            let region = cue.region
+            let region = settings.region(for: cue)
             if let previous = cues.last {
                 // Consecutive decoder entries have no other region between
                 // them in presentation order, even if a later cue overlaps.
@@ -120,5 +123,26 @@ package enum MPVTextSubtitleTimeline {
         }
 
         return result
+    }
+
+    static func copyReply(_ node: mpv_node, at timestamp: Duration?) -> MPVNodeValue {
+        guard let timestamp else { return MPVNodeValue(copying: node) }
+        guard let cues = node.borrowedArray else { return .none }
+
+        // Even invisible cues must be valid. Copy only the matching maps
+        // before the next mpv event invalidates the reply.
+        var matches: [MPVNodeValue] = []
+        for cue in cues {
+            guard let text = cue.field("text")?.borrowedString, text.pointee != 0,
+                  let range = MPVTextSubtitleParser.Cue.timeRange(
+                      start: cue.field("start")?.scalar.doubleValue,
+                      end: cue.field("end")?.scalar.doubleValue
+                  ) else { return .none }
+
+            if range.contains(timestamp) {
+                matches.append(MPVNodeValue(copying: cue))
+            }
+        }
+        return .array(matches)
     }
 }

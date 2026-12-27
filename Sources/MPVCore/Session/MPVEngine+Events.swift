@@ -215,7 +215,7 @@ package extension MPVSession {
                 query.continuation.resume(throwing: subtitleQueryError(event.error))
             } else if let data = event.data {
                 let result = data.assumingMemoryBound(to: mpv_event_command.self).pointee.result
-                query.continuation.resume(returning: MPVNodeValue(copying: result))
+                query.continuation.resume(returning: MPVTextSubtitleTimeline.copyReply(result, at: query.timestamp))
             } else {
                 query.continuation.resume(throwing: subtitleQueryError(MPV_ERROR_GENERIC.rawValue))
             }

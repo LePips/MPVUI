@@ -65,6 +65,7 @@ enum MPVOptionalWorkPerformanceWorkloads {
             decoderSnapshots(repetitions: repetitions),
             nativeNodeCopies(repetitions: repetitions),
             renderPassDiagnostics(repetitions: repetitions),
+            subtitlePointQueries(repetitions: repetitions),
             bufferRefreshes(repetitions: repetitions),
             hlsDecisions(repetitions: repetitions),
             videoSignals(repetitions: repetitions),
@@ -206,6 +207,36 @@ enum MPVOptionalWorkPerformanceWorkloads {
             try #require(total == iterations * (1024 + duration - 1))
         }
         return measurement.json
+    }
+
+    // The decoder returns all cues even when the client asks for one instant.
+    private static func subtitlePointQueries(repetitions: Int) throws -> [String: Any] {
+        typealias Node = NativeNodeFixture
+        let keys = ["start", "end", "text", "track-id"]
+        return try Node.withString("A line of dialogue") { text in
+            try Node.withList([Node.double(0), Node.double(2), text, Node.integer(1)], keys: keys) { inactive in
+                try Node.withList([Node.double(2), Node.double(4), text, Node.integer(1)], keys: keys) { active in
+                    var cues = Array(repeating: inactive, count: 4096)
+                    cues[2048] = active
+                    return try Node.withList(cues) { reply in
+                        let timestamp = Duration.seconds(2)
+                        let iterations = 10
+                        var measurement = Measurement(id: "subtitle_point_query_4096", iterations: iterations)
+                        for _ in 0 ..< repetitions {
+                            var total = 0
+                            let start = Timing()
+                            for _ in 0 ..< iterations {
+                                let copy = MPVTextSubtitleTimeline.copyReply(reply, at: timestamp)
+                                total += MPVTextSubtitleTimeline.snapshot(from: copy, at: timestamp)?.regions.count ?? 0
+                            }
+                            measurement.append(start, iterations: iterations)
+                            try #require(total == iterations)
+                        }
+                        return measurement.json
+                    }
+                }
+            }
+        }
     }
 
     // A 4K downscale reports multiple passes, each carrying its own timing history.
