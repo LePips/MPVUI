@@ -264,6 +264,31 @@ struct MPVEngineActivityTests {
     }
 
     @Test
+    func `seekability events carry the flag without resampling the clock`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.playbackRequestIsActive = true
+            engine.lastPosition = .seconds(12)
+            engine.lastDuration = .seconds(30)
+            for value in [true, false] {
+                var flag: Int32 = value ? 1 : 0
+                withUnsafeMutablePointer(to: &flag) { pointer in
+                    sendProperty("seekable", format: MPV_FORMAT_FLAG, data: UnsafeMutableRawPointer(pointer), to: engine)
+                }
+                #expect(engine.latestSnapshot.isSeekable == value)
+                #expect(engine.latestSnapshot.position == .seconds(12))
+                #expect(engine.latestSnapshot.duration == .seconds(30))
+            }
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads == 0)
+        }
+    }
+
+    @Test
     func `one audio snapshot reconciles all controls before the next state transition`() throws {
         let engine = MPVSession(configuration: .init()) { _ in }
         let handle = try #require(mpv_create())

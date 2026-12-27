@@ -437,7 +437,7 @@ package extension MPVSession {
 
             let copiedNode: MPVNodeValue? = switch propertyName {
             case "time-pos", "paused-for-cache", "hwdec-current", "audio-output-waiting",
-                 "duration", "chapter", "estimated-vf-fps", "container-fps":
+                 "duration", "seekable", "chapter", "estimated-vf-fps", "container-fps":
                 MPVNodeValue(copying: property)
             case "sub-text-snapshot" where isTextSubtitleInterceptionEnabled && !isSeeking:
                 MPVNodeValue(copying: property)
@@ -620,7 +620,8 @@ package extension MPVSession {
             publishTiming()
 
         case "seekable":
-            refreshTiming()
+            lastSeekable = copiedNode?.boolValue ?? getFlag(name) ?? lastSeekable
+            publishTiming()
 
         case "duration":
             lastDuration = (copiedNode?.doubleValue.flatMap(Duration.init(mpvSeconds:)) ?? .zero).clampPositiveOrZero

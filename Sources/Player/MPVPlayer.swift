@@ -1462,13 +1462,17 @@ extension MPVPlayer {
 
         guard !isUsingExternalPlayback else { return }
 
-        var snapshot = emission.snapshot
         // A global error can outlive the load that produced it. Only the error belongs to the new item.
-        if emission.generation == nil, snapshot.generation != playbackGeneration {
-            snapshot = playbackEvents.snapshot
+        if emission.generation == nil, emission.snapshot.generation != playbackGeneration {
+            var snapshot = playbackEvents.snapshot
             snapshot.apply(update)
+            apply(update, snapshot: snapshot)
+        } else {
+            apply(update, snapshot: emission.snapshot)
         }
+    }
 
+    private func apply(_ update: MPVEngineUpdate, snapshot: MPVSessionSnapshot) {
         var refreshPictureInPicture = false
         isPlaybackReady = snapshot.isPlaybackReady
 
@@ -1488,10 +1492,12 @@ extension MPVPlayer {
             }
 
         case let .timing(newPosition, newDuration, seekable):
-            refreshPictureInPicture = duration != newDuration || isSeekable != seekable
             position = newPosition
-            duration = newDuration
-            isSeekable = seekable
+            if duration != newDuration || isSeekable != seekable {
+                refreshPictureInPicture = true
+                duration = newDuration
+                isSeekable = seekable
+            }
 
             let reportedDuration = snapshot.mediaInformation.duration
 
