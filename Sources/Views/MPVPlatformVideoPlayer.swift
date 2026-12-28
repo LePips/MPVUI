@@ -496,6 +496,10 @@ public final class MPVPlatformVideoPlayer: MPVPlatformView {
             guard currentGeometry() != nil else { return }
         }
 
+        let changesBrightness = surfaceConfiguration.map {
+            newConfiguration.changesBrightness(comparedTo: $0)
+        } ?? false
+
         let suspendsRenderer = requiresColorUpdate && attachedLayerAddress != nil
 
         if suspendsRenderer, let address = attachedLayerAddress {
@@ -524,11 +528,14 @@ public final class MPVPlatformVideoPlayer: MPVPlatformView {
             resizeCoordinator.rendererConfigurationDidChange()
             guard commitCurrentDrawableSize() else { return }
 
-            attach(using: newConfiguration, synchronousColorUpdate: suspendsRenderer)
+            attach(using: newConfiguration, update: .finishesColorUpdate)
         } else {
             if requiresColorUpdate {
                 configureLayer(for: newConfiguration, preserveCommittedScale: true)
-                updateAttachedRenderTarget(using: newConfiguration, synchronousColorUpdate: suspendsRenderer)
+                updateAttachedRenderTarget(using: newConfiguration, update: .finishesColorUpdate)
+            } else if changesBrightness {
+                configureLayerHeadroom(for: newConfiguration)
+                updateAttachedRenderTarget(using: newConfiguration, update: .brightness)
             }
 
             if requiresGeometryCommit, geometryDisplayLink == nil {
@@ -1089,6 +1096,15 @@ private extension MPVPlatformVideoPlayer {
         )
     }
 
+    /// Core Animation composites with this value, so rendering can continue while it changes.
+    func configureLayerHeadroom(for configuration: MPVRenderSurfaceConfiguration) {
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            applyWithoutImplicitAnimations {
+                metalLayer.contentsHeadroom = CGFloat(configuration.usesExtendedDynamicRange ? configuration.outputHeadroom : 1)
+            }
+        }
+    }
+
     func rawGeometry() -> Geometry {
         let scale = max(surfaceConfiguration?.scale ?? platformScale, 1)
 
@@ -1127,7 +1143,7 @@ private extension MPVPlatformVideoPlayer {
         return true
     }
 
-    func attach(using configuration: MPVRenderSurfaceConfiguration, synchronousColorUpdate: Bool = false) {
+    func attach(using configuration: MPVRenderSurfaceConfiguration, update: MPVPlayer.RenderTargetUpdate = .attach) {
         // `NSView` can replace its backing layer before the first attachment;
         // make host policy idempotent for every concrete layer we hand to mpv.
         configureMetalLayerForHosting()
@@ -1146,7 +1162,7 @@ private extension MPVPlatformVideoPlayer {
             committedSize: drawableSize
         )
 
-        updateAttachedRenderTarget(using: configuration, synchronousColorUpdate: synchronousColorUpdate)
+        updateAttachedRenderTarget(using: configuration, update: update)
 
         emitSurfaceDiagnostic(
             "attach committed=\(drawableSize) observed=\(metalLayer.drawableSize) "
@@ -1155,7 +1171,7 @@ private extension MPVPlatformVideoPlayer {
         )
     }
 
-    func updateAttachedRenderTarget(using configuration: MPVRenderSurfaceConfiguration, synchronousColorUpdate: Bool = false) {
+    func updateAttachedRenderTarget(using configuration: MPVRenderSurfaceConfiguration, update: MPVPlayer.RenderTargetUpdate = .attach) {
         guard let address = attachedLayerAddress else { return }
 
         let drawableSize = metalLayer.drawableSize
@@ -1174,7 +1190,7 @@ private extension MPVPlatformVideoPlayer {
             configuredDynamicRange: configuration.configuredDynamicRange,
             policyFallbackReason: configuration.policyFallbackReason,
             colorConfiguration: configuration.colorConfiguration,
-            synchronousColorUpdate: synchronousColorUpdate
+            update: update
         )
     }
 

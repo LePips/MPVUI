@@ -1357,7 +1357,9 @@ struct MPVPlatformVideoPlayerAppKitTests {
             lifecycleAfterResize.surfaceResizeCommands
                 - lifecycleBeforeResize.surfaceResizeCommands
         try #require(resizeCommandCount > 0)
-        try #require(resizeCommandCount <= 6)
+        // Each of the six steps outlasts the settle delay, so a quick live
+        // resize can be followed by its trailing final commit.
+        try #require(resizeCommandCount <= 12)
 
         let evidenceSnapshot = surface.resizeDiagnosticSnapshot
 

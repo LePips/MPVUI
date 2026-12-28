@@ -1,0 +1,169 @@
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -236,27 +236,30 @@ static int alloc_picture(H264Context *h, H264Picture *pic)
+         }
+     }
+ 
+-    if (!h->qscale_table_pool) {
+-        ret = init_table_pools(h);
+-        if (ret < 0)
+-            goto fail;
+-    }
++    // Hardware decoders keep their own macroblock and motion data.
++    if (!h->avctx->hwaccel) {
++        if (!h->qscale_table_pool) {
++            ret = init_table_pools(h);
++            if (ret < 0)
++                goto fail;
++        }
+ 
+-    pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
+-    pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
+-    if (!pic->qscale_table_base || !pic->mb_type_base)
+-        goto fail;
++        pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
++        pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
++        if (!pic->qscale_table_base || !pic->mb_type_base)
++            goto fail;
+ 
+-    pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
+-    pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
++        pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
++        pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
+ 
+-    for (i = 0; i < 2; i++) {
+-        pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
+-        pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
+-        if (!pic->motion_val_base[i] || !pic->ref_index[i])
+-            goto fail;
++        for (i = 0; i < 2; i++) {
++            pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
++            pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
++            if (!pic->motion_val_base[i] || !pic->ref_index[i])
++                goto fail;
+ 
+-        pic->motion_val[i] = pic->motion_val_base[i] + 4;
++            pic->motion_val[i] = pic->motion_val_base[i] + 4;
++        }
+     }
+ 
+     pic->pps = av_refstruct_ref_c(h->ps.pps);
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -143,7 +143,8 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
+         goto fail;
+ 
+     l->tab_mvf_pool = av_refstruct_pool_alloc(min_pu_size * sizeof(MvField), 0);
+-    l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab), 0);
++    // Each entry points into HEVCFrame.rpl.
++    l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab *), 0);
+     if (!l->tab_mvf_pool || !l->rpl_tab_pool)
+         goto fail;
+ 
+@@ -3267,11 +3268,14 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+         }
+     }
+ 
+-    memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
+-    memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
+-    memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
+-    memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
+-    memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
++    // Only software reconstruction and loop filtering read these tables.
++    if (!s->avctx->hwaccel) {
++        memset(l->horizontal_bs, 0, l->bs_width * l->bs_height);
++        memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
++        memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
++        memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
++        memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
++    }
+ 
+     if (IS_IDR(s))
+         ff_hevc_clear_refs(l);
+@@ -3909,7 +3913,7 @@ static int hevc_ref_frame(HEVCFrame *dst, const HEVCFrame *src)
+     }
+ 
+     dst->pps     = av_refstruct_ref_c(src->pps);
+-    dst->tab_mvf = av_refstruct_ref(src->tab_mvf);
++    av_refstruct_replace(&dst->tab_mvf, src->tab_mvf);
+     dst->rpl_tab = av_refstruct_ref(src->rpl_tab);
+     dst->rpl = av_refstruct_ref(src->rpl);
+     dst->nb_rpl_elems = src->nb_rpl_elems;
+diff --git a/libavcodec/hevc/refs.c b/libavcodec/hevc/refs.c
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -169,9 +169,12 @@ static HEVCFrame *alloc_frame(HEVCContext *s, HEVCLayerContext *l)
+             goto fail;
+         frame->nb_rpl_elems = s->pkt.nb_nals;
+ 
+-        frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
+-        if (!frame->tab_mvf)
+-            goto fail;
++        // Hardware decoders keep their own motion data.
++        if (!s->avctx->hwaccel) {
++            frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
++            if (!frame->tab_mvf)
++                goto fail;
++        }
+ 
+         frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
+         if (!frame->rpl_tab)
+diff --git a/libavcodec/vp9.c b/libavcodec/vp9.c
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -102,6 +102,7 @@ static void vp9_frame_unref(VP9Frame *f)
+     av_refstruct_unref(&f->extradata);
+     av_refstruct_unref(&f->hwaccel_picture_private);
+     f->segmentation_map = NULL;
++    f->mv = NULL;
+ }
+ 
+ static int vp9_frame_alloc(AVCodecContext *avctx, VP9Frame *f)
+@@ -113,26 +114,29 @@ static int vp9_frame_alloc(AVCodecContext *avctx, VP9Frame *f)
+     if (ret < 0)
+         return ret;
+ 
+-    sz = 64 * s->sb_cols * s->sb_rows;
+-    if (sz != s->frame_extradata_pool_size) {
+-        av_refstruct_pool_uninit(&s->frame_extradata_pool);
+-        s->frame_extradata_pool = av_refstruct_pool_alloc(sz * (1 + sizeof(VP9mvrefPair)),
+-                                                          AV_REFSTRUCT_POOL_FLAG_ZERO_EVERY_TIME);
+-        if (!s->frame_extradata_pool) {
+-            s->frame_extradata_pool_size = 0;
++    // Hardware decoders keep their own segmentation and motion data.
++    if (!avctx->hwaccel) {
++        sz = 64 * s->sb_cols * s->sb_rows;
++        if (sz != s->frame_extradata_pool_size) {
++            av_refstruct_pool_uninit(&s->frame_extradata_pool);
++            s->frame_extradata_pool = av_refstruct_pool_alloc(sz * (1 + sizeof(VP9mvrefPair)),
++                                                              AV_REFSTRUCT_POOL_FLAG_ZERO_EVERY_TIME);
++            if (!s->frame_extradata_pool) {
++                s->frame_extradata_pool_size = 0;
++                ret = AVERROR(ENOMEM);
++                goto fail;
++            }
++            s->frame_extradata_pool_size = sz;
++        }
++        f->extradata = av_refstruct_pool_get(s->frame_extradata_pool);
++        if (!f->extradata) {
+             ret = AVERROR(ENOMEM);
+             goto fail;
+         }
+-        s->frame_extradata_pool_size = sz;
+-    }
+-    f->extradata = av_refstruct_pool_get(s->frame_extradata_pool);
+-    if (!f->extradata) {
+-        ret = AVERROR(ENOMEM);
+-        goto fail;
+-    }
+ 
+-    f->segmentation_map = f->extradata;
+-    f->mv = (VP9mvrefPair *) ((char*)f->extradata + sz);
++        f->segmentation_map = f->extradata;
++        f->mv = (VP9mvrefPair *) ((char*)f->extradata + sz);
++    }
+ 
+     ret = ff_hwaccel_frame_priv_alloc(avctx, &f->hwaccel_picture_private);
+     if (ret < 0)

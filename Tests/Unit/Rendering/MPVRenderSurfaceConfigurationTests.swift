@@ -69,16 +69,37 @@ struct MPVRenderSurfaceConfigurationTests {
                 scale: 2,
                 usesExtendedDynamicRange: false
             ),
-            MPVRenderSurfaceConfiguration(
-                displaySupportsExtendedDynamicRange: false,
-                drawableSize: sdr.drawableSize,
-                outputHeadroom: 2,
-                scale: 2,
-                usesExtendedDynamicRange: false
-            ),
         ] {
             #expect(changed.requiresRendererReconfiguration(comparedTo: sdr))
         }
+    }
+
+    @Test(arguments: [false, true])
+    func `brightness changes keep the renderer running`(isHDR: Bool) {
+        func configuration(current: Double, potential: Double = 16, wideGamut: Bool = true) -> MPVRenderSurfaceConfiguration {
+            MPVRenderSurfaceConfiguration(
+                displayCapabilities: .init(
+                    hdrSupport: .supported,
+                    currentEDRHeadroom: current,
+                    potentialEDRHeadroom: potential,
+                    supportsWideGamut: wideGamut
+                ),
+                displaySupportsExtendedDynamicRange: true,
+                drawableSize: sdr.drawableSize,
+                outputHeadroom: isHDR ? current : 1,
+                scale: sdr.scale,
+                usesExtendedDynamicRange: isHDR
+            )
+        }
+
+        let original = configuration(current: 1)
+        let brighter = configuration(current: 4)
+
+        #expect(brighter.changesBrightness(comparedTo: original))
+        #expect(!brighter.requiresRendererReconfiguration(comparedTo: original))
+        #expect(!original.changesBrightness(comparedTo: original))
+        #expect(configuration(current: 1, potential: 1).requiresRendererReconfiguration(comparedTo: original))
+        #expect(configuration(current: 1, wideGamut: false).requiresRendererReconfiguration(comparedTo: original))
     }
 
     @Test
@@ -104,7 +125,7 @@ struct MPVRenderSurfaceConfigurationTests {
             )
 
             decisions.append(
-                sampled.requiresRendererReconfiguration(comparedTo: previous)
+                sampled.changesBrightness(comparedTo: previous)
             )
 
             normalizedHeadrooms.append(sampled.outputHeadroom)

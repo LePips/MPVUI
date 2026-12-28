@@ -28,14 +28,10 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
     public package(set) var isMuted = false
     /// Playback speed multiplier.
     public package(set) var playbackRate = 1.0
-    /// Source, track, chapter, and signal metadata.
-    public package(set) var mediaInformation: MPVMediaInformation = .empty
     /// Demuxer cache and buffering state.
     public package(set) var buffer: MPVBufferStatus = .empty
     /// The ordered shader chain selected for GPU playback, including requests queued before playback.
     public package(set) var videoShaders: [MPVRenderingQuality.ShaderSource] = []
-    /// Copied decoder and renderer diagnostics.
-    public package(set) var diagnostics = MPVPlaybackDiagnostics()
     /// Whether detailed diagnostics sampling is enabled.
     public package(set) var isDiagnosticsEnabled = false
     /// Configured color conversion and its evidence.
@@ -54,6 +50,22 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
     public package(set) var isClosed = false
 
     package var requestedVideoFeatures: Set<MPVVideoFeature>?
+
+    // Every timing update copies the snapshot, but these change rarely.
+    private var sharedMediaInformation = SharedValue(MPVMediaInformation.empty)
+    private var sharedDiagnostics = SharedValue(MPVPlaybackDiagnostics())
+
+    /// Source, track, chapter, and signal metadata.
+    public package(set) var mediaInformation: MPVMediaInformation {
+        _read { yield sharedMediaInformation.value }
+        set { sharedMediaInformation.value = newValue }
+    }
+
+    /// Copied decoder and renderer diagnostics.
+    public package(set) var diagnostics: MPVPlaybackDiagnostics {
+        _read { yield sharedDiagnostics.value }
+        set { sharedDiagnostics.value = newValue }
+    }
 
     /// The composition capabilities of the current renderer, independent of system picture-in-picture readiness.
     ///
@@ -146,7 +158,10 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
             position = value
             duration = total
             isSeekable = seekable
-            mediaInformation.duration = total > .zero ? total : nil
+            let reportedDuration = total > .zero ? total : nil
+            if mediaInformation.duration != reportedDuration {
+                mediaInformation.duration = reportedDuration
+            }
 
         case let .frameRate(value):
             mediaInformation.framesPerSecond = value

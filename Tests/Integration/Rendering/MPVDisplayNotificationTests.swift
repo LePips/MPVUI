@@ -89,6 +89,69 @@ struct MPVDisplayNotificationTests {
         #expect(fixture.player.lastError == nil)
     }
 
+    @Test
+    func `brightness changes update SDR status without a color update`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            hdrPolicy: .disabled,
+            videoOutput: .metal
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        fixture.surface.edrHeadroomOverrideForTesting = (1, 4)
+        fixture.surface.updateRenderingConfiguration()
+        try await fixture.loadPaused()
+
+        let before = await player.lifecycleDiagnostics()
+
+        fixture.surface.edrHeadroomOverrideForTesting = (2, 4)
+        fixture.surface.updateRenderingConfiguration()
+
+        try await eventually("SDR status reports the new headroom") {
+            player.mediaInformation.hdr.displayCapabilities.currentEDRHeadroom == 2
+        }
+
+        let after = await player.lifecycleDiagnostics()
+
+        #expect(after.liveColorUpdates == before.liveColorUpdates)
+        #expect(after.surfaceResizeCommands == before.surfaceResizeCommands)
+        #expect(player.lastError == nil)
+    }
+
+    @Test
+    func `HDR brightness changes update the renderer without resizing it`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            hdrPolicy: .always,
+            videoOutput: .metal
+        ))
+        defer { fixture.close() }
+        fixture.surface.edrHeadroomOverrideForTesting = (2, 4)
+        fixture.surface.updateRenderingConfiguration()
+        try await fixture.loadPaused()
+
+        let before = await fixture.player.lifecycleDiagnostics()
+
+        fixture.surface.edrHeadroomOverrideForTesting = (3, 4)
+        fixture.surface.updateRenderingConfiguration()
+
+        let after = await fixture.player.lifecycleDiagnostics()
+
+        #expect(after.liveColorUpdates == before.liveColorUpdates + 1)
+        #expect(after.surfaceResizeCommands == before.surfaceResizeCommands)
+
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            #expect(fixture.surface.metalLayer.contentsHeadroom == 3)
+        }
+
+        try await eventually("HDR status reports the new headroom") {
+            fixture.player.mediaInformation.hdr.displayCapabilities.currentEDRHeadroom == 3
+        }
+        #expect(fixture.player.lastError == nil)
+    }
+
     #if os(macOS)
     @Test(arguments: [true, false])
     func `fullscreen notifications commit only the owning windows final geometry`(entering: Bool) async throws {

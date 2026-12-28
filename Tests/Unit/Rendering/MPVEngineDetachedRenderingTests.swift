@@ -32,6 +32,41 @@ struct MPVEngineDetachedRenderingTests {
     }
 
     @Test
+    func `brightness updates keep the current geometry and ignore other layers`() async {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let original = target()
+        engine.queue.sync { engine.renderTarget = original }
+
+        #expect(await engine.resizeRenderTargetAndWait(width: 800, height: 450, forLayerAddress: 1))
+        engine.updateBrightness(target: target(address: 2, headroom: 4))
+        #expect(engine.queue.sync { engine.renderTarget?.outputHeadroom == 1 })
+
+        engine.updateBrightness(target: target(headroom: 4))
+
+        engine.queue.sync {
+            #expect(engine.renderTarget?.outputHeadroom == 4)
+            #expect(engine.renderTarget?.displayCapabilities.currentEDRHeadroom == 4)
+            #expect(engine.renderTarget?.drawableWidth == 800 && engine.renderTarget?.drawableHeight == 450)
+            #expect(engine.colorUpdateLayerAddress == nil && !engine.colorUpdateHasNativeFence)
+        }
+    }
+
+    @Test
+    func `finishing color and brightness updates never waits for the engine`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        engine.queue.sync { engine.renderTarget = target() }
+        #expect(engine.beginColorUpdate(forLayerAddress: 1))
+
+        // Either call would deadlock here if it waited for the suspended queue.
+        engine.queue.suspend()
+        engine.finishColorUpdate(target: target(headroom: 2))
+        engine.updateBrightness(target: target(headroom: 3))
+        engine.queue.resume()
+
+        #expect(engine.queue.sync { engine.renderTarget?.outputHeadroom == 3 && engine.colorUpdateLayerAddress == nil })
+    }
+
+    @Test
     func `color update ownership rejects other layers and clears when its surface detaches`() {
         let engine = MPVSession(configuration: .init()) { _ in }
         engine.queue.sync { engine.renderTarget = target() }
@@ -72,7 +107,7 @@ struct MPVEngineDetachedRenderingTests {
         }
     }
 
-    private func target(address: Int64 = 1) -> MPVRenderTarget {
+    private func target(address: Int64 = 1, headroom: Double = 1) -> MPVRenderTarget {
         MPVRenderTarget(
             layerAddress: address,
             layerOwner: NSObject(),
@@ -80,7 +115,7 @@ struct MPVEngineDetachedRenderingTests {
             drawableHeight: 180,
             usesExtendedDynamicRange: false,
             displaySupportsExtendedDynamicRange: false,
-            outputHeadroom: 1
+            outputHeadroom: headroom
         )
     }
 }

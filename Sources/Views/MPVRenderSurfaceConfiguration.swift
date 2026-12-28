@@ -78,17 +78,34 @@ struct MPVRenderSurfaceConfiguration: Sendable {
         return scaledHeadroom.rounded(.toNearestOrEven) / 100
     }
 
+    private static func matchIgnoringHeadroom(
+        _ lhs: MPVRenderColorConfiguration?,
+        _ rhs: MPVRenderColorConfiguration?
+    ) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+
+        return lhs.matchesIgnoringHeadroom(rhs)
+    }
+
+    /// Whether the layer's output contract changes, which must happen while the
+    /// native renderer is suspended. Brightness alone does not.
     func requiresRendererReconfiguration(
         comparedTo other: MPVRenderSurfaceConfiguration
     ) -> Bool {
         usesExtendedDynamicRange != other.usesExtendedDynamicRange
             || displaySupportsExtendedDynamicRange
             != other.displaySupportsExtendedDynamicRange
-            || outputHeadroom != other.outputHeadroom
-            || displayCapabilities != other.displayCapabilities
+            || !displayCapabilities.matchesIgnoringCurrentHeadroom(other.displayCapabilities)
             || configuredDynamicRange != other.configuredDynamicRange
             || policyFallbackReason != other.policyFallbackReason
-            || colorConfiguration != other.colorConfiguration
+            || !Self.matchIgnoringHeadroom(colorConfiguration, other.colorConfiguration)
+    }
+
+    /// Whether the headroom reported by the display, or used by HDR output, changes.
+    func changesBrightness(comparedTo other: MPVRenderSurfaceConfiguration) -> Bool {
+        outputHeadroom != other.outputHeadroom
+            || displayCapabilities.currentEDRHeadroom != other.displayCapabilities.currentEDRHeadroom
+            || colorConfiguration?.outputHeadroom != other.colorConfiguration?.outputHeadroom
     }
 
     func requiresGeometryCommit(

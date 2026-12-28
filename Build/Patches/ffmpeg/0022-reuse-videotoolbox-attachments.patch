@@ -1,0 +1,326 @@
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -1119,6 +1119,53 @@ static CFDataRef videotoolbox_dovi_extradata_create(const AVDOVIDecoderConfigura
+     return CFDataCreate(kCFAllocatorDefault, buf, sizeof(buf));
+ }
+ 
++/* VideoToolbox tags every decoded buffer with the colors and pixel aspect of its
++ * session, and guesses missing colors. Describe those of the stream, so that the
++ * tags don't have to be replaced on each frame. */
++static void videotoolbox_add_stream_extensions(CFMutableDictionaryRef config_info,
++                                              const AVCodecContext *avctx)
++{
++    const struct { CFStringRef key, value; } extensions[] = {
++        { kCMFormatDescriptionExtension_ColorPrimaries,
++          av_map_videotoolbox_color_primaries_from_av(avctx->color_primaries) },
++        { kCMFormatDescriptionExtension_TransferFunction,
++          av_map_videotoolbox_color_trc_from_av(avctx->color_trc) },
++        { kCMFormatDescriptionExtension_YCbCrMatrix,
++          av_map_videotoolbox_color_matrix_from_av(avctx->colorspace) },
++        { kCMFormatDescriptionExtension_ChromaLocationTopField,
++          av_map_videotoolbox_chroma_loc_from_av(avctx->chroma_sample_location) },
++    };
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(extensions); i++) {
++        if (extensions[i].value)
++            CFDictionarySetValue(config_info, extensions[i].key, extensions[i].value);
++    }
++
++    if (avctx->sample_aspect_ratio.num > 0 && avctx->sample_aspect_ratio.den > 0) {
++        const void *keys[] = {
++            kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing,
++            kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing,
++        };
++        const void *values[] = {
++            CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avctx->sample_aspect_ratio.num),
++            CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avctx->sample_aspect_ratio.den),
++        };
++        CFDictionaryRef aspect = values[0] && values[1]
++            ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
++                                 &kCFTypeDictionaryKeyCallBacks,
++                                 &kCFTypeDictionaryValueCallBacks)
++            : NULL;
++        if (aspect) {
++            CFDictionarySetValue(config_info, kCMFormatDescriptionExtension_PixelAspectRatio, aspect);
++            CFRelease(aspect);
++        }
++        if (values[0])
++            CFRelease(values[0]);
++        if (values[1])
++            CFRelease(values[1]);
++    }
++}
++
+ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec_type,
+                                                           AVCodecContext *avctx)
+ {
+@@ -1154,6 +1201,8 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
+             CFDictionarySetValue(config_info, kCMFormatDescriptionExtension_YCbCrMatrix,
+                                  kCMFormatDescriptionYCbCrMatrix_ITU_R_2020);
+         }
++    } else {
++        videotoolbox_add_stream_extensions(config_info, avctx);
+     }
+ 
+     avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
+diff --git a/libavutil/hwcontext_videotoolbox.c b/libavutil/hwcontext_videotoolbox.c
+--- a/libavutil/hwcontext_videotoolbox.c
++++ b/libavutil/hwcontext_videotoolbox.c
+@@ -346,15 +346,41 @@ static void vt_unmap(AVHWFramesContext *ctx, HWMapDescriptor *hwmap)
+     CVPixelBufferUnlockBaseAddress(pixbuf, (uintptr_t)hwmap->priv);
+ }
+ 
+-static int vt_pixbuf_set_par(void *log_ctx,
+-                             CVPixelBufferRef pixbuf, const AVFrame *src)
++/**
++ * Set or, without a value, remove an attachment, and keep the copy of all
++ * attachments up to date.
++ *
++ * Decoded buffers usually have the right values already. Changing them isn't
++ * free, as they are shared with other processes through the IOSurface.
++ */
++static void vt_pixbuf_update_attachment(CVPixelBufferRef pixbuf,
++                                        CFMutableDictionaryRef attachments,
++                                        CFStringRef key, CFTypeRef value)
++{
++    CFTypeRef current = CFDictionaryGetValue(attachments, key);
++
++    if (value) {
++        if (current && CFEqual(current, value))
++            return;
++        CVBufferSetAttachment(pixbuf, key, value, kCVAttachmentMode_ShouldPropagate);
++        CFDictionarySetValue(attachments, key, value);
++    } else if (current) {
++        CVBufferRemoveAttachment(pixbuf, key);
++        CFDictionaryRemoveValue(attachments, key);
++    }
++}
++
++static int vt_pixbuf_set_par(void *log_ctx, CVPixelBufferRef pixbuf,
++                             CFMutableDictionaryRef attachments,
++                             const AVFrame *src)
+ {
+     CFMutableDictionaryRef par = NULL;
+     CFNumberRef num = NULL, den = NULL;
+     AVRational avpar = src->sample_aspect_ratio;
+ 
+     if (avpar.num == 0) {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
++        vt_pixbuf_update_attachment(pixbuf, attachments,
++                                    kCVImageBufferPixelAspectRatioKey, NULL);
+         return 0;
+     }
+ 
+@@ -391,12 +417,8 @@ static int vt_pixbuf_set_par(void *log_ctx,
+         kCVImageBufferPixelAspectRatioVerticalSpacingKey,
+         den);
+ 
+-    CVBufferSetAttachment(
+-        pixbuf,
+-        kCVImageBufferPixelAspectRatioKey,
+-        par,
+-        kCVAttachmentMode_ShouldPropagate
+-    );
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferPixelAspectRatioKey, par);
+ 
+     CFRelease(par);
+     CFRelease(num);
+@@ -425,23 +447,13 @@ CFStringRef av_map_videotoolbox_chroma_loc_from_av(enum AVChromaLocation loc)
+     }
+ }
+ 
+-static int vt_pixbuf_set_chromaloc(void *log_ctx,
+-                                   CVPixelBufferRef pixbuf, const AVFrame *src)
++static void vt_pixbuf_set_chromaloc(CVPixelBufferRef pixbuf,
++                                    CFMutableDictionaryRef attachments,
++                                    const AVFrame *src)
+ {
+-    CFStringRef loc = av_map_videotoolbox_chroma_loc_from_av(src->chroma_location);
+-
+-    if (loc) {
+-        CVBufferSetAttachment(
+-            pixbuf,
+-            kCVImageBufferChromaLocationTopFieldKey,
+-            loc,
+-            kCVAttachmentMode_ShouldPropagate);
+-    } else
+-        CVBufferRemoveAttachment(
+-            pixbuf,
+-            kCVImageBufferChromaLocationTopFieldKey);
+-
+-    return 0;
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferChromaLocationTopFieldKey,
++                                av_map_videotoolbox_chroma_loc_from_av(src->chroma_location));
+ }
+ 
+ CFStringRef av_map_videotoolbox_color_matrix_from_av(enum AVColorSpace space)
+@@ -552,8 +564,9 @@ CFStringRef av_map_videotoolbox_color_trc_from_av(enum AVColorTransferCharacteri
+ static CFDictionaryRef vt_cv_buffer_copy_attachments(CVBufferRef buffer,
+                                                      CVAttachmentMode attachment_mode)
+ {
+-    // Check that our SDK is at least macOS 12 / iOS 15 / tvOS 15
+-    #if (TARGET_OS_OSX  && defined(__MAC_12_0)    && __MAC_OS_X_VERSION_MAX_ALLOWED  >= __MAC_12_0)     || \
++    // Check that our SDK is at least macOS 12 / iOS 15 / tvOS 15, or any visionOS
++    #if TARGET_OS_VISION                                                                                       || \
++        (TARGET_OS_OSX  && defined(__MAC_12_0)    && __MAC_OS_X_VERSION_MAX_ALLOWED  >= __MAC_12_0)     || \
+         (TARGET_OS_IOS  && defined(__IPHONE_15_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_15_0)  || \
+         (TARGET_OS_TV   && defined(__TVOS_15_0)   && __TV_OS_VERSION_MAX_ALLOWED     >= __TVOS_15_0)
+         // On recent enough versions, just use the respective API
+@@ -575,48 +588,38 @@ static CFDictionaryRef vt_cv_buffer_copy_attachments(CVBufferRef buffer,
+     #endif
+ }
+ 
+-static int vt_pixbuf_set_colorspace(void *log_ctx,
+-                                    CVPixelBufferRef pixbuf, const AVFrame *src)
++static void vt_pixbuf_set_colorspace(void *log_ctx, CVPixelBufferRef pixbuf,
++                                     CFMutableDictionaryRef attachments,
++                                     const AVFrame *src)
+ {
+     CGColorSpaceRef colorspace = NULL;
+     CFStringRef colormatrix = NULL, colorpri = NULL, colortrc = NULL;
+     Float32 gamma = 0;
+ 
+     colormatrix = av_map_videotoolbox_color_matrix_from_av(src->colorspace);
+-    if (colormatrix)
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey,
+-            colormatrix, kCVAttachmentMode_ShouldPropagate);
+-    else {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey);
+-        if (src->colorspace != AVCOL_SPC_UNSPECIFIED && src->colorspace != AVCOL_SPC_RGB)
+-            av_log(log_ctx, AV_LOG_WARNING,
+-                "Color space %s is not supported.\n",
+-                av_color_space_name(src->colorspace));
+-    }
++    if (!colormatrix && src->colorspace != AVCOL_SPC_UNSPECIFIED &&
++        src->colorspace != AVCOL_SPC_RGB)
++        av_log(log_ctx, AV_LOG_WARNING,
++            "Color space %s is not supported.\n",
++            av_color_space_name(src->colorspace));
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferYCbCrMatrixKey, colormatrix);
+ 
+     colorpri = av_map_videotoolbox_color_primaries_from_av(src->color_primaries);
+-    if (colorpri)
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
+-            colorpri, kCVAttachmentMode_ShouldPropagate);
+-    else {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferColorPrimariesKey);
+-        if (src->color_primaries != AVCOL_PRI_UNSPECIFIED)
+-            av_log(log_ctx, AV_LOG_WARNING,
+-                "Color primaries %s is not supported.\n",
+-                av_color_primaries_name(src->color_primaries));
+-    }
++    if (!colorpri && src->color_primaries != AVCOL_PRI_UNSPECIFIED)
++        av_log(log_ctx, AV_LOG_WARNING,
++            "Color primaries %s is not supported.\n",
++            av_color_primaries_name(src->color_primaries));
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferColorPrimariesKey, colorpri);
+ 
+     colortrc = av_map_videotoolbox_color_trc_from_av(src->color_trc);
+-    if (colortrc)
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
+-            colortrc, kCVAttachmentMode_ShouldPropagate);
+-    else {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferTransferFunctionKey);
+-        if (src->color_trc != AVCOL_TRC_UNSPECIFIED)
+-            av_log(log_ctx, AV_LOG_WARNING,
+-                "Color transfer function %s is not supported.\n",
+-                av_color_transfer_name(src->color_trc));
+-    }
++    if (!colortrc && src->color_trc != AVCOL_TRC_UNSPECIFIED)
++        av_log(log_ctx, AV_LOG_WARNING,
++            "Color transfer function %s is not supported.\n",
++            av_color_transfer_name(src->color_trc));
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferTransferFunctionKey, colortrc);
+ 
+     if (src->color_trc == AVCOL_TRC_GAMMA22)
+         gamma = 2.2;
+@@ -625,53 +628,53 @@ static int vt_pixbuf_set_colorspace(void *log_ctx,
+ 
+     if (gamma != 0) {
+         CFNumberRef gamma_level = CFNumberCreate(NULL, kCFNumberFloat32Type, &gamma);
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferGammaLevelKey,
+-            gamma_level, kCVAttachmentMode_ShouldPropagate);
++        vt_pixbuf_update_attachment(pixbuf, attachments,
++                                    kCVImageBufferGammaLevelKey, gamma_level);
+         CFRelease(gamma_level);
+     } else
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferGammaLevelKey);
++        vt_pixbuf_update_attachment(pixbuf, attachments,
++                                    kCVImageBufferGammaLevelKey, NULL);
+ 
+ #if (TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 100800) || \
+     (TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 100000)
+-    if (__builtin_available(macOS 10.8, iOS 10, *)) {
+-        CFDictionaryRef attachments =
+-            vt_cv_buffer_copy_attachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+-
+-        if (attachments) {
+-            colorspace =
+-                CVImageBufferCreateColorSpaceFromAttachments(attachments);
+-            CFRelease(attachments);
+-        }
+-    }
++    if (__builtin_available(macOS 10.8, iOS 10, *))
++        colorspace = CVImageBufferCreateColorSpaceFromAttachments(attachments);
+ #endif
+ 
+     // Done outside the above preprocessor code and if's so that
+     // in any case a wrong kCVImageBufferCGColorSpaceKey is removed
+     // if the above code is not used or fails.
+-    if (colorspace) {
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferCGColorSpaceKey,
+-            colorspace, kCVAttachmentMode_ShouldPropagate);
++    vt_pixbuf_update_attachment(pixbuf, attachments,
++                                kCVImageBufferCGColorSpaceKey, colorspace);
++    if (colorspace)
+         CFRelease(colorspace);
+-    } else
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferCGColorSpaceKey);
+-
+-    return 0;
+ }
+ 
+ static int vt_pixbuf_set_attachments(void *log_ctx,
+                                      CVPixelBufferRef pixbuf, const AVFrame *src)
+ {
++    CFDictionaryRef current =
++        vt_cv_buffer_copy_attachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
++    CFMutableDictionaryRef attachments = current
++        ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, current)
++        : CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
++                                    &kCFTypeDictionaryKeyCallBacks,
++                                    &kCFTypeDictionaryValueCallBacks);
+     int ret;
+-    ret = vt_pixbuf_set_par(log_ctx, pixbuf, src);
+-    if (ret < 0)
+-        return ret;
+-    ret = vt_pixbuf_set_colorspace(log_ctx, pixbuf, src);
+-    if (ret < 0)
+-        return ret;
+-    ret = vt_pixbuf_set_chromaloc(log_ctx, pixbuf, src);
+-    if (ret < 0)
+-        return ret;
+-    return 0;
++
++    if (current)
++        CFRelease(current);
++    if (!attachments)
++        return AVERROR(ENOMEM);
++
++    ret = vt_pixbuf_set_par(log_ctx, pixbuf, attachments, src);
++    if (ret >= 0) {
++        vt_pixbuf_set_colorspace(log_ctx, pixbuf, attachments, src);
++        vt_pixbuf_set_chromaloc(pixbuf, attachments, src);
++    }
++
++    CFRelease(attachments);
++    return FFMIN(ret, 0);
+ }
+ 
+ int av_vt_pixbuf_set_attachments(void *log_ctx,

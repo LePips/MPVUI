@@ -65,13 +65,14 @@ package final class MPVRenderTarget: @unchecked Sendable {
             && colorConfiguration == other.colorConfiguration
     }
 
+    /// Whether both targets give the renderer the same output contract.
     package func matchesSurfaceConfiguration(_ other: MPVRenderTarget) -> Bool {
         layerAddress == other.layerAddress
             && osdLayerAddress == other.osdLayerAddress
             && usesExtendedDynamicRange == other.usesExtendedDynamicRange
             && displaySupportsExtendedDynamicRange == other.displaySupportsExtendedDynamicRange
             && abs(outputHeadroom - other.outputHeadroom) < 0.01
-            && displayCapabilities == other.displayCapabilities
+            && displayCapabilities.matchesIgnoringCurrentHeadroom(other.displayCapabilities)
             && configuredDynamicRange == other.configuredDynamicRange
             && policyFallbackReason == other.policyFallbackReason
             && colorConfiguration == other.colorConfiguration

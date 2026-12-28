@@ -36,6 +36,10 @@ extension MPVSession {
         var options: [(String, String)] = [("ao", "avfoundation,"), ("tls-verify", "yes")]
         options += configuration.audio.mpvOptions.map { ($0.key, $0.value) }
 
+        #if os(macOS)
+        options += MPVBuiltInScripts.withoutInterface.map { ($0.key, $0.value) }
+        #endif
+
         options += MPVRenderingOptions.hardwareDecodingOptions(configuration.hardwareDecoding, backend: configuration.videoOutput).map { (
             $0.key,
             $0.value
@@ -64,6 +68,10 @@ extension MPVSession {
             ]
         } else {
             options += [("gpu-api", "vulkan"), ("gpu-context", "moltenvk"), ("target-colorspace-hint", "no")]
+
+            if let directory = MPVShaderCache.directory {
+                options.append(("gpu-shader-cache-dir", directory.path))
+            }
 
             if let target {
                 options.append(("external-surface-size", "\(target.drawableWidth)x\(target.drawableHeight)"))

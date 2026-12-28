@@ -1,0 +1,208 @@
+diff --git a/options/m_property.c b/options/m_property.c
+--- a/options/m_property.c
++++ b/options/m_property.c
+@@ -64,7 +64,9 @@ struct m_property *m_property_list_find(const struct m_property *list,
+                                         const char *name)
+ {
+     for (int n = 0; list && list[n].name; n++) {
+-        if (strcmp(list[n].name, name) == 0)
++        // Observed properties are looked up for every frame. Skip the call for
++        // most of the list.
++        if (list[n].name[0] == name[0] && strcmp(list[n].name, name) == 0)
+             return (struct m_property *)&list[n];
+     }
+     return NULL;
+diff --git a/player/client.c b/player/client.c
+--- a/player/client.c
++++ b/player/client.c
+@@ -42,6 +42,7 @@
+ #include "osdep/timer.h"
+ #include "osdep/io.h"
+ #include "stream/stream.h"
++#include "video/mp_image.h"
+ 
+ #include "command.h"
+ #include "core.h"
+@@ -92,6 +93,9 @@ struct observe_property {
+     int64_t reply_id;
+     mpv_format format;
+     const struct m_option *type;
++    bool has_image_params;  // reports a whole set of video parameters
++    // -- accessed by the core thread only
++    struct mp_image_params *image_params; // source of value, NULL if unknown
+     // -- protected by owner->lock
+     size_t refcount;
+     uint64_t change_ts;     // logical timestamp incremented on each change
+@@ -1555,6 +1559,8 @@ int mpv_observe_property(mpv_handle *ctx, uint64_t userdata,
+         .reply_id = userdata,
+         .format = format,
+         .type = type,
++        .has_image_params = format == MPV_FORMAT_NODE &&
++                            mp_property_has_image_params(name),
+         .change_ts = 1, // force initial event
+         .refcount = 1,
+         .value = m_option_value_default,
+@@ -1665,6 +1671,35 @@ static void notify_property_events(struct mpv_handle *ctx, int event)
+         mp_dispatch_adjust_timeout(ctx->mpctx->dispatch, 0);
+ }
+ 
++// Read the current value of an observed property. Returns false without a value
++// if it's the same as the last one. params is set to the video parameters that
++// the value was made from, if any.
++static bool read_observed_property(struct observe_property *prop,
++                                   struct getproperty_request *req,
++                                   struct mp_image_params *params)
++{
++    if (!prop->has_image_params ||
++        !mp_property_get_image_params(req->mpctx, prop->name, params))
++    {
++        getproperty_fn(req);
++        return true;
++    }
++
++    // The Dolby Vision mapping is borrowed, and isn't part of the value.
++    params->repr.dovi = NULL;
++
++    // These properties are signaled on every frame, but rarely change. Comparing
++    // the parameters is much cheaper than building and comparing the value.
++    if (prop->image_params &&
++        prop->image_params->imgfmt_name == params->imgfmt_name &&
++        mp_image_params_equal(prop->image_params, params))
++        return false;
++
++    req->status =
++        translate_property_error(mp_image_params_to_node(params, req->data));
++    return true;
++}
++
+ // Call with ctx->lock held (only). May temporarily drop the lock.
+ static void send_client_property_changes(struct mpv_handle *ctx)
+ {
+@@ -1696,7 +1731,8 @@ static void send_client_property_changes(struct mpv_handle *ctx)
+             prop->refcount += 1; // keep prop alive (esp. prop->name)
+             ctx->async_counter += 1; // keep ctx alive
+             mp_mutex_unlock(&ctx->lock);
+-            getproperty_fn(&req);
++            struct mp_image_params params = {0};
++            bool read = read_observed_property(prop, &req, &params);
+             mp_mutex_lock(&ctx->lock);
+             ctx->async_counter -= 1;
+             prop_unref(prop);
+@@ -1711,19 +1747,29 @@ static void send_client_property_changes(struct mpv_handle *ctx)
+             }
+             mp_assert(prop->refcount > 0);
+ 
+-            bool val_valid = req.status >= 0;
+-            changed = prop->value_valid != val_valid;
+-            if (prop->value_valid && val_valid)
+-                changed = !equal_mpv_value(&prop->value, &val, prop->format);
+-            if (prop->value_ts == 0)
+-                changed = true; // initial event
+-
+-            prop->value_valid = val_valid;
+-            if (changed && val_valid) {
+-                // move val to prop->value
+-                m_option_free(type, &prop->value);
+-                memcpy(&prop->value, &val, type->type->size);
+-                memset(&val, 0, type->type->size);
++            if (read) {
++                bool val_valid = req.status >= 0;
++                changed = prop->value_valid != val_valid;
++                if (prop->value_valid && val_valid)
++                    changed = !equal_mpv_value(&prop->value, &val, prop->format);
++                if (prop->value_ts == 0)
++                    changed = true; // initial event
++
++                prop->value_valid = val_valid;
++                if (changed && val_valid) {
++                    // move val to prop->value
++                    m_option_free(type, &prop->value);
++                    memcpy(&prop->value, &val, type->type->size);
++                    memset(&val, 0, type->type->size);
++                }
++
++                if (params.imgfmt) {
++                    if (!prop->image_params)
++                        prop->image_params = talloc_ptrtype(prop, prop->image_params);
++                    *prop->image_params = params;
++                } else {
++                    TA_FREEP(&prop->image_params);
++                }
+             }
+ 
+             m_option_free(prop->type, &val);
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -2750,6 +2750,43 @@ static int mp_property_vd_imgparams(void *ctx, struct m_property *prop,
+     return M_PROPERTY_UNAVAILABLE;
+ }
+ 
++bool mp_property_has_image_params(const char *name)
++{
++    return !strcmp(name, "video-params") ||
++           !strcmp(name, "video-dec-params") ||
++           !strcmp(name, "video-out-params") ||
++           !strcmp(name, "video-target-params");
++}
++
++bool mp_property_get_image_params(struct MPContext *mpctx, const char *name,
++                                  struct mp_image_params *params)
++{
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    struct vo *vo = mpctx->video_out;
++    *params = (struct mp_image_params){0};
++
++    if (!strcmp(name, "video-params")) {
++        if (vo_c)
++            *params = vo_c->filter->input_params;
++    } else if (!strcmp(name, "video-dec-params")) {
++        if (vo_c && vo_c->track)
++            mp_decoder_wrapper_get_video_dec_params(vo_c->track->dec, params);
++    } else if (!strcmp(name, "video-out-params")) {
++        if (vo)
++            *params = vo_get_current_params(vo);
++    } else if (!strcmp(name, "video-target-params")) {
++        if (vo)
++            *params = vo_get_target_params(vo);
++    }
++    return params->imgfmt;
++}
++
++int mp_image_params_to_node(const struct mp_image_params *params,
++                            struct mpv_node *node)
++{
++    return property_imgparams(params, M_PROPERTY_GET, node);
++}
++
+ static int mp_property_video_frame_info(void *ctx, struct m_property *prop,
+                                         int action, void *arg)
+ {
+diff --git a/player/command.h b/player/command.h
+--- a/player/command.h
++++ b/player/command.h
+@@ -25,6 +25,7 @@
+ 
+ struct MPContext;
+ struct mp_cmd;
++struct mp_image_params;
+ struct mp_log;
+ struct mpv_node;
+ struct m_config_option;
+@@ -97,6 +98,16 @@ void handle_command_updates(struct MPContext *mpctx);
+ int mp_get_property_id(struct MPContext *mpctx, const char *name);
+ uint64_t mp_get_property_event_mask(const char *name);
+ 
++// Whether the property reports a whole set of video parameters.
++bool mp_property_has_image_params(const char *name);
++// Copy the parameters such a property would report now. Returns false if it has
++// none, in which case the property itself must be read.
++bool mp_property_get_image_params(struct MPContext *mpctx, const char *name,
++                                  struct mp_image_params *params);
++// Produce the property value for parameters copied by the function above.
++int mp_image_params_to_node(const struct mp_image_params *params,
++                            struct mpv_node *node);
++
+ enum {
+     // Must start with the first unused positive value in enum mpv_event_id
+     // MPV_EVENT_* and MP_EVENT_* must not overlap.

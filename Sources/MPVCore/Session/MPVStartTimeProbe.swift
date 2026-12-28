@@ -106,9 +106,9 @@ package final class MPVStartTimeProbe: @unchecked Sendable {
         {
             settings[key] = value
         }
-        for (key, value) in settings {
+        for (key, value) in settings.merging(MPVBuiltInScripts.none, uniquingKeysWith: { _, script in script }) {
             let status = mpv_set_option_string(client, key, value)
-            if key == "load-scripts", status == MPV_ERROR_OPTION_NOT_FOUND.rawValue {
+            if key == "load-scripts" || MPVBuiltInScripts.none[key] != nil, status == MPV_ERROR_OPTION_NOT_FOUND.rawValue {
                 continue
             }
             try check(status, "Set \(key)")

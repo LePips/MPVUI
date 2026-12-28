@@ -70,7 +70,6 @@ final class MPVMediaTranscoder: @unchecked Sendable {
         let owned = [
             "config": "no",
             "load-scripts": "no",
-            "osc": "no",
             "osd-level": "0",
             "input-default-bindings": "no",
             "input-vo-keyboard": "no",
@@ -93,6 +92,7 @@ final class MPVMediaTranscoder: @unchecked Sendable {
             "vf": "lavfi=[\(filter),fps=30]",
         ]
         options.merge(owned) { _, owned in owned }
+        options.merge(MPVBuiltInScripts.withoutInterface) { _, script in script }
 
         return options
     }
@@ -120,8 +120,10 @@ final class MPVMediaTranscoder: @unchecked Sendable {
                 for (name, value) in Self.options(for: request).sorted(by: { $0.key < $1.key }) {
                     let result = mpv_set_option_string(client, name, value)
 
-                    // Builds without scripting support do not expose load-scripts or osc.
-                    if result == MPV_ERROR_OPTION_NOT_FOUND.rawValue, ["load-scripts", "osc"].contains(name) {
+                    // Builds without scripting support do not expose script options.
+                    if result == MPV_ERROR_OPTION_NOT_FOUND.rawValue,
+                       name == "load-scripts" || MPVBuiltInScripts.withoutInterface[name] != nil
+                    {
                         continue
                     }
 

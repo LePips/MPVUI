@@ -34,11 +34,11 @@ struct MPVRenderingOptionsTests {
     }
 
     @Test(arguments: MPVPlayerConfiguration.VideoOutput.allCases)
-    func `Metal bounds hardware decoder threads without changing software or native output`(output: MPVPlayerConfiguration.VideoOutput) {
+    func `Apple outputs bound hardware decoder threads without changing software decoding`(output: MPVPlayerConfiguration.VideoOutput) {
         for decoding in [MPVPlayerConfiguration.HardwareDecoding.automatic, .videoToolbox] {
-            #expect(MPVRenderingOptions.hardwareDecodingOptions(decoding.coreValue, backend: output.coreValue)["hwdec-threads"]
-                == (output == .metal ? "1" : nil))
+            #expect(MPVRenderingOptions.hardwareDecodingOptions(decoding.coreValue, backend: output.coreValue)["hwdec-threads"] == "1")
         }
+        #expect(MPVRenderingOptions.hardwareDecodingOptions(.disabled, backend: output.coreValue)["hwdec-threads"] == nil)
 
         #expect(!MPVOptionOwnership.isManaged("hwdec-threads", deinterlace: .init()))
     }

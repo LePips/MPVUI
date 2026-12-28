@@ -189,12 +189,15 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
 extension MPVRenderColorConfiguration: Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.usesExtendedDynamicRange == rhs.usesExtendedDynamicRange
-            && lhs.outputHeadroom == rhs.outputHeadroom
-            && lhs.status == rhs.status
-            && lhs.pixelFormat == rhs.pixelFormat
-            && lhs.iccIntent == rhs.iccIntent
-            && CFEqual(lhs.layerColorSpace, rhs.layerColorSpace)
+        lhs.outputHeadroom == rhs.outputHeadroom && lhs.matchesIgnoringHeadroom(rhs)
+    }
+
+    func matchesIgnoringHeadroom(_ other: Self) -> Bool {
+        usesExtendedDynamicRange == other.usesExtendedDynamicRange
+            && status == other.status
+            && pixelFormat == other.pixelFormat
+            && iccIntent == other.iccIntent
+            && CFEqual(layerColorSpace, other.layerColorSpace)
     }
 }
 

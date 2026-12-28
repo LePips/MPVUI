@@ -155,6 +155,53 @@ struct MPVNativeSubtitleLayerTests {
         #expect(player.lastError == nil)
     }
 
+    @Test(.disabled(if: subtitleLayerReadbackUnavailable, "Displayed subtitle pixels require macOS or a physical Apple device."))
+    func `text images are reused only while the same static cues are visible`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null", "sid": "no", "sub-auto": "no", "osd-level": "0"],
+            automaticallyPlays: false,
+            hardwareDecoding: .disabled,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let subtitle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ass")
+        try """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 320
+        PlayResY: 180
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Helvetica,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,1,10,10,10,1
+        [Events]
+        Format: Layer, Start, End, Style, Text
+        Dialogue: 0,0:00:00.00,0:00:02.00,Default,I
+        Dialogue: 0,0:00:02.00,0:00:04.00,Default,A much longer line
+        Dialogue: 0,0:00:04.00,0:00:06.00,Default,{\\an5\\move(40,90,280,90)}I
+        """.write(to: subtitle, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: subtitle) }
+        try await fixture.loadPaused(TestPaths.baselineMedia)
+        let player = fixture.player
+        let overlay = player.sampleBufferOSDLayer
+        player.loadExternalTrack(subtitle, type: .subtitle, select: true)
+        try await eventually("first cue is visible") { (try? visibleColumns(overlay)) != nil }
+
+        func expectColumns(at seconds: Double, _ description: String, where matches: (ClosedRange<Double>) -> Bool) async throws {
+            player.seek(to: .seconds(seconds))
+            try await eventually(description) {
+                abs(player.position.seconds - seconds) < 0.1 && (try? visibleColumns(overlay)).map(matches) == true
+            }
+        }
+
+        try await expectColumns(at: 0.5, "short cue") { $0.upperBound < 0.4 }
+        try await expectColumns(at: 1.5, "later frame of the short cue") { $0.upperBound < 0.4 }
+        try await expectColumns(at: 2.5, "next cue replaces the short cue") { $0.lowerBound < 0.2 && $0.upperBound > 0.5 }
+        try await expectColumns(at: 4.4, "animated cue near its start") { $0.upperBound < 0.5 }
+        try await expectColumns(at: 5.6, "animated cue near its end") { $0.lowerBound > 0.5 }
+        try await expectColumns(at: 0.5, "short cue after a backward seek") { $0.upperBound < 0.4 }
+        #expect(player.lastError == nil)
+    }
+
     @Test(
         .disabled(if: subtitleLayerReadbackUnavailable, "Displayed subtitle pixels require macOS or a physical Apple device."),
         .enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC), "Requires a hardware Dolby Vision HEVC decoder."),
@@ -284,6 +331,25 @@ struct MPVNativeSubtitleLayerTests {
             return true
         }
         return (try? alpha(layer).visible) == 0
+    }
+
+    /// Horizontal extent of the visible pixels, as fractions of the layer's width.
+    private func visibleColumns(_ layer: AVSampleBufferDisplayLayer) throws -> ClosedRange<Double> {
+        guard let buffer = layer.sampleBufferRenderer.displayedPixelBuffer(),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { throw ReadbackError.unavailable }
+
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { throw ReadbackError.unavailable }
+
+        let width = CVPixelBufferGetWidth(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let columns = (0 ..< width).filter { x in
+            (0 ..< CVPixelBufferGetHeight(buffer)).contains { base[$0 * stride + x * 4 + 3] > 0 }
+        }
+        guard let first = columns.first, let last = columns.last else { throw ReadbackError.unavailable }
+
+        return Double(first) / Double(width) ... Double(last) / Double(width)
     }
 
     private func alpha(_ layer: AVSampleBufferDisplayLayer) throws -> (width: Int, height: Int, visible: Int) {

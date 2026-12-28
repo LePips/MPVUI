@@ -991,6 +991,16 @@ public final class MPVPlayer {
 
 extension MPVPlayer {
 
+    enum RenderTargetUpdate {
+
+        /// Attaches a surface, or replaces the one already attached.
+        case attach
+        /// Completes an update started by `beginRenderColorUpdate`.
+        case finishesColorUpdate
+        /// Follows display brightness on an attached surface.
+        case brightness
+    }
+
     private static var pictureInPictureRequiresNativeOutput: Bool {
         #if os(iOS) && !targetEnvironment(macCatalyst)
         true
@@ -1258,7 +1268,7 @@ extension MPVPlayer {
     }
 
     /// Fences frame presentation while the owner changes its layer color
-    /// contract. Finish synchronously through `attachRenderTarget` below.
+    /// contract. Always finish through `attachRenderTarget` below.
     func beginRenderColorUpdate(token: UUID, layerAddress: Int64) -> Bool {
         guard activeRenderSurfaceToken == token else { return false }
 
@@ -1278,7 +1288,7 @@ extension MPVPlayer {
         configuredDynamicRange: MPVPresentationStatus.DynamicRange? = nil,
         policyFallbackReason: MPVPresentationStatus.FallbackReason? = nil,
         colorConfiguration: MPVRenderColorConfiguration? = nil,
-        synchronousColorUpdate: Bool = false
+        update: RenderTargetUpdate = .attach
     ) {
         guard activeRenderSurfaceToken == token else { return }
 
@@ -1296,10 +1306,10 @@ extension MPVPlayer {
             colorConfiguration: colorConfiguration?.sessionConfiguration
         )
 
-        if synchronousColorUpdate {
-            engine?.finishColorUpdate(target: target)
-        } else {
-            engine?.attach(to: target)
+        switch update {
+        case .attach: engine?.attach(to: target)
+        case .finishesColorUpdate: engine?.finishColorUpdate(target: target)
+        case .brightness: engine?.updateBrightness(target: target)
         }
     }
 

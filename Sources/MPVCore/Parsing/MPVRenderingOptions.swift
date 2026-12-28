@@ -78,10 +78,10 @@ package enum MPVRenderingOptions {
         // list, which otherwise probes Vulkan first and fails in FFmpeg.
         var options = ["hwdec": decoding == .automatic && backend == .metal ? "videotoolbox,auto-safe" : decoding.rawValue]
 
-        if backend == .metal, decoding != .disabled {
-            // VideoToolbox schedules hardware decoding. Avoid an extra FFmpeg
-            // frame-thread context and its retained surfaces. Hosts can still
-            // override this through additionalOptions.
+        if backend == .metal || backend == .sampleBuffer, decoding != .disabled {
+            // VideoToolbox schedules hardware decoding. Extra FFmpeg frame
+            // threads retain surfaces without raising throughput. Hosts can
+            // still override this through additionalOptions.
             options["hwdec-threads"] = "1"
         }
 

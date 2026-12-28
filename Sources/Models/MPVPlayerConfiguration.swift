@@ -181,6 +181,8 @@ public struct MPVPlayerConfiguration: Equatable, Sendable {
     /// Extra mpv options applied last. These cannot override MPVUI's reserved options.
     /// - Note: `gpu-next` picture controls (`brightness`, `contrast`, `gamma`, `hue`,
     ///   `saturation`) have no effect with sample-buffer output.
+    /// - Note: Metal output stores compiled shaders in the app's caches directory.
+    ///   Set `gpu-shader-cache` to `no` to turn this off.
     ///
     /// For app-owned subtitle fonts, set `sub-fonts-dir` to a local directory path
     /// and `sub-font` to the font's internal family name. MPVUI ships no fonts.

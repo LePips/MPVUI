@@ -1,0 +1,60 @@
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3914,7 +3914,7 @@ static int hevc_ref_frame(HEVCFrame *dst, const HEVCFrame *src)
+ 
+     dst->pps     = av_refstruct_ref_c(src->pps);
+     av_refstruct_replace(&dst->tab_mvf, src->tab_mvf);
+-    dst->rpl_tab = av_refstruct_ref(src->rpl_tab);
++    av_refstruct_replace(&dst->rpl_tab, src->rpl_tab);
+     dst->rpl = av_refstruct_ref(src->rpl);
+     dst->nb_rpl_elems = src->nb_rpl_elems;
+ 
+diff --git a/libavcodec/hevc/refs.c b/libavcodec/hevc/refs.c
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -169,19 +169,20 @@ static HEVCFrame *alloc_frame(HEVCContext *s, HEVCLayerContext *l)
+             goto fail;
+         frame->nb_rpl_elems = s->pkt.nb_nals;
+ 
+-        // Hardware decoders keep their own motion data.
++        // Hardware decoders keep their own motion data, and only need the
++        // reference lists of the current slice.
++        frame->ctb_count = l->sps->ctb_width * l->sps->ctb_height;
+         if (!s->avctx->hwaccel) {
+             frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
+             if (!frame->tab_mvf)
+                 goto fail;
+-        }
+ 
+-        frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
+-        if (!frame->rpl_tab)
+-            goto fail;
+-        frame->ctb_count = l->sps->ctb_width * l->sps->ctb_height;
+-        for (j = 0; j < frame->ctb_count; j++)
+-            frame->rpl_tab[j] = frame->rpl;
++            frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
++            if (!frame->rpl_tab)
++                goto fail;
++            for (j = 0; j < frame->ctb_count; j++)
++                frame->rpl_tab[j] = frame->rpl;
++        }
+ 
+         if (s->sei.picture_timing.picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD)
+             frame->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+@@ -337,10 +338,12 @@ static int init_slice_rpl(HEVCContext *s)
+     if (s->slice_idx >= frame->nb_rpl_elems)
+         return AVERROR_INVALIDDATA;
+ 
+-    for (i = ctb_addr_ts; i < ctb_count; i++)
+-        frame->rpl_tab[i] = frame->rpl + s->slice_idx;
++    if (frame->rpl_tab) {
++        for (i = ctb_addr_ts; i < ctb_count; i++)
++            frame->rpl_tab[i] = frame->rpl + s->slice_idx;
++    }
+ 
+-    frame->refPicList = (RefPicList *)frame->rpl_tab[ctb_addr_ts];
++    frame->refPicList = frame->rpl[s->slice_idx].refPicList;
+ 
+     return 0;
+ }

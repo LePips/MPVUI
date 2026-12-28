@@ -1,0 +1,345 @@
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -226,6 +226,13 @@ API_AVAILABLE(tvos(17.4))
+ @end
+ #endif
+ 
++// Both AVSampleBufferVideoRenderer and the display layer it replaces provide
++// these properties, but no public protocol declares them.
++@protocol MPVAVFSampleBufferRenderer <AVQueuedSampleBufferRendering>
++@property (nonatomic, readonly) AVQueuedSampleBufferRenderingStatus status;
++@property (nonatomic, readonly) BOOL requiresFlushToResumeDecoding;
++@end
++
+ struct priv {
+ #if TARGET_OS_TV
+     MPVAVFPresentationFeedback *feedback;
+@@ -247,9 +254,11 @@ struct priv {
+     double next_timebase_rate;
+     bool next_timebase_rate_valid;
+     __strong AVSampleBufferDisplayLayer *displayLayer;
++    __strong id<MPVAVFSampleBufferRenderer> renderer;
+ 
+     // Timed AVSampleBufferDisplayLayer OSD/subtitles.
+     __strong AVSampleBufferDisplayLayer *osdLayer;
++    __strong id<MPVAVFSampleBufferRenderer> osdRenderer;
+     int64_t osd_change_id;
+     int osd_w, osd_h;
+     struct mp_osd_res osd_res;
+@@ -312,7 +321,6 @@ struct priv {
+     // Cache format description; rebuild when dimensions, format, or
+     // attachments change.
+     CMVideoFormatDescriptionRef video_format_desc;
+-    CFDictionaryRef video_format_attachments;
+ 
+     // Maintenance frame counter.
+     int frame_count;
+@@ -454,50 +462,15 @@ static int imgfmt_420p12(void)
+     return pixfmt2imgfmt(AV_PIX_FMT_YUV420P12);
+ }
+ 
+-static id<AVQueuedSampleBufferRendering> active_sample_buffer_renderer(
+-    AVSampleBufferDisplayLayer *displayLayer)
+-{
+-    if (!displayLayer)
+-        return nil;
+-
+-    if (@available(iOS 17.0, tvOS 17.0, macOS 14.0, *))
+-        return displayLayer.sampleBufferRenderer;
+-
+-    return displayLayer;
+-}
+-
+-static AVQueuedSampleBufferRenderingStatus sample_buffer_renderer_status(
++// The renderer never changes during the layer's lifetime. Callers keep it, as
++// looking it up for every use on every frame is comparatively expensive.
++static id<MPVAVFSampleBufferRenderer> copy_sample_buffer_renderer(
+     AVSampleBufferDisplayLayer *displayLayer)
+ {
+-    if (!displayLayer)
+-        return AVQueuedSampleBufferRenderingStatusUnknown;
+-
++    id renderer = displayLayer;
+     if (@available(iOS 17.0, tvOS 17.0, macOS 14.0, *))
+-        return displayLayer.sampleBufferRenderer.status;
+-
+-    return displayLayer.status;
+-}
+-
+-static bool sample_buffer_renderer_requires_flush(
+-    AVSampleBufferDisplayLayer *displayLayer)
+-{
+-    if (!displayLayer)
+-        return false;
+-
+-    if (@available(iOS 17.0, tvOS 17.0, macOS 14.0, *))
+-        return displayLayer.sampleBufferRenderer.requiresFlushToResumeDecoding;
+-
+-    if (@available(iOS 14.0, tvOS 14.0, macOS 11.0, *))
+-        return displayLayer.requiresFlushToResumeDecoding;
+-
+-    return false;
+-}
+-
+-static bool sample_buffer_renderer_is_ready(AVSampleBufferDisplayLayer *displayLayer)
+-{
+-    id<AVQueuedSampleBufferRendering> renderer =
+-        active_sample_buffer_renderer(displayLayer);
+-    return renderer && renderer.isReadyForMoreMediaData;
++        renderer = displayLayer.sampleBufferRenderer;
++    return [renderer retain];
+ }
+ 
+ static bool media_pts_is_valid(double pts)
+@@ -723,22 +696,11 @@ static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *displayLaye
+     }
+ }
+ 
+-static void sample_buffer_renderer_enqueue(AVSampleBufferDisplayLayer *displayLayer,
+-                                           CMSampleBufferRef buf)
++static bool renderer_needs_recovery(id<MPVAVFSampleBufferRenderer> renderer)
+ {
+-    id<AVQueuedSampleBufferRendering> renderer =
+-        active_sample_buffer_renderer(displayLayer);
+-    [renderer enqueueSampleBuffer:buf];
+-}
+-
+-static bool display_layer_needs_recovery(AVSampleBufferDisplayLayer *displayLayer)
+-{
+-    if (!displayLayer)
+-        return false;
+-
+-    return sample_buffer_renderer_status(displayLayer) ==
+-               AVQueuedSampleBufferRenderingStatusFailed ||
+-           sample_buffer_renderer_requires_flush(displayLayer);
++    return renderer &&
++           (renderer.status == AVQueuedSampleBufferRenderingStatusFailed ||
++            renderer.requiresFlushToResumeDecoding);
+ }
+ 
+ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+@@ -769,9 +731,9 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     double timebase_rate = 0.0;
+ 
+     {
+-        status = sample_buffer_renderer_status(displayLayer);
+-        requires_flush = sample_buffer_renderer_requires_flush(displayLayer);
+-        ready = sample_buffer_renderer_is_ready(displayLayer);
++        status = p->renderer.status;
++        requires_flush = p->renderer.requiresFlushToResumeDecoding;
++        ready = p->renderer.isReadyForMoreMediaData;
+         if (p->timebase) {
+             timebase_ns = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
+             timebase_rate = CMTimebaseGetRate(p->timebase);
+@@ -1110,10 +1072,10 @@ static void record_deadline_drop(struct vo *vo)
+ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_host_ns)
+ {
+     struct priv *p = vo->priv;
+-    if (display_layer_needs_recovery(p->displayLayer))
++    if (renderer_needs_recovery(p->renderer))
+         recover_display_layer(vo, "layer recovery request", false);
+ 
+-    if (sample_buffer_renderer_is_ready(p->displayLayer)) {
++    if (p->renderer.isReadyForMoreMediaData) {
+         p->not_ready_drop_count = 0;
+         p->last_not_ready_drop_ns = 0;
+         return true;
+@@ -1139,15 +1101,15 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+         return false;
+     }
+ 
+-    while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
++    while (!p->renderer.isReadyForMoreMediaData) {
+         if (mp_time_ns() >= give_up) {
+             MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");
+             record_deadline_drop(vo);
+             return false;
+         }
+-        if (display_layer_needs_recovery(p->displayLayer)) {
++        if (renderer_needs_recovery(p->renderer)) {
+             recover_display_layer(vo, "not-ready wait", false);
+-            if (display_layer_needs_recovery(p->displayLayer)) {
++            if (renderer_needs_recovery(p->renderer)) {
+                 // Recovery throttled; stop polling failed renderer before
+                 // deadline.
+                 MP_VERBOSE(vo, "Display layer unrecovered during wait; dropping frame\n");
+@@ -1449,6 +1411,26 @@ static void restore_dolby_vision_transfer(CVPixelBufferRef pixbuf,
+     }
+ }
+ 
++// Whether an attached pixel aspect (or its absence) stands for p_w:p_h.
++static bool pixel_aspect_matches(CVPixelBufferRef pixbuf, int p_w, int p_h)
++{
++    CFDictionaryRef aspect =
++        CVBufferGetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey, NULL);
++    if (!aspect)
++        return p_w == p_h;
++
++    CFNumberRef horizontal = CFDictionaryGetValue(aspect,
++        kCVImageBufferPixelAspectRatioHorizontalSpacingKey);
++    CFNumberRef vertical = CFDictionaryGetValue(aspect,
++        kCVImageBufferPixelAspectRatioVerticalSpacingKey);
++    int h = 0, v = 0;
++    return horizontal && CFNumberGetValue(horizontal, kCFNumberIntType, &h) && h > 0 &&
++           vertical && CFNumberGetValue(vertical, kCFNumberIntType, &v) && v > 0 &&
++           (int64_t)h * p_h == (int64_t)v * p_w;
++}
++
++// Leaves a tag that is already right alone, as changing the attachments of
++// IOSurface backed buffers is expensive.
+ static void tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf)
+ {
+     if (!pixbuf || !vo->params)
+@@ -1464,8 +1446,13 @@ static void tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf
+     // buffers already have square pixels; avoid double correction.
+     bool coded_size = bw == (size_t)vo->params->w && bh == (size_t)vo->params->h &&
+                       is_biplanar_yuv_format(CVPixelBufferGetPixelFormatType(pixbuf));
++    if (!coded_size || p_w <= 0 || p_h <= 0)
++        p_w = p_h = 1;
++
++    if (pixel_aspect_matches(pixbuf, p_w, p_h))
++        return;
+ 
+-    if (coded_size && p_w > 0 && p_h > 0 && p_w != p_h) {
++    if (p_w != p_h) {
+         NSDictionary *par = @{
+             (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
+             (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h)
+@@ -1479,6 +1466,30 @@ static void tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf
+     }
+ }
+ 
++// Reuse the last format description for as long as it fits. CoreMedia compares it
++// with the dimensions, pixel format and attachments of each buffer, and rejects
++// the buffer if anything that the description contains is different.
++static OSStatus create_video_sample(struct priv *p, CVPixelBufferRef pixbuf,
++                                    const CMSampleTimingInfo *info,
++                                    CMSampleBufferRef *out)
++{
++    if (p->video_format_desc) {
++        OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(
++            NULL, pixbuf, p->video_format_desc, info, out);
++        if (err != kCMSampleBufferError_InvalidMediaFormat)
++            return err;
++        CFRelease(p->video_format_desc);
++        p->video_format_desc = NULL;
++    }
++
++    OSStatus err = CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixbuf,
++                                                                &p->video_format_desc);
++    if (err != noErr)
++        return err;
++    return CMSampleBufferCreateReadyWithImageBuffer(
++        NULL, pixbuf, p->video_format_desc, info, out);
++}
++
+ static void get_yuv_coefficients(CVPixelBufferRef pixbuf, double *kr, double *kb)
+ {
+     *kr = 0.2126;
+@@ -2584,7 +2595,7 @@ static void clear_osd_display_image(struct vo *vo)
+     if (attachments && CFArrayGetCount(attachments))
+         CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
+             kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+-    sample_buffer_renderer_enqueue(p->osdLayer, buf);
++    [p->osdRenderer enqueueSampleBuffer:buf];
+     CFRelease(buf);
+ }
+ 
+@@ -2595,13 +2606,11 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+     if (!buf)
+         return true;
+ 
+-    AVSampleBufferDisplayLayer *osdLayer = [p->osdLayer retain];
+-    if (!osdLayer)
++    if (!p->osdRenderer)
+         return false;
+ 
+-    if (!sample_buffer_renderer_is_ready(osdLayer)) {
++    if (!p->osdRenderer.isReadyForMoreMediaData) {
+         MP_VERBOSE(vo, "OSD layer not ready; dropping subtitle sample for this frame\n");
+-        [osdLayer release];
+         return false;
+     }
+ 
+@@ -2611,8 +2620,7 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+             CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
+                 kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+     }
+-    sample_buffer_renderer_enqueue(osdLayer, buf);
+-    [osdLayer release];
++    [p->osdRenderer enqueueSampleBuffer:buf];
+ 
+     return true;
+ }
+@@ -3297,6 +3305,8 @@ static int preinit(struct vo *vo)
+         p->osdLayer = nil;
+         return -1;
+     }
++    p->renderer = copy_sample_buffer_renderer(p->displayLayer);
++    p->osdRenderer = copy_sample_buffer_renderer(p->osdLayer);
+     p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
+     reset_media_timing(p);
+     CMTimebaseSetTime(p->timebase, cm_time_from_ns(p->presentation_host ? mp_time_ns() : 0));
+@@ -3547,36 +3557,8 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+         if (mpi->imgfmt == IMGFMT_VIDEOTOOLBOX && finalBuffer == pixbuf)
+             restore_dolby_vision_transfer(finalBuffer, &mpi->params);
+ 
+-        // Cache format description while
+-        // CMVideoFormatDescriptionMatchesImageBuffer matches dimensions,
+-        // format, and attachments. Reconfig, geometry/compositing, or color
+-        // changes invalidate it.
+-        CMVideoFormatDescriptionRef format = p->video_format_desc;
+-        CFDictionaryRef attachments = CVBufferGetAttachments(finalBuffer, kCVAttachmentMode_ShouldPropagate);
+-        bool metadata_equal = attachments == p->video_format_attachments ||
+-            (attachments && p->video_format_attachments && CFEqual(attachments, p->video_format_attachments));
+-        if (!format || !metadata_equal || !CMVideoFormatDescriptionMatchesImageBuffer(format, finalBuffer)) {
+-            CMVideoFormatDescriptionRef new_format = NULL;
+-            OSStatus desc_err = CMVideoFormatDescriptionCreateForImageBuffer(
+-                NULL, finalBuffer, &new_format);
+-            if (desc_err != noErr || !new_format) {
+-                MP_ERR(vo, "Failed to create format description: %d\n", (int)desc_err);
+-                if (needsRelease)
+-                    CVPixelBufferRelease(finalBuffer);
+-                if (pixbufNeedsRelease)
+-                    CVPixelBufferRelease(pixbuf);
+-                return NULL;
+-            }
+-            if (p->video_format_desc)
+-                CFRelease(p->video_format_desc);
+-            p->video_format_desc = new_format;
+-            if (p->video_format_attachments) CFRelease(p->video_format_attachments);
+-            p->video_format_attachments = attachments ? CFDictionaryCreateCopy(NULL, attachments) : NULL;
+-            format = new_format;
+-        }
+-
+         CMSampleBufferRef buf = NULL;
+-        OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(NULL, finalBuffer, format, &info, &buf);
++        OSStatus err = create_video_sample(p, finalBuffer, &info, &buf);
+ 
+         if (err != noErr || !buf) {
+             MP_ERR(vo, "Failed to create sample buffer: %d\n", (int)err);
+@@ -3639,7 +3621,7 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+     if (!buf)
+         return false;
+ 
+-    sample_buffer_renderer_enqueue(p->displayLayer, buf);
++    [p->renderer enqueueSampleBuffer:buf];
+     p->last_video_enqueue_ns = mp_time_ns();
+     if (!p->video_statistics.enqueue_count)
+         p->video_statistics.first_enqueue_ns = p->last_video_enqueue_ns;
+@@ -3993,10 +3975,12 @@ static void uninit(struct vo *vo)
+         p->video_format_desc = NULL;
+     }
+ 
+-    if (p->video_format_attachments) CFRelease(p->video_format_attachments);
+-    p->video_format_attachments = NULL;
+     release_ci_compositor(p);
+ 
++    [p->renderer release];
++    p->renderer = nil;
++    [p->osdRenderer release];
++    p->osdRenderer = nil;
+     [p->displayLayer release];
+     p->displayLayer = nil;
+     [p->osdLayer release];

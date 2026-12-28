@@ -1,0 +1,49 @@
+diff --git a/libavcodec/h2645_parse.c b/libavcodec/h2645_parse.c
+--- a/libavcodec/h2645_parse.c
++++ b/libavcodec/h2645_parse.c
+@@ -25,6 +25,7 @@
+ #include "libavutil/error.h"
+ #include "libavutil/intmath.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+ 
+ #include "bytestream.h"
+@@ -34,6 +35,29 @@
+ 
+ #include "hevc/hevc.h"
+ 
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++#include <arm_neon.h>
++
++/* Advance i past blocks without two consecutive zero bytes. Every escape and
++ * start code contains these, but compressed data almost never does. */
++static inline int skip_nonzero_blocks(const uint8_t *src, int i, int length)
++{
++    /* The caller hasn't checked the previous byte together with this one. */
++    int pos = i > 0 ? i - 1 : 0;
++
++    while (length - pos > 32) {
++        uint8x16_t a = vorrq_u8(vld1q_u8(src + pos),      vld1q_u8(src + pos + 1));
++        uint8x16_t b = vorrq_u8(vld1q_u8(src + pos + 16), vld1q_u8(src + pos + 17));
++        if (!vminvq_u8(vminq_u8(a, b)))
++            break;
++        pos += 32;
++    }
++    return FFMAX(i, pos);
++}
++#else
++#define skip_nonzero_blocks(src, i, length) (i)
++#endif
++
+ int ff_h2645_extract_rbsp(const uint8_t *src, int length,
+                           H2645RBSP *rbsp, H2645NAL *nal, int small_padding)
+ {
+@@ -58,6 +82,7 @@ int ff_h2645_extract_rbsp(const uint8_t *src, int length,
+             i++
+ #if HAVE_FAST_64BIT
+     for (i = 0; i + 1 < length; i += 9) {
++        i = skip_nonzero_blocks(src, i, length);
+         if (!((~AV_RN64(src + i) &
+                (AV_RN64(src + i) - 0x0100010001000101ULL)) &
+               0x8000800080008080ULL))

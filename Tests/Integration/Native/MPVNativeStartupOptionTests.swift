@@ -13,6 +13,7 @@ struct MPVNativeStartupOptionTests {
         ("external-surface-size", "640x360"),
         ("target-colorspace-hint", "yes"),
         ("input-default-bindings", "no"),
+        ("title", "mpv"),
         ("subs-match-os-language", "yes"),
         ("subs-fallback", "yes"),
         ("sub-text-intercept", "yes"),
@@ -30,6 +31,7 @@ struct MPVNativeStartupOptionTests {
         ("hwdec-threads", "1"),
         ("hwdec-threads", "2"),
         ("swapchain-depth", "2"),
+        ("gpu-shader-cache-dir", "/tmp"),
         ("hwdec-software-fallback", "auto"),
         ("hwdec-software-fallback", "yes"),
         ("hwdec-software-fallback", "no"),
@@ -71,4 +73,46 @@ struct MPVNativeStartupOptionTests {
 
         #expect(mpv_set_option_string(handle, name, value) >= 0, "Bundled mpv rejected \(name)=\(value)")
     }
+
+    @MainActor
+    @Test(arguments: [nil, "${media-title}"])
+    func `sessions use a constant window title unless a host sets one`(title: String?) {
+        var options = ["ao": "null"]
+        options["title"] = title
+        let engine = MPVSession(configuration: .init(additionalOptions: options)) { _ in }
+        defer { engine.shutdownSynchronously() }
+
+        engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 1)
+
+        engine.queue.sync {
+            #expect(engine.getString("options/title") == title ?? "mpv")
+        }
+    }
+
+    #if os(macOS)
+    @Test(arguments: MPVBuiltInScripts.none.keys.sorted())
+    func `bundled mpv accepts script option`(name: String) throws {
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        #expect(mpv_set_option_string(handle, name, "no") >= 0, "Bundled mpv rejected \(name)")
+    }
+
+    @MainActor
+    @Test
+    func `players skip interface scripts unless a host enables one`() {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null", "load-stats-overlay": "yes"])) { _ in }
+        defer { engine.shutdownSynchronously() }
+
+        engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 1)
+
+        engine.queue.sync {
+            for name in MPVBuiltInScripts.withoutInterface.keys {
+                #expect(engine.getString("options/\(name)") == (name == "load-stats-overlay" ? "yes" : "no"), "\(name)")
+            }
+
+            #expect(engine.getString("options/ytdl") == "yes")
+        }
+    }
+    #endif
 }

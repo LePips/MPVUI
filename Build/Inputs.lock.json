@@ -1437,6 +1437,38 @@
           "sha256": "1d04c5172e9a6e851108e11f074a4dfd882dbb586e83234d2030122907412a89"
         },
         {
+          "id": "0047-allocate-probe-buffer-on-demand",
+          "path": "Build/Patches/mpv/0047-allocate-probe-buffer-on-demand.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "6d60ea47ad1b5c5ed87448e2bd972b7ffdd527306bb4b9b2cb8495a567e7d29d"
+        },
+        {
+          "id": "0048-reuse-observed-video-parameters",
+          "path": "Build/Patches/mpv/0048-reuse-observed-video-parameters.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "ec84e8750f6ee87635bb18e9b5547aa3cddd57c54c017f44002f7b4a1c145a96"
+        },
+        {
+          "id": "0049-avfoundation-reuse-sample-format",
+          "path": "Build/Patches/mpv/0049-avfoundation-reuse-sample-format.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "80afaf008295379f1dfd2c78c20b031d5188308244a94838d6a1bfe3faa5900c"
+        },
+        {
+          "id": "0050-reuse-static-subtitle-images",
+          "path": "Build/Patches/mpv/0050-reuse-static-subtitle-images.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "df9635814809233a286bbcf7f51213bbec14d573805970a31dcaec0fbf6f24a9"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
@@ -1622,6 +1654,38 @@
             "android"
           ],
           "sha256": "de190828160c98f6ca7a7d8a9a989f79e26beed19ffaa447f8d3cc0aad294df8"
+        },
+        {
+          "id": "0020-trim-decoder-frame-tables",
+          "path": "Build/Patches/ffmpeg/0020-trim-decoder-frame-tables.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "40e527af8c035afdc64b4cb21a4ade3ba22af675b74b0b229e33c59f94a15c5e"
+        },
+        {
+          "id": "0021-skip-hardware-reference-tables",
+          "path": "Build/Patches/ffmpeg/0021-skip-hardware-reference-tables.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "1886cab318d372149a3a2fe2a80b9b5cb9b64b9f8ddcf9da3d9a030e5f5b7e5a"
+        },
+        {
+          "id": "0022-reuse-videotoolbox-attachments",
+          "path": "Build/Patches/ffmpeg/0022-reuse-videotoolbox-attachments.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3734d2614e8f1db6c8d4a2339f6769f4fefcccd0fd180b04cc7891f7ac1a10ec"
+        },
+        {
+          "id": "0023-scan-escapes-in-blocks",
+          "path": "Build/Patches/ffmpeg/0023-scan-escapes-in-blocks.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "d876848ef01269bf15931ab823fd31c5481fa889b8d22e38655670e9d83cf1a8"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

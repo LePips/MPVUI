@@ -27,6 +27,41 @@ struct MPVSessionContractTests {
     }
 
     @Test
+    func `snapshot copies keep their own media information and diagnostics`() {
+        var diagnostics = MPVPlaybackDiagnostics()
+        diagnostics.decoderDroppedFrames = 3
+        var snapshot = MPVSessionSnapshot()
+        snapshot.apply(.media(.init(title: "First", duration: .seconds(10))))
+        snapshot.apply(.diagnostics(diagnostics))
+        let copy = snapshot
+
+        snapshot.apply(.timing(position: .seconds(1), duration: .seconds(10), isSeekable: true))
+        #expect(snapshot.mediaInformation == copy.mediaInformation)
+        #expect(snapshot != copy)
+
+        snapshot.apply(.timing(position: .seconds(1), duration: .seconds(20), isSeekable: true))
+        snapshot.apply(.frameRate(24))
+        diagnostics.decoderDroppedFrames = 4
+        snapshot.apply(.diagnostics(diagnostics))
+        #expect(snapshot.mediaInformation.duration == .seconds(20))
+        #expect(snapshot.mediaInformation.framesPerSecond == 24)
+        #expect(snapshot.diagnostics.decoderDroppedFrames == 4)
+        #expect(copy.mediaInformation.duration == .seconds(10))
+        #expect(copy.mediaInformation.framesPerSecond == nil)
+        #expect(copy.diagnostics.decoderDroppedFrames == 3)
+
+        // Equal values match even when each snapshot stores its own copy.
+        var separate = MPVSessionSnapshot()
+        separate.apply(.media(.init(title: "First", duration: .seconds(10))))
+        separate.apply(.diagnostics(copy.diagnostics))
+        #expect(separate.mediaInformation == copy.mediaInformation)
+        #expect(separate.diagnostics == copy.diagnostics)
+
+        snapshot.apply(.timing(position: .zero, duration: .zero, isSeekable: false))
+        #expect(snapshot.mediaInformation.duration == nil)
+    }
+
+    @Test
     func `startup distinguishes video from audio cover art and explicit video off`() {
         let audio: MPVNodeValue = .map(["type": .string("audio"), "id": .integer(1)])
         let video: MPVNodeValue = .map(["type": .string("video"), "id": .integer(1)])

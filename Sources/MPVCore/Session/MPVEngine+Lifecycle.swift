@@ -98,6 +98,8 @@ package extension MPVSession {
             }
 
             try setInitialOption("input-default-bindings", value: "no")
+            // mpv expands its window title template on every playback pass, but no window shows it.
+            try setInitialOption("title", value: "mpv")
             try setInitialOption("subs-match-os-language", value: "yes")
             try setInitialOption("subs-fallback", value: "yes")
 

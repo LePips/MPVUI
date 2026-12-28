@@ -184,52 +184,38 @@ package extension MPVSession {
     /// The native fence stops submissions and drains GPU work before main changes
     /// the layer. Native rendering never synchronously dispatches to main.
     func beginColorUpdate(forLayerAddress address: Int64) -> Bool {
-        queue.sync {
-            guard colorUpdateLayerAddress == nil, renderTarget?.layerAddress == address else { return false }
+        queue.sync { beginColorUpdateImmediately(forLayerAddress: address) }
+    }
 
-            colorUpdateHasNativeFence = false
-
-            // An initialized handle without any current or pending item has no
-            // VO/GPU submissions to drain. Preserve its future output contract
-            // now; a loading item must acquire the real native fence instead.
-            guard handle != nil, !isRendererIdleWithoutSource else {
-                colorUpdateLayerAddress = address
-                return true
-            }
-            guard videoOutput == .metal,
-                  setPropertyImmediately("external-surface-update", to: "yes") >= 0 else { return false }
-
-            colorUpdateLayerAddress = address
-            colorUpdateHasNativeFence = true
-
-            return true
+    /// Applies the new contract and resumes rendering without blocking the caller.
+    /// During playback the renderer answers each native request once per video frame.
+    /// The fence stays closed until this finishes, and frames already on screen
+    /// keep the color space they were presented with. Later work on the queue,
+    /// including another update or a detach, runs after it.
+    func finishColorUpdate(target: MPVRenderTarget) {
+        queue.async { [weak self] in
+            self?.finishColorUpdateImmediately(target: target)
         }
     }
 
-    func finishColorUpdate(target: MPVRenderTarget) {
-        queue.sync {
-            guard colorUpdateLayerAddress == target.layerAddress else { return }
+    /// Follows display brightness, which changes neither the layer's drawables nor
+    /// its geometry. The current target keeps its size because a queued resize may
+    /// already have replaced the one the caller observed.
+    func updateBrightness(target: MPVRenderTarget) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed, let current = self.renderTarget,
+                  current.layerAddress == target.layerAddress else { return }
 
-            defer {
-                colorUpdateLayerAddress = nil
+            let updated = target.replacingDrawableSize(width: current.drawableWidth, height: current.drawableHeight)
 
-                let hadNativeFence = colorUpdateHasNativeFence
-
-                colorUpdateHasNativeFence = false
-
-                if hadNativeFence, handle != nil {
-                    let status = setPropertyImmediately("external-surface-update", to: "no")
-
-                    if status < 0 {
-                        liveConfigurationFailure = "external-surface-update"
-                        publishCommandError(status, context: "Resume color-managed surface")
-                    }
-                }
+            // Without a renderer there is nothing to suspend, and the options apply when it starts.
+            if !current.matchesSurfaceConfiguration(updated),
+               self.beginColorUpdateImmediately(forLayerAddress: updated.layerAddress)
+            {
+                self.finishColorUpdateImmediately(target: updated)
+            } else {
+                self.updateRenderTargetImmediately(updated, previous: current)
             }
-
-            guard let previous = renderTarget, previous.layerAddress == target.layerAddress else { return }
-
-            updateRenderTargetImmediately(target, previous: previous)
         }
     }
 
@@ -285,6 +271,54 @@ package extension MPVSession {
                 detachCurrentRenderTargetImmediately()
             }
         }
+    }
+
+    private func beginColorUpdateImmediately(forLayerAddress address: Int64) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard colorUpdateLayerAddress == nil, renderTarget?.layerAddress == address else { return false }
+
+        colorUpdateHasNativeFence = false
+
+        // An initialized handle without any current or pending item has no
+        // VO/GPU submissions to drain. Preserve its future output contract
+        // now; a loading item must acquire the real native fence instead.
+        guard handle != nil, !isRendererIdleWithoutSource else {
+            colorUpdateLayerAddress = address
+            return true
+        }
+        guard videoOutput == .metal,
+              setPropertyImmediately("external-surface-update", to: "yes") >= 0 else { return false }
+
+        colorUpdateLayerAddress = address
+        colorUpdateHasNativeFence = true
+
+        return true
+    }
+
+    private func finishColorUpdateImmediately(target: MPVRenderTarget) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard colorUpdateLayerAddress == target.layerAddress else { return }
+
+        defer {
+            colorUpdateLayerAddress = nil
+
+            let hadNativeFence = colorUpdateHasNativeFence
+
+            colorUpdateHasNativeFence = false
+
+            if hadNativeFence, handle != nil {
+                let status = setPropertyImmediately("external-surface-update", to: "no")
+
+                if status < 0 {
+                    liveConfigurationFailure = "external-surface-update"
+                    publishCommandError(status, context: "Resume color-managed surface")
+                }
+            }
+        }
+
+        guard let previous = renderTarget, previous.layerAddress == target.layerAddress else { return }
+
+        updateRenderTargetImmediately(target, previous: previous)
     }
 
     private func createHandleForSurface() {

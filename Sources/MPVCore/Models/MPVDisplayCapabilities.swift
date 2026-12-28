@@ -64,4 +64,17 @@ public struct MPVDisplayCapabilities: Equatable, Sendable {
             return ($0 * 100).rounded() / 100
         }
     }
+
+    /// Compares everything except ``currentEDRHeadroom``, which follows display
+    /// brightness. Renderers take the headroom they use from their own output contract.
+    package func matchesIgnoringCurrentHeadroom(_ other: Self) -> Bool {
+        hdrSupport == other.hdrSupport
+            && supportsWideGamut == other.supportsWideGamut
+            && displayProfileName == other.displayProfileName
+            && potentialEDRHeadroom == other.potentialEDRHeadroom
+            && supportsHDR10 == other.supportsHDR10
+            && supportsHLG == other.supportsHLG
+            && supportsDolbyVision == other.supportsDolbyVision
+            && refreshRate == other.refreshRate
+    }
 }

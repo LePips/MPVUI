@@ -1,0 +1,141 @@
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -40,6 +40,14 @@
+ #include "ass_mp.h"
+ #include "sd.h"
+ 
++// Images of the last rendered frame, which libass keeps until the next one.
++struct rendered_frame {
++    ASS_Image *images;
++    double scale;
++    // Timestamps in [start, end) show the same images. Empty if unknown.
++    long long start, end;
++};
++
+ struct sd_ass_priv {
+     struct ass_library *ass_library;
+     struct ass_renderer *ass_renderer;
+@@ -59,6 +67,7 @@ struct sd_ass_priv {
+     struct mp_image_params video_params;
+     struct mp_image_params last_params;
+     struct mp_osd_res osd;
++    struct rendered_frame rendered;
+     struct seen_packet *seen_packets;
+     int num_seen_packets;
+     int *packets_animated;
+@@ -327,6 +336,7 @@ static void enable_output(struct sd *sd, bool enable)
+     struct sd_ass_priv *ctx = sd->priv;
+     if (enable == !!ctx->ass_renderer)
+         return;
++    ctx->rendered = (struct rendered_frame){0};
+     if (ctx->ass_renderer) {
+         ass_renderer_done(ctx->ass_renderer);
+         ctx->ass_renderer = NULL;
+@@ -567,6 +577,7 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+     struct sd_ass_priv *ctx = sd->priv;
+     ASS_Track *track = ctx->ass_track;
+ 
++    ctx->rendered = (struct rendered_frame){0};
+     packet->sub_duration = packet->duration;
+ 
+     if (ctx->converter) {
+@@ -649,6 +660,7 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+     struct sd_ass_priv *ctx = sd->priv;
+     ASS_Renderer *priv = ctx->ass_renderer;
+ 
++    ctx->rendered = (struct rendered_frame){0};
+     ass_set_frame_size(priv, dim->w, dim->h);
+     ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
+ 
+@@ -843,6 +855,48 @@ static long long find_timestamp(struct sd *sd, double pts)
+ 
+ #undef END
+ 
++// Render the events visible at ts. Text that isn't animated looks the same until
++// another event starts or ends, so keep its images instead of laying it out again
++// for every video frame. Anything that changes events or the renderer
++// configuration has to reset ctx->rendered.
++static ASS_Image *render_events(struct sd_ass_priv *ctx, ASS_Track *track,
++                                double scale, long long ts, int *changed)
++{
++    struct rendered_frame *frame = &ctx->rendered;
++
++    *changed = 0;
++    if (ts >= frame->start && ts < frame->end && scale == frame->scale)
++        return frame->images;
++
++    ASS_Image *images = ass_render_frame(ctx->ass_renderer, track, ts, changed);
++    *frame = (struct rendered_frame){0};
++
++    long long start = LLONG_MIN, end = LLONG_MAX;
++    for (int n = 0; n < track->n_events; n++) {
++        ASS_Event *event = &track->events[n];
++        long long event_end = event->Start + event->Duration;
++        if (event->Start > ts) {
++            end = MPMIN(end, event->Start);
++        } else if (event_end <= ts) {
++            start = MPMAX(start, event_end);
++        } else {
++            if ((event->Effect && event->Effect[0]) ||
++                (event->Text && is_animated(event->Text)))
++                return images;
++            start = MPMAX(start, event->Start);
++            end = MPMIN(end, event_end);
++        }
++    }
++
++    *frame = (struct rendered_frame){
++        .images = images,
++        .scale = scale,
++        .start = start,
++        .end = end,
++    };
++    return images;
++}
++
+ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+                                        int format, double pts)
+ {
+@@ -913,7 +967,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+         fill_plaintext(sd, pts);
+ 
+     int changed;
+-    ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
++    ASS_Image *imgs = render_events(ctx, track, scale, ts, &changed);
+ #if LIBASS_VERSION >= 0x01703010
+     if (prune && track != ctx->ass_track)
+         ass_prune_events(ctx->ass_track, prune_deadline);
+@@ -1134,6 +1188,7 @@ static void fill_plaintext(struct sd *sd, double pts)
+     struct sd_ass_priv *ctx = sd->priv;
+     ASS_Track *track = ctx->shadow_track;
+ 
++    ctx->rendered = (struct rendered_frame){0};
+     ass_flush_events(track);
+ 
+     bstr text = get_text_buf(sd, pts, SD_TEXT_TYPE_PLAIN);
+@@ -1175,6 +1230,7 @@ static void reset(struct sd *sd)
+ {
+     struct sd_ass_priv *ctx = sd->priv;
+     if (sd->opts->sub_clear_on_seek || ctx->clear_once) {
++        ctx->rendered = (struct rendered_frame){0};
+         ass_flush_events(ctx->ass_track);
+         clear_text_event_metadata(ctx);
+         TA_FREEP(&ctx->seen_packets);
+@@ -1214,9 +1270,14 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
+     case SD_CTRL_SET_ANIMATED_CHECK:
+         ctx->check_animated = *(bool *)arg;
+         return CONTROL_OK;
+-    case SD_CTRL_SET_VIDEO_PARAMS:
+-        ctx->video_params = *(struct mp_image_params *)arg;
++    case SD_CTRL_SET_VIDEO_PARAMS: {
++        // The player sends this for every frame, whether or not it changed.
++        struct mp_image_params *params = arg;
++        if (params->w != ctx->video_params.w || params->h != ctx->video_params.h)
++            ctx->rendered = (struct rendered_frame){0};
++        ctx->video_params = *params;
+         return CONTROL_OK;
++    }
+     case SD_CTRL_UPDATE_OPTS: {
+         uint64_t flags = *(uint64_t *)arg;
+         if (flags & UPDATE_SUB_FILT) {
