@@ -286,6 +286,7 @@ package extension MPVSession {
 
             lifecycleDiagnostics.handlesDestroyed &+= 1
         }
+        equalizer = EqualizerState()
         renderingResolution = nil
         seeks.retireNative()
         seekUptime = nil

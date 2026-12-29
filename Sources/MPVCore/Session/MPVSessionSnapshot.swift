@@ -30,6 +30,10 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
     public package(set) var playbackRate = 1.0
     /// Demuxer cache and buffering state.
     public package(set) var buffer: MPVBufferStatus = .empty
+    /// Requested equalizer settings, including adjustments made before playback.
+    public package(set) var audioEqualizer = MPVAudioEqualizer()
+    /// Effective processing on the current audio path.
+    public package(set) var audioEqualizerStatus: MPVAudioEqualizer.Status = .disabled
     /// The ordered shader chain selected for GPU playback, including requests queued before playback.
     public package(set) var videoShaders: [MPVRenderingQuality.ShaderSource] = []
     /// Whether detailed diagnostics sampling is enabled.
@@ -108,6 +112,8 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
         snapshot.isPaused = !(automaticallyPlays ?? configuration.automaticallyPlays)
         snapshot.position = (startTime ?? configuration.startTime ?? .zero).clampPositiveOrZero
         snapshot.mediaInformation = .init(sourceURL: source)
+        snapshot.audioEqualizer = configuration.audio.equalizer
+        snapshot.audioEqualizerStatus = configuration.audio.equalizer.initialStatus
         snapshot.volume = configuration.volume
         snapshot.playbackRate = configuration.playbackRate
         snapshot.dolbyVision = .init(requestedPolicy: configuration.dolbyVisionPolicy)
@@ -132,6 +138,8 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
             switch value {
             case .loading, .stopped, .idle, .ended, .failed:
                 isPlaybackReady = false
+                audioEqualizerStatus = audioEqualizer.initialStatus
+
             default:
                 break
             }
@@ -188,6 +196,10 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
                 duration = total
             }
 
+        case let .audioEqualizer(value, status):
+            audioEqualizer = value
+            audioEqualizerStatus = status
+
         case let .videoShaders(value):
             videoShaders = value
 
@@ -215,6 +227,7 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
                 state = .failed(value)
                 hasPlaybackFrame = false
                 isPlaybackReady = false
+                audioEqualizerStatus = audioEqualizer.initialStatus
                 currentChapterIndex = nil
             }
 

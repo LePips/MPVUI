@@ -72,6 +72,8 @@ public final class MPVPlayer {
     /// The most recent feature request evaluated against the configured renderer.
     public private(set) var videoFeatureRequestResult: MPVVideoFeatureRequestResult?
 
+    /// Requested curve, including live edits made while playback is stopped.
+    public private(set) var audioEqualizer: MPVAudioEqualizer
     /// Playback volume in mpv's `0...100` range.
     public private(set) var volume: Double
     /// Whether audio output is muted.
@@ -89,6 +91,8 @@ public final class MPVPlayer {
 
     /// Whether plain text subtitles are intercepted for app presentation.
     public private(set) var isTextSubtitleInterceptionEnabled = false
+    private var localEqualizerStatus: MPVAudioEqualizer.Status
+
     private var hasPlaybackFrame = false
     @ObservationIgnored
     private var tracksByType: [MPVTrackType: [MPVMediaTrack]] = [:]
@@ -130,6 +134,11 @@ public final class MPVPlayer {
     private let textSubtitleSnapshots = TextSubtitleSnapshotBroadcaster()
     @ObservationIgnored
     private let playbackEvents = MPVPlaybackEventBroadcaster()
+
+    /// Effective processing or the limitation of the current playback route.
+    public var audioEqualizerStatus: MPVAudioEqualizer.Status {
+        localEqualizerStatus
+    }
 
     /// Whether the platform currently reports a display mode switch.
     /// This remains true if playback resumes before the platform reports the end.
@@ -218,6 +227,8 @@ public final class MPVPlayer {
         self.configuration = configuration
         videoShaders = configuration.videoOutput == .metal ? configuration.renderingQuality.shaderSources : []
         dolbyVisionStatus = MPVDolbyVisionStatus(requestedPolicy: configuration.dolbyVisionPolicy)
+        audioEqualizer = configuration.audio.equalizer
+        localEqualizerStatus = configuration.audio.equalizer.initialStatus
         volume = configuration.volume
         playbackRate = configuration.playbackRate
         playbackEvents.reset(makePlaybackSnapshot())
@@ -261,6 +272,8 @@ public final class MPVPlayer {
         snapshot.interceptsTextSubtitles = isTextSubtitleInterceptionEnabled
         snapshot.subtitles = textSubtitleSnapshots.latest
         snapshot.error = lastError
+        snapshot.audioEqualizer = audioEqualizer
+        snapshot.audioEqualizerStatus = audioEqualizerStatus
         snapshot.videoShaders = videoShaders
         return playbackEvents.subscribe(replaying: snapshot)
     }
@@ -405,6 +418,7 @@ public final class MPVPlayer {
         }
 
         state = .loading
+        localEqualizerStatus = audioEqualizer.initialStatus
         lastError = nil
         position = effectiveStartTime
         duration = .zero
@@ -495,6 +509,7 @@ public final class MPVPlayer {
 
         isPlaybackReady = false
         state = .stopped
+        localEqualizerStatus = audioEqualizer.initialStatus
         isPaused = true
         position = .zero
         currentChapterIndex = nil
@@ -586,6 +601,18 @@ public final class MPVPlayer {
         guard allowLocalPlaybackOperation("Frame stepping") else { return }
 
         engine?.frameStep(backward: true)
+    }
+
+    /// Replaces the equalizer without changing the media or track selection.
+    /// Active HLS playback prepares a new window after edits settle because buffered AAC is immutable.
+    public func setAudioEqualizer(_ value: MPVAudioEqualizer) {
+        guard audioEqualizer != value else { return }
+
+        audioEqualizer = value
+        if !value.requiresProcessing || localEqualizerStatus != .active {
+            localEqualizerStatus = value.initialStatus
+        }
+        engine?.setAudioEqualizer(value)
     }
 
     /// Sets playback volume in mpv's `0...100` range.
@@ -1555,6 +1582,13 @@ extension MPVPlayer {
             return
         }
 
+        if case let .audioEqualizer(curve, status) = update {
+            if audioEqualizer == curve {
+                localEqualizerStatus = status
+            }
+            return
+        }
+
         // A shader selection belongs to the player and can arrive after the current item or route changes.
         if case let .videoShaders(shaders) = update {
             videoShaders = shaders
@@ -1590,6 +1624,9 @@ extension MPVPlayer {
         case let .state(newState):
             refreshPictureInPicture = state != newState
             state = newState
+            if snapshot.audioEqualizer == audioEqualizer {
+                localEqualizerStatus = snapshot.audioEqualizerStatus
+            }
             hasPlaybackFrame = snapshot.hasPlaybackFrame
             currentChapterIndex = snapshot.currentChapterIndex
 
@@ -1626,7 +1663,7 @@ extension MPVPlayer {
         case .prepareDisplayForAutoplay:
             prepareDisplayForAutoplay()
 
-        case .playbackReady, .seekCompleted, .externalTrackLoaded, .videoShaders, .log:
+        case .playbackReady, .seekCompleted, .externalTrackLoaded, .audioEqualizer, .videoShaders, .log:
             break
 
         case let .buffer(status):
@@ -1711,6 +1748,8 @@ extension MPVPlayer {
         snapshot.mediaInformation = mediaInformation
         snapshot.buffer = bufferStatus
         snapshot.diagnostics = playbackDiagnostics
+        snapshot.audioEqualizer = audioEqualizer
+        snapshot.audioEqualizerStatus = audioEqualizerStatus
         snapshot.videoShaders = videoShaders
         snapshot.isDiagnosticsEnabled = isDiagnosticsEnabled
         snapshot.color = renderColorStatus

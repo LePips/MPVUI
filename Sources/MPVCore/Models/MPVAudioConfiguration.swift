@@ -66,16 +66,21 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
     /// Disabled by default. Compressed passthrough remains unchanged.
     public let isLevelMeteringEnabled: Bool
 
+    /// Initial curve, retained until the session receives a live equalizer change.
+    public let equalizer: MPVAudioEqualizer
+
     /// Creates the audio settings for a playback session.
     public init(
         audioSession: AudioSession = .automatic,
         dolbyDecoding: DolbyDecoding = .automatic,
         spatialization: Spatialization = .automatic,
-        isLevelMeteringEnabled: Bool = false
+        isLevelMeteringEnabled: Bool = false,
+        equalizer: MPVAudioEqualizer = .init()
     ) {
         self.audioSession = audioSession
         self.dolbyDecoding = dolbyDecoding
         self.spatialization = spatialization
         self.isLevelMeteringEnabled = isLevelMeteringEnabled
+        self.equalizer = equalizer
     }
 }

@@ -67,6 +67,13 @@ package extension MPVSession {
         }
 
         let message = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+        // A graph can fail asynchronously when its first frame arrives.
+        if let label = equalizer.label, equalizer.installed != nil, !equalizer.failed,
+           let text = message.text, strstr(text, "Disabling filter ") != nil, strstr(text, label) != nil
+        {
+            equalizer.failed = true
+            publish(.audioEqualizer(latestSnapshot.audioEqualizer, .unavailable))
+        }
         // Check borrowed bytes before allocating Swift strings. Even the two
         // diagnostic sources emit ordinary messages without a capability marker.
         let diagnosticSource = message.prefix.map {

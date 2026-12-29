@@ -12,6 +12,7 @@ package enum MPVEngineUpdate: Sendable {
     case externalTrackLoaded(MPVExternalTrackLoadResult)
     case buffer(MPVBufferStatus)
     indirect case media(MPVMediaInformation)
+    indirect case audioEqualizer(MPVAudioEqualizer, MPVAudioEqualizer.Status)
     case videoShaders([MPVRenderingQuality.ShaderSource])
     indirect case diagnostics(MPVPlaybackDiagnostics)
     case dolbyVision(MPVDolbyVisionStatus)

@@ -228,6 +228,9 @@ package extension MPVSession {
             }
         }
 
+        if commandMutatedOptions.contains("af") {
+            detachEqualizerForSnapshot()
+        }
         for name in commandMutatedOptions.subtracting(names) {
             // Policy overrides are captured when accepted. Reading them here
             // could promote a temporary per-file value into global settings.
@@ -306,6 +309,9 @@ package extension MPVSession {
                 self.runCommand(command)
             }
             self.finishRawCommand(command, status: status)
+            if status >= 0, command.name == "af" || property.map(MPVOptionOwnership.normalizedProperty) == "af" {
+                self.userAudioFiltersChanged(fileLocal: property == "file-local-options/af")
+            }
         }
     }
 
@@ -369,7 +375,7 @@ package extension MPVSession {
             }
         }
 
-        if !MPVOptionOwnership.timelineProperties.contains(property) {
+        if !MPVOptionOwnership.timelineProperties.contains(property), property != "file-local-options/af" {
             desiredProperties[property] = value
         }
 
@@ -379,6 +385,9 @@ package extension MPVSession {
 
         if handle != nil {
             didWriteProperty(property)
+            if property == "af" || property == "file-local-options/af" {
+                userAudioFiltersChanged(fileLocal: property == "file-local-options/af")
+            }
             recordPlaybackPolicyMutation(name)
         }
 

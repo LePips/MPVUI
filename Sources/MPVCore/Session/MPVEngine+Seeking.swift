@@ -289,6 +289,7 @@ package extension MPVSession {
         if hasPlaybackStarted, configuration.cache.seekBufferDuration != nil {
             applyBufferingPolicy(.seek)
         }
+        persistEqualizerAdjustments()
         let status = runCommand(arguments)
         guard status >= 0 else {
             if previousPhase != bufferingPhase {

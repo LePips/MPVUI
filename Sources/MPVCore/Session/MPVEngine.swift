@@ -126,6 +126,7 @@ public final class MPVSession: @unchecked Sendable {
     var pendingContainerSnapshot = false
 
     var pendingAudioSnapshot = false
+    var equalizer = EqualizerState()
 
     var native = NativeOperations()
 
@@ -168,6 +169,8 @@ public final class MPVSession: @unchecked Sendable {
         requestedRenderingQuality = configuration.renderingQuality
         latestSnapshot.videoShaders = [.metal, .gpu, .automaticAndroid].contains(configuration.videoOutput) ? configuration.renderingQuality
             .shaderSources : []
+        latestSnapshot.audioEqualizer = configuration.audio.equalizer
+        latestSnapshot.audioEqualizerStatus = configuration.audio.equalizer.initialStatus
         latestSnapshot.volume = configuration.volume
         latestSnapshot.playbackRate = configuration.playbackRate
         latestSnapshot.dolbyVision = .init(requestedPolicy: configuration.dolbyVisionPolicy)

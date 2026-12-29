@@ -152,6 +152,8 @@ package extension MPVSession {
                 startTime: startTime
             )
 
+            self.latestSnapshot.audioEqualizer = previousSnapshot.audioEqualizer
+            self.latestSnapshot.audioEqualizerStatus = previousSnapshot.audioEqualizer.initialStatus
             self.latestSnapshot.videoShaders = previousSnapshot.videoShaders
             self.latestSnapshot.volume = previousSnapshot.volume
             self.latestSnapshot.isMuted = previousSnapshot.isMuted

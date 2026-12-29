@@ -186,6 +186,7 @@ package extension MPVSession {
 
             if isRequestedPlaylistEntryActive, getFlag("playback-abort") != true {
                 pendingPreloadHookID = hook.id
+                prepareEqualizerForLoad()
                 // Only surface discovery and display matching need metadata
                 // before mpv selects tracks and starts the decoders.
                 if renderTarget == nil || isWaitingForDisplayPreparation {
@@ -276,6 +277,7 @@ package extension MPVSession {
             refreshBufferWaits()
             refreshBuffer()
             refreshAudioState()
+            refreshEqualizer()
             refreshMediaInformation()
             loadPendingExternalTracks()
             refreshTextSubtitleSnapshot()
@@ -293,6 +295,7 @@ package extension MPVSession {
                 nativeLoadStart = nil
                 cancelAudioStartupObservation()
             }
+            persistEqualizerAdjustments()
             seeks.didSeek()
             seekUptime = DispatchTime.now().uptimeNanoseconds
             isSeeking = true
@@ -321,6 +324,7 @@ package extension MPVSession {
             isSeeking = false
             isIdle = false
             hasPlaybackStarted = true
+            refreshEqualizer()
             if didReachEnd {
                 // A restart can precede the EOF flag notification when seeking
                 // away from a retained last frame.
@@ -391,6 +395,7 @@ package extension MPVSession {
             if event.event_id == MPV_EVENT_AUDIO_RECONFIG {
                 // Audio diagnostics carry a snapshot of the new track selection.
                 flushPropertySnapshots()
+                refreshEqualizer()
                 refreshAudioDiagnostics()
                 if hasPlaybackStarted {
                     cancelAudioStartupObservation()

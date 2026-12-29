@@ -13,6 +13,10 @@ public final class MPVSessionController {
     public let session: MPVSession
     /// Normalized settings used to create the session.
     public let configuration: MPVSessionConfiguration
+    /// The requested equalizer curve.
+    public private(set) var audioEqualizer = MPVAudioEqualizer()
+    /// Effective processing on the current audio path.
+    public private(set) var audioEqualizerStatus: MPVAudioEqualizer.Status = .disabled
     /// The ordered shader chain selected for GPU playback, including requests queued before playback.
     public private(set) var videoShaders: [MPVRenderingQuality.ShaderSource] = []
     /// Current playback lifecycle.
@@ -162,6 +166,11 @@ public final class MPVSessionController {
         send(.selectSubtitle(id, for: role))
     }
 
+    /// Updates equalization for this and subsequent loads.
+    public func setAudioEqualizer(_ value: MPVAudioEqualizer) {
+        send(.setAudioEqualizer(value))
+    }
+
     /// Replaces the GPU shader chain during playback. Pass an empty array to clear it.
     public func setVideoShaders(_ sources: [MPVRenderingQuality.ShaderSource]) {
         send(.setVideoShaders(sources))
@@ -247,6 +256,13 @@ public final class MPVSessionController {
 
         if bufferStatus != value.buffer {
             bufferStatus = value.buffer
+        }
+
+        if audioEqualizer != value.audioEqualizer {
+            audioEqualizer = value.audioEqualizer
+        }
+        if audioEqualizerStatus != value.audioEqualizerStatus {
+            audioEqualizerStatus = value.audioEqualizerStatus
         }
 
         if videoShaders != value.videoShaders {

@@ -40,6 +40,8 @@ public enum MPVSessionCommand: Sendable {
     case disableTrack(MPVTrackType)
     /// Enables or disables text subtitle interception and delivery.
     case setTextSubtitleInterceptionEnabled(Bool)
+    /// Replaces the audio curve for this and subsequent loads.
+    case setAudioEqualizer(MPVAudioEqualizer)
     /// Replaces the ordered GPU shader chain during playback. Pass an empty array to clear it.
     case setVideoShaders([MPVRenderingQuality.ShaderSource])
     /// Enables or disables detailed diagnostics sampling.
@@ -192,6 +194,8 @@ public extension MPVSession {
             case let .disableTrack(value): disableTrack(value)
 
             case let .setTextSubtitleInterceptionEnabled(value): setTextSubtitleInterceptionEnabled(value)
+
+            case let .setAudioEqualizer(value): setAudioEqualizer(value)
 
             case let .setVideoShaders(sources): setVideoShaders(sources)
 
