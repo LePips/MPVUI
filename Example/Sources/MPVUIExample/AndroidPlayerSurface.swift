@@ -80,6 +80,10 @@ final class AndroidPlayer: Observable {
         }
     }
 
+    func setAudioEqualizer(_ value: MPVAudioEqualizer) {
+        controller.setAudioEqualizer(value)
+    }
+
     func audioBandLevels() async -> [Double]? {
         await controller.session.audioBandLevels()
     }

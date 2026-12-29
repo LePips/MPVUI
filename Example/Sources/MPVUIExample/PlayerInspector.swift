@@ -132,6 +132,7 @@ struct PlayerInspector: View {
             Form {
                 sourceSection
                 playbackSection
+                PlayerEqualizer(player: player)
                 decodedMediaSection
                 chaptersSection
                 bufferSection

@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import mpvui.AudioEqualizer
 import mpvui.MPVPlayerView
 import mpvui.MPVPlayer
 import mpvui.PlaybackSnapshot
@@ -243,6 +244,37 @@ class PlaybackParityTest {
             open(server.url("baseline.mp4"))
             await("video surface returns on the same player") { player() === activePlayer && activePlayer.state.value.hasVideoFrame }
             await("video clears the audio playback announcement") { accessibilityNode("Hide playback controls")?.stateDescription != "Audio playback" }
+        }
+    }
+
+    @Test fun inspectorEqualizerUpdatesTheSharedPlayer() {
+        MediaServer().use { server ->
+            launch()
+            open(server.url("multitrack.mkv"))
+            val activePlayer = player()!!
+            tap("Info")
+            reveal("Enable equalizer")
+            clickStable(By.checkable(true).hasAncestor(By.res("equalizerEnabled")))
+            await("enabling a flat curve preserves bypass") {
+                activePlayer.state.value.audioEqualizerStatus == AudioEqualizer.Status.FLAT
+            }
+            reveal("Adjust sound")
+            tap("Adjust sound")
+            reveal("Presets")
+            tap("Presets")
+            tap("Bass boost")
+            await("preset reaches the native session") {
+                activePlayer.state.value.audioEqualizer.bands == AudioEqualizer.Preset.BASS_BOOST.bands
+            }
+            reveal("Automatic headroom")
+            clickStable(By.checkable(true).hasAncestor(By.res("equalizerHeadroom")))
+            await("headroom toggle reaches the native session") { !activePlayer.state.value.audioEqualizer.automaticHeadroom }
+            reveal("Reset gains")
+            tap("Reset gains")
+            await("reset returns to bypass") {
+                activePlayer.state.value.audioEqualizerStatus == AudioEqualizer.Status.FLAT
+            }
+            tap("Done")
         }
     }
 
