@@ -187,6 +187,12 @@ package extension MPVSession {
                     options["http-header-fields"] = pending.isEmpty ? nil : pending
                 }
                 var packaging = MPVMediaPackagingOptions(mpv: options, httpHeaders: headers)
+                packaging.equalizer = latestSnapshot.audioEqualizer
+                if let rate = getInt64("audio-params/samplerate") ?? getInt64("current-tracks/audio/demux-samplerate"),
+                   rate > 0, rate < packaging.equalizerSampleRate
+                {
+                    packaging.equalizerSampleRate = Int(rate)
+                }
                 packaging.allowsAutomaticHLSVideo = allowsAutomaticHLSVideo
 
                 let tracks = getNode("track-list")?.arrayValue ?? []
@@ -225,6 +231,9 @@ package extension MPVSession {
                     }
                 }
 
+                if packaging.requiresRenderer {
+                    packaging.mpv["af"] = desiredProperties["af"] ?? configuration.additionalOptions["af"]
+                }
                 continuation.resume(returning: packaging)
             }
         }

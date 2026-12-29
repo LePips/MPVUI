@@ -152,6 +152,8 @@ final class MPVHLSStream {
                 playlist: playlist,
                 startTime: startTime,
                 options: packaging.mpv,
+                equalizer: packaging.equalizer,
+                equalizerSampleRate: packaging.equalizerSampleRate,
                 toneMapHDR: toneMapHDR,
                 initiallyPaused: requiresForeground && isInactive
             ))

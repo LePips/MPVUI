@@ -19,6 +19,8 @@ final class MPVMediaTranscoder: @unchecked Sendable {
         let playlist: URL
         let startTime: Duration
         let options: [String: String]
+        var equalizer = MPVAudioEqualizer()
+        var equalizerSampleRate = 48000
         var toneMapHDR = false
         var initiallyPaused = false
     }
@@ -91,6 +93,13 @@ final class MPVMediaTranscoder: @unchecked Sendable {
             "start": MPVSession.format(request.startTime),
             "vf": "lavfi=[\(filter),fps=30]",
         ]
+        if options["aid"] != "no", options["aid"] != "-2",
+           let chain = request.equalizer.filterChain(sampleRate: request.equalizerSampleRate)
+        {
+            let label = "mpvui_eq_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            let filter = "@\(label):lavfi=[\(chain)]:o=[threads=1]"
+            options["af"] = [options["af"], filter].compactMap(\.self).filter { !$0.isEmpty }.joined(separator: ",")
+        }
         options.merge(owned) { _, owned in owned }
         options.merge(MPVBuiltInScripts.withoutInterface) { _, script in script }
 

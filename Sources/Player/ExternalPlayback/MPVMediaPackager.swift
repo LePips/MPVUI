@@ -67,6 +67,19 @@ final class MPVMediaPackager: @unchecked Sendable {
         case failed(String)
     }
 
+    static let equalizerUnavailable = MPVPlayerError.externalPlaybackFailed(
+        "This Libmpv build does not support equalization during HLS packaging."
+    )
+
+    // Older packagers forward unknown options to the demuxer and report success.
+    // Check the dedicated acknowledgement without opening any media.
+    static let supportsEqualization: Bool = {
+        guard let client = mpvui_hls_create("", nil, 0, -1, -1) else { return false }
+
+        defer { mpvui_hls_destroy(client) }
+        return mpvui_hls_set_option(client, "mpvui-audio-equalizer", "") == 1
+    }()
+
     let updates: AsyncStream<Update>
     private let continuation: AsyncStream<Update>.Continuation
     private let queue = DispatchQueue(label: "com.lepips.MPVUI.packager", qos: .userInitiated)
@@ -216,6 +229,12 @@ final class MPVMediaPackager: @unchecked Sendable {
         for (key, value) in options.input {
             guard mpvui_hls_set_option(client, key, value) >= 0 else {
                 throw MPVPlayerError.externalPlaybackFailed("Unable to configure the media input.")
+            }
+        }
+
+        if options.audioIndex != -2, let chain = options.equalizer.filterChain(sampleRate: options.equalizerSampleRate) {
+            guard mpvui_hls_set_option(client, "mpvui-audio-equalizer", chain) == 1 else {
+                throw Self.equalizerUnavailable
             }
         }
 

@@ -33,6 +33,7 @@ typedef struct Track {
     AVFrame *mapped;
     AVFilterGraph *graph;
     AVFilterContext *source, *sink;
+    char *equalizer;
     int copy, hdr;
     int64_t next_dts;
 } Track;
@@ -100,6 +101,16 @@ int mpvui_hls_set_option(mpvui_hls *s, const char *key, const char *value) {
     if (!strcmp(key, "mpvui-force-audio-transcode")) {
         s->force_audio_transcode = value && !strcmp(value, "1");
         return 0;
+    }
+    if (!strcmp(key, "mpvui-audio-equalizer")) {
+        if (s->probed)
+            return AVERROR(EINVAL);
+        char *chain = value && *value ? av_strdup(value) : NULL;
+        if (value && *value && !chain)
+            return AVERROR(ENOMEM);
+        av_free(s->audio.equalizer);
+        s->audio.equalizer = chain;
+        return 1;
     }
     return av_dict_set(&s->options, key, value, 0);
 }
@@ -636,7 +647,7 @@ static int probe_source(mpvui_hls *s) {
         s->video.hdr = p->color_trc == AVCOL_TRC_SMPTE2084 || p->color_trc == AVCOL_TRC_ARIB_STD_B67 || dovi(p);
     }
     if (s->audio.input)
-        s->audio.copy = !s->force_audio_transcode && copy_audio(s);
+        s->audio.copy = !s->force_audio_transcode && !s->audio.equalizer && copy_audio(s);
     s->probed = 1;
     return 0;
 }
@@ -707,7 +718,8 @@ static int create_filters(Track *t, AVFrame *frame) {
     t->graph = avfilter_graph_alloc();
     if (!t->graph)
         return AVERROR(ENOMEM);
-    t->graph->nb_threads = 2;
+    // Avoid dispatching and joining per-channel jobs for every biquad on each small audio frame.
+    t->graph->nb_threads = video ? 2 : 1;
     char args[512], description[1024];
     if (video) {
         AVRational sar = frame->sample_aspect_ratio.num ? frame->sample_aspect_ratio : (AVRational){1, 1};
@@ -757,7 +769,13 @@ static int create_filters(Track *t, AVFrame *frame) {
     inputs->filter_ctx = t->sink;
     outputs->name = av_strdup("in");
     outputs->filter_ctx = t->source;
-    ret = avfilter_graph_parse_ptr(t->graph, description, &inputs, &outputs, NULL);
+    // Filter normalized 48 kHz PCM in the encoder graph. Custom band lists may exceed the fixed description buffer.
+    char *chain = t->equalizer ? av_asprintf("%s,%s", description, t->equalizer) : NULL;
+    if (t->equalizer && !chain)
+        ret = AVERROR(ENOMEM);
+    else
+        ret = avfilter_graph_parse_ptr(t->graph, chain ? chain : description, &inputs, &outputs, NULL);
+    av_free(chain);
     avfilter_inout_free(&inputs);
     avfilter_inout_free(&outputs);
     if (ret < 0)
@@ -969,6 +987,7 @@ void mpvui_hls_cancel(mpvui_hls *s) {
 const char *mpvui_hls_error(mpvui_hls *s) { return s->error; }
 
 static void destroy_track(Track *t) {
+    av_free(t->equalizer);
     av_bsf_free(&t->adts);
     avfilter_graph_free(&t->graph);
     av_frame_free(&t->mapped);

@@ -31,6 +31,8 @@ import UIKit
 ///
 /// Select embedded tracks before starting external playback. External track files are unsupported.
 /// Direct playback lets AVKit choose HLS quality when no video rendition is pinned.
+/// A non-flat equalizer requires local audio encoding. Alternate URLs play directly without
+/// equalization. Observe ``MPVPlayer/audioEqualizerStatus`` for the effective route.
 /// Return to local playback to change mpv tracks.
 /// Use ``makePreparationPlan(using:)`` to inspect the required work before starting playback.
 /// ``preparationPlan`` reports the processing selected by the current preparation.
@@ -106,6 +108,12 @@ public final class MPVExternalPlaybackController {
     @ObservationIgnored
     private var monitoring: Task<Void, Never>?
     @ObservationIgnored
+    private var equalizerUpdate: Task<Void, Never>?
+    @ObservationIgnored
+    private var preparedEqualizer = MPVAudioEqualizer()
+    @ObservationIgnored
+    private var equalizerSampleRate = 48000
+    @ObservationIgnored
     private var videoActivityObservation: NSKeyValueObservation?
     @ObservationIgnored
     private var requestID = UUID()
@@ -162,6 +170,14 @@ public final class MPVExternalPlaybackController {
         return Duration(mpvSeconds: seconds)?.clampPositiveOrZero
     }
 
+    private var canRouteLocalAudio: Bool {
+        #if os(iOS) || os(tvOS)
+        airPlayRouteSelected && isAudioOnly && AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+        #else
+        false
+        #endif
+    }
+
     init(player: MPVPlayer, systemPlayer: AVPlayer) {
         self.player = player
         _systemPlayer = MPVMainActorResource(wrappedValue: systemPlayer)
@@ -173,6 +189,7 @@ public final class MPVExternalPlaybackController {
     }
 
     nonisolated deinit {
+        equalizerUpdate?.cancel()
         routePreparation?.cancel()
         preparation?.cancel()
         monitoring?.cancel()
@@ -496,6 +513,19 @@ public final class MPVExternalPlaybackController {
               let player, player.isPlaybackReady, !player.state.isTerminal,
               !player.mediaInformation.tracks.isEmpty else { return }
 
+        // AVAudioSession already routes PCM to this speaker. Keep mpv's
+        // clock and filters, including for sources backed by local readers.
+        if canRouteLocalAudio, player.audioEqualizer.requiresProcessing {
+            let play = pendingRoutePlayback == true
+            pendingRoutePlayback = nil
+            if play {
+                player.play()
+            } else {
+                player.pause()
+            }
+            return
+        }
+
         routePreparation = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
 
@@ -519,8 +549,11 @@ public final class MPVExternalPlaybackController {
             finishSeek(throwing: CancellationError())
         }
 
+        equalizerUpdate?.cancel()
         routePreparation?.cancel()
         routePreparation = nil
+        equalizerUpdate = nil
+        player?.externalEqualizerStatus = nil
         pendingRoutePlayback = nil
         if routeRetry != nil, lastError == Self.localStreamingPermissionRequired {
             lastError = nil
@@ -575,6 +608,61 @@ public final class MPVExternalPlaybackController {
         }
 
         refresh()
+    }
+
+    func updateEqualizer(allowHandback: Bool = true) {
+        equalizerUpdate?.cancel()
+        guard controlsPlayback, let player else { return }
+
+        let curve = player.audioEqualizer
+        if isPreparing {
+            player.externalEqualizerStatus = .pending
+            return
+        }
+        if overrideURL != nil || !player.audioTracks.contains(where: \.isSelected) {
+            player.externalEqualizerStatus = curve.requiresProcessing ? .externalUnavailable : curve.initialStatus
+            return
+        }
+        if allowHandback && canRouteLocalAudio && curve.requiresProcessing {
+            returnToLocalPlayback()
+            return
+        }
+        if preparedEqualizer == curve || (!preparedEqualizer.requiresProcessing(sampleRate: equalizerSampleRate)
+            && !curve.requiresProcessing(sampleRate: equalizerSampleRate))
+        {
+            if !curve.requiresProcessing {
+                player.externalEqualizerStatus = curve.initialStatus
+            } else if curve.bands.contains(where: { $0.gain != 0 && $0.frequency >= Double(equalizerSampleRate) / 2 }) {
+                player.externalEqualizerStatus = .limitedBySampleRate
+            } else {
+                player.externalEqualizerStatus = .external
+            }
+            return
+        }
+
+        // A live stream cannot revisit the receiver's current timestamp.
+        guard sourceIsSeekable, MPVMediaPackager.supportsEqualization || preparationPlan?.method == .rendering else {
+            player.externalEqualizerStatus = .externalUnavailable
+            return
+        }
+
+        player.externalEqualizerStatus = .pending
+        // The packager can be many segments ahead. Replace the window once
+        // after a drag, retaining its position, pause state and consent.
+        equalizerUpdate = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, self.isPrepared, let player = self.player else { return }
+
+            let curve = player.audioEqualizer
+            if self.preparedEqualizer.filterChain(sampleRate: self.equalizerSampleRate) == curve
+                .filterChain(sampleRate: self.equalizerSampleRate)
+            {
+                self.preparedEqualizer = curve
+                self.updateEqualizer()
+                return
+            }
+            self.restart(at: .init(time: self.requestedPosition ?? self.currentSourcePosition ?? player.position))
+        }
     }
 
     func updateAudio() {
@@ -1059,6 +1147,7 @@ public final class MPVExternalPlaybackController {
             throw CancellationError()
         }
 
+        player.externalEqualizerStatus = player.audioEqualizer.initialStatus
         let candidate = overrideURL ?? originalURL
         await player.pauseForExternalPlayback()
         try validate(id)
@@ -1108,6 +1197,9 @@ public final class MPVExternalPlaybackController {
         try validate(id)
         isPreparing = false
         isPrepared = true
+        equalizerSampleRate = options.equalizerSampleRate
+        preparedEqualizer = direct ? .init() : options.equalizer
+        updateEqualizer(allowHandback: false)
         requestedPosition = nil
         setPlaying(!desiredPaused)
         try validate(id)
@@ -1315,6 +1407,14 @@ public final class MPVExternalPlaybackController {
         let tracks = player?.mediaInformation.tracks ?? []
         let hasVideo = tracks.contains { $0.type == .video && !$0.isStillImage }
         if !isAlternate {
+            if options.audioIndex != -2, tracks.contains(where: { $0.type == .audio && $0.isSelected }),
+               options.equalizer.requiresProcessing(sampleRate: options.equalizerSampleRate)
+            {
+                if !options.requiresRenderer, !MPVMediaPackager.supportsEqualization {
+                    throw MPVMediaPackager.equalizerUnavailable
+                }
+                return false
+            }
             if Self.requiresTrackPackaging(tracks, options: options) {
                 return false
             }

@@ -37,7 +37,8 @@ typedef struct mpvui_hls_info {
 /* Select tracks by FFmpeg stream index. Use -1 for automatic selection or -2 to disable a track type.
  * A NULL playlist permits probing without creating output. */
 MPV_EXPORT mpvui_hls *mpvui_hls_create(const char *source, const char *playlist, double start_time, int video, int audio);
-/* Set a demuxer or protocol option before preparing the source. */
+/* Set an option before probing the source. The private mpvui-audio-equalizer option accepts a trusted
+ * lavfi chain for 48 kHz PCM and returns 1 on success, distinct from generic input options returning 0. */
 MPV_EXPORT int mpvui_hls_set_option(mpvui_hls *session, const char *key, const char *value);
 /* Inspect selected tracks without opening encoders or creating HLS output. May decode the first keyframe.
  * Returns zero on success. The same session can subsequently be prepared if it has a playlist path. */

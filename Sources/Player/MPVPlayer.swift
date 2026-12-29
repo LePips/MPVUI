@@ -91,6 +91,7 @@ public final class MPVPlayer {
 
     /// Whether plain text subtitles are intercepted for app presentation.
     public private(set) var isTextSubtitleInterceptionEnabled = false
+    var externalEqualizerStatus: MPVAudioEqualizer.Status?
     private var localEqualizerStatus: MPVAudioEqualizer.Status
 
     private var hasPlaybackFrame = false
@@ -137,7 +138,7 @@ public final class MPVPlayer {
 
     /// Effective processing or the limitation of the current playback route.
     public var audioEqualizerStatus: MPVAudioEqualizer.Status {
-        localEqualizerStatus
+        externalEqualizerStatus ?? localEqualizerStatus
     }
 
     /// Whether the platform currently reports a display mode switch.
@@ -613,6 +614,7 @@ public final class MPVPlayer {
             localEqualizerStatus = value.initialStatus
         }
         engine?.setAudioEqualizer(value)
+        storedExternalPlayback?.updateEqualizer()
     }
 
     /// Sets playback volume in mpv's `0...100` range.
