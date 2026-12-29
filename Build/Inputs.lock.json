@@ -1477,6 +1477,14 @@
           "sha256": "bc5db64db0b7543937c0a0551eaced70461ca853f8f03a9b01fc9143bae32a3a"
         },
         {
+          "id": "0052-internal-refresh-seeks",
+          "path": "Build/Patches/mpv/0052-internal-refresh-seeks.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "f698acd177908d9d6ba3070f263bdd65f7da0cde205999531a8eca7ea948b594"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

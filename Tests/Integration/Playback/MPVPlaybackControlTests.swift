@@ -210,6 +210,51 @@ struct MPVPlaybackControlTests {
     }
 
     @Test
+    func `rate changes keep playing and only a timeline seek reports seeking`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused(TestPaths.multitrackMedia)
+
+        let player = fixture.player
+        player.play()
+        try await eventually("playback advances") { player.state == .playing && player.position > .seconds(1.2) }
+
+        // Observe every transition, including a seek that starts and finishes between position samples.
+        let stream = player.makeEventStream()
+        var states: [MPVPlaybackState] = []
+        var completed: MPVSeekResult?
+        let observation = Task {
+            for await event in stream {
+                switch event.change {
+                case let .stateChanged(state): states.append(state)
+                case let .seekCompleted(result): completed = result
+                default: break
+                }
+            }
+        }
+        defer { observation.cancel() }
+
+        for rate in [2.0, 1.0] {
+            let before = player.position
+            player.setPlaybackRate(rate)
+            try await eventually("playback advances at \(rate)x") {
+                player.playbackRate == rate && player.position > before + .milliseconds(300)
+            }
+        }
+        player.pause()
+        try await eventually("pause reaches the event stream") { states.last == .paused }
+        #expect(states == [.paused])
+        #expect(completed == nil)
+
+        states.removeAll()
+        let result = try await player.seekAndWait(to: .seconds(7))
+        try await eventually("requested seek completes") { completed == result }
+        #expect(states.contains(.seeking))
+        #expect(player.isPaused)
+        #expect(abs(result.position.seconds - 7) < 0.1)
+    }
+
+    @Test
     func `speed changes preserve the buffered audio clock`() async throws {
         let session = try NativePlaybackSession(options: ["audio": "auto", "start": "2"])
         defer { session.close() }
@@ -220,7 +265,10 @@ struct MPVPlaybackControlTests {
             while session.consumePlaybackRestart() {}
             let before = try #require(session.property("audio-pts")?.doubleValue)
             try session.command(["set", "speed", "\(rate)"])
-            try await eventually("speed change refills the paused output") { session.consumePlaybackRestart() }
+            try await eventually("speed change refills the paused output") {
+                #expect(session.property("seeking")?.boolValue == false)
+                return session.consumePlaybackRestart()
+            }
             try await eventually("buffered audio retains its paused position") {
                 guard let position = session.property("audio-pts")?.doubleValue else { return false }
 
@@ -247,7 +295,10 @@ struct MPVPlaybackControlTests {
             while session.consumePlaybackRestart() {}
             let before = try #require(session.property("time-pos")?.doubleValue)
             try session.command(["set", "speed", "\(rate)"])
-            try await eventually("speed change refills the playing output") { session.consumePlaybackRestart() }
+            try await eventually("speed change refills the playing output") {
+                #expect(session.property("seeking")?.boolValue == false)
+                return session.consumePlaybackRestart()
+            }
             try await eventually("changed speed restarts synchronized playback", timeout: .seconds(1)) {
                 session.property("time-pos")?.doubleValue ?? 0 > before
                     && session.property("seeking")?.boolValue == false

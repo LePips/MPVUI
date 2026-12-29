@@ -1,0 +1,64 @@
+Subject: [PATCH] Keep internal refresh seeks out of client seeking state
+
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -1555,7 +1555,8 @@
+     MPContext *mpctx = ctx;
+     if (!mpctx->playback_initialized)
+         return M_PROPERTY_UNAVAILABLE;
+-    return m_property_bool_ro(action, arg, !mpctx->restart_complete);
++    bool refresh = mpctx->current_seek.flags & MPSEEK_FLAG_REFRESH;
++    return m_property_bool_ro(action, arg, !mpctx->restart_complete && !refresh);
+ }
+ 
+ static int mp_property_playback_abort(void *ctx, struct m_property *prop,
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -83,6 +83,7 @@
+ enum seek_flags {
+     MPSEEK_FLAG_DELAY = 1 << 0, // give player chance to coalesce multiple seeks
+     MPSEEK_FLAG_NOFLUSH = 1 << 1, // keeping remaining data for seamless loops
++    MPSEEK_FLAG_REFRESH = 1 << 2, // rebuild output at the current position
+ };
+ 
+ struct seek_params {
+diff --git a/player/misc.c b/player/misc.c
+--- a/player/misc.c
++++ b/player/misc.c
+@@ -171,7 +171,9 @@
+         mp_wakeup_core(mpctx);
+         return;
+     }
+-    queue_seek(mpctx, MPSEEK_ABSOLUTE, get_current_time(mpctx), min_prec, 0);
++    // Only a new refill is internal. A queued or repeated seek keeps its origin.
++    queue_seek(mpctx, MPSEEK_ABSOLUTE, get_current_time(mpctx), min_prec,
++               MPSEEK_FLAG_REFRESH);
+ }
+ 
+ void update_content_type(struct MPContext *mpctx, struct track *track)
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -442,7 +442,10 @@
+     mpctx->start_timestamp = mp_time_sec();
+     mp_wakeup_core(mpctx);
+ 
+-    mp_notify(mpctx, MPV_EVENT_SEEK, NULL);
++    // Refreshes still invalidate core-idle and eof-reached, and complete
++    // with a normal playback restart, without announcing a timeline change.
++    mp_notify(mpctx, (seek.flags & MPSEEK_FLAG_REFRESH) ? MP_EVENT_CORE_IDLE
++                                                        : MPV_EVENT_SEEK, NULL);
+     mp_notify(mpctx, MPV_EVENT_TICK, NULL);
+ 
+     update_ab_loop_clip(mpctx);
+@@ -461,6 +464,8 @@
+ 
+     switch (type) {
+     case MPSEEK_RELATIVE:
++        // A relative command can merge into an already queued absolute refill.
++        seek->flags &= ~MPSEEK_FLAG_REFRESH;
+         seek->flags |= flags;
+         if (seek->type == MPSEEK_FACTOR)
+             return;  // Well... not common enough to bother doing better
