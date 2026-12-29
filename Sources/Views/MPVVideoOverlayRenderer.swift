@@ -16,6 +16,7 @@ final class MPVVideoOverlayRenderer {
     @MPVMainActorResource
     private var observation: AnyCancellable?
     private var renderTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
     private var isDirty = false
     private var isInvalidated = false
     private var contentNeedsUpdate = true
@@ -49,6 +50,7 @@ final class MPVVideoOverlayRenderer {
 
     nonisolated deinit {
         renderTask?.cancel()
+        retryTask?.cancel()
         performMainActorCleanup { [_observation, _renderer, _content] in
             _observation.release()
             _renderer.release()
@@ -112,6 +114,7 @@ final class MPVVideoOverlayRenderer {
         isInvalidated = true
         observation = nil
         renderTask?.cancel()
+        retryTask?.cancel()
         renderTask = nil
     }
 
@@ -139,6 +142,8 @@ final class MPVVideoOverlayRenderer {
             return
         }
 
+        retryTask?.cancel()
+        retryTask = nil
         isDirty = true
         guard renderTask == nil else {
             return
@@ -178,8 +183,19 @@ final class MPVVideoOverlayRenderer {
                     return
                 }
 
-                self
-                    .availabilityChanged(bitmap != nil && accepted)
+                let available = bitmap != nil && accepted
+                self.availabilityChanged(available)
+
+                // The VO may be between items, temporarily out of buffers, or
+                // waiting for geometry. A static overlay has no future change
+                // notification to trigger another attempt.
+                if !available, !self.isDirty, !self.isInvalidated {
+                    self.retryTask = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                        self?.retryTask = nil
+                        self?.setNeedsRender()
+                    }
+                }
 
                 // Bound rapidly changing overlays to 30 updates/sec. Video is
                 // still scheduled independently at its original frame rate.

@@ -10,13 +10,21 @@ struct MPVVideoFeatureCapabilitiesTests {
     func `native DV blocks frame modification but preserves inline UI`() {
         let capabilities = resolve(.sampleBuffer, profile: 5)
 
-        for feature in [MPVVideoFeature.nativeSubtitles, .bakedOverlays, .zoomAndPan, .pictureInPictureSubtitles] {
+        for feature in [MPVVideoFeature.nativeSubtitles, .bakedOverlays, .zoomAndPan] {
             #expect(capabilities[feature].availability == .unavailable)
             #expect(capabilities[feature].restriction == .nativeDolbyVisionPreservesRPU)
         }
 
         #expect(capabilities.inlineOverlays.availability == .available)
         #expect(capabilities[.inlineSubtitles].availability == .available)
+    }
+
+    @Test(arguments: [5, 7, 8])
+    func `Dolby Vision PiP manages subtitles independently of direct frame modification`(profile: Int) {
+        let capabilities = resolve(.sampleBuffer, profile: profile)
+        #expect(capabilities.pictureInPictureSubtitles.availability == .available)
+        #expect(capabilities.requestResult(for: [.pictureInPictureSubtitles, .inlineSubtitles]).outcome == .available)
+        #expect(capabilities.requestResult(for: [.nativeSubtitles, .bakedOverlays]).outcome == .unavailable)
     }
 
     @Test
@@ -29,6 +37,7 @@ struct MPVVideoFeatureCapabilitiesTests {
             supportsPictureInPicture: true
         )
 
+        #expect(capabilities.pictureInPictureSubtitles.availability == .available)
         #expect(capabilities.bakedOverlays.restriction == .nativeDolbyVisionPreservesRPU)
     }
 

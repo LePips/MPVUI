@@ -1469,6 +1469,14 @@
           "sha256": "df9635814809233a286bbcf7f51213bbec14d573805970a31dcaec0fbf6f24a9"
         },
         {
+          "id": "0051-avfoundation-pip-subtitles",
+          "path": "Build/Patches/mpv/0051-avfoundation-pip-subtitles.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "bc5db64db0b7543937c0a0551eaced70461ca853f8f03a9b01fc9143bae32a3a"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

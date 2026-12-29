@@ -102,6 +102,25 @@ struct MPVVideoOverlayTests {
 
     @Test
     @MainActor
+    func `a rejected static overlay returns without a content change`() async throws {
+        var attempts = 0
+        var availability: [Bool] = []
+        let renderer = MPVVideoOverlayRenderer(
+            content: AnyView(Color.green),
+            submit: { bitmap in
+                attempts += 1
+                return attempts > 1 && bitmap != nil
+            },
+            availabilityChanged: { availability.append($0) }
+        )
+        defer { renderer.invalidate() }
+        renderer.updateSize(CGSize(width: 16, height: 16))
+        try await eventually("a transient failure is retried") { availability == [false, true] }
+        #expect(attempts == 2)
+    }
+
+    @Test
+    @MainActor
     func `updates during submission coalesce to the latest content and geometry`() async throws {
         let (answers, continuation) = AsyncStream<Bool>.makeStream()
         defer { continuation.finish() }

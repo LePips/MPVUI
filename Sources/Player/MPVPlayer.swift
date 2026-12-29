@@ -771,6 +771,8 @@ public final class MPVPlayer {
     }
 
     /// Enables or disables plain text interception. ASS and bitmap subtitles still use mpv.
+    /// The app controls presentation of intercepted text inline and in Picture in Picture,
+    /// even when it provides no video overlay.
     /// Enable before loading to avoid briefly displaying native text.
     /// Disabling clears the current subtitle presentation without finishing its streams.
     public func setTextSubtitleInterceptionEnabled(_ enabled: Bool) {
@@ -837,7 +839,7 @@ public final class MPVPlayer {
     /// overlays. The player reevaluates requests made before metadata arrives
     /// once it identifies the item. Requests apply only to the current item.
     ///
-    /// - Note: Native Dolby Vision does not support baked subtitles, overlays, or geometry changes.
+    /// - Note: Native Dolby Vision keeps original frames intact. Picture in Picture manages composition separately.
     /// Unavailable features never switch the renderer or reload the item.
     @discardableResult
     public func requestVideoFeatures(_ features: Set<MPVVideoFeature>) -> MPVVideoFeatureRequestResult {
@@ -1175,8 +1177,8 @@ extension MPVPlayer {
         }
     }
 
-    func setNativePictureInPictureComposition(_ enabled: Bool) async -> Bool {
-        await engine?.setNativePictureInPictureComposition(enabled) ?? false
+    func setNativePictureInPictureComposition(_ enabled: Bool) {
+        engine?.setNativePictureInPictureComposition(enabled)
     }
 
     func seekForPictureInPicture(to time: Duration) async -> Bool {

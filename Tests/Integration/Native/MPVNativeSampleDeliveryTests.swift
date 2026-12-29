@@ -38,8 +38,80 @@ struct MPVNativeSampleDeliveryTests {
         #expect(diagnostics.firstVideoEnqueueSeconds != nil)
         #expect((diagnostics.nativeOutputStatistics?.enqueuedSamples ?? 0) > 0)
         #expect(session.snapshot.mediaInformation.tracks.contains { $0.type == .subtitle && $0.isSelected })
-        #expect(await session.setNativePictureInPictureComposition(true) == false)
-        #expect(await session.setNativePictureInPictureComposition(false))
+        session.setNativePictureInPictureComposition(true)
+        try await eventually("a reshaped Profile 5 PiP sample is enqueued") {
+            session.queue.sync {
+                session.getInt64("avfoundation-video-statistics/pip-presentation")
+                    == MPVPlaybackDiagnostics.PictureInPicturePresentation.convertedHDR.rawValue
+            }
+        }
+        session.queue.sync { session.refreshPlaybackDiagnostics() }
+        #expect(session.snapshot.diagnostics.nativeOutputStatistics?.pictureInPicturePresentation == .convertedHDR)
+        session.setNativePictureInPictureComposition(false)
+        try await eventually("inline Dolby Vision is restored") {
+            session.queue.sync {
+                session.getInt64("avfoundation-video-statistics/osd-mode") == 1
+                    && session.getInt64("avfoundation-video-statistics/pip-presentation") == nil
+            }
+        }
+    }
+
+    @Test(.enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC)))
+    func `interception alone preserves original Dolby Vision samples in PiP`() async throws {
+        let session = makeSession(composite: false)
+        defer { session.shutdownSynchronously() }
+        session.setTextSubtitleInterceptionEnabled(true)
+        try session.load(TestPaths.testMedia("dolby-vision-p5.mp4"), playAutomatically: false, startTime: .seconds(1.25), generation: 1)
+        try await eventually("native Profile 5 playback") {
+            session.snapshot.isPlaybackReady && session.snapshot.dolbyVision.nativeValidation == .validated
+        }
+        _ = try await session.loadExternalTrack(.init(url: TestPaths.testMedia("baseline.en.srt"), type: .subtitle))
+        try await eventually("intercepted text is available") { session.queue.sync { !session.lastTextSubtitleSnapshot.isEmpty } }
+
+        func presentation() -> MPVPlaybackDiagnostics.PictureInPicturePresentation? {
+            session.queue.sync {
+                session.getInt64("avfoundation-video-statistics/pip-presentation")
+                    .flatMap(MPVPlaybackDiagnostics.PictureInPicturePresentation.init(rawValue:))
+            }
+        }
+
+        session.setNativePictureInPictureComposition(true)
+        try await eventually("no conversion for intercepted text") { presentation() == .original }
+        let overlay = MPVVideoOverlayBitmap(width: 2, height: 2, bytes: Data(repeating: 255, count: 16))
+        try #require(await session.setPictureInPictureOverlay(overlay))
+        try await eventually("the client overlay requests color conversion") { presentation() == .convertedHDR }
+        try #require(await session.setPictureInPictureOverlay(nil))
+        try await eventually("removing artwork restores Dolby Vision despite the selected text track") {
+            presentation() == .original
+        }
+        #expect(session.queue.sync { !session.lastTextSubtitleSnapshot.isEmpty })
+    }
+
+    @Test(arguments: ["color-hdr10.mkv", "color-hdr10plus-scenes.mkv", "color-hlg.mkv"])
+    func `PiP retains HDR and suppresses invalidated scene data`(_ name: String) async throws {
+        let session = makeSession(composite: false)
+        defer { session.shutdownSynchronously() }
+        session.setNativePictureInPictureComposition(true)
+        try session.load(TestPaths.testMedia(name), playAutomatically: false, startTime: .seconds(1), generation: 1)
+        try await eventually("video starts without a subtitle") {
+            session.queue.sync { session.getInt64("avfoundation-video-statistics/pip-presentation") == 1 }
+        }
+        _ = try await session.loadExternalTrack(.init(url: TestPaths.testMedia("text-subtitles-ass.ass"), type: .subtitle))
+        let dynamic = name.contains("plus")
+        try await eventually("a subtitle is included in the HDR sample") {
+            session.queue.sync {
+                session.getInt64("avfoundation-video-statistics/pip-presentation") == (dynamic ? 3 : 2)
+            }
+        }
+        session.queue.sync { session.refreshPlaybackDiagnostics() }
+        #expect(session.snapshot.diagnostics.nativeOutputStatistics?.hdr10PlusDelivery == (dynamic ? .pixelsTransformed : .absent))
+        session.setNativePictureInPictureComposition(false)
+        try await eventually("inline metadata returns") {
+            session.queue.sync {
+                session.getInt64("avfoundation-video-statistics/osd-mode") == 1 &&
+                    session.getInt64("avfoundation-video-statistics/hdr10plus-state") == (dynamic ? 1 : 0)
+            }
+        }
     }
 
     @Test

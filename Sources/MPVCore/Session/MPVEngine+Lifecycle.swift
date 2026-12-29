@@ -111,6 +111,12 @@ package extension MPVSession {
                 }
             }
 
+            // A replacement handle inherits an active PiP presentation.
+            // Failure to set this optional route must never fail playback.
+            if nativePiPCompositionEnabled {
+                _ = mpv_set_option_string(newHandle, "avfoundation-pip-active", "yes")
+            }
+
             if isTextSubtitleInterceptionEnabled {
                 try setInitialOption("sub-text-intercept", value: "yes")
             }

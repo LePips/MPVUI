@@ -92,6 +92,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "path": str(output / "TestHost-Info.plist"),
                     "properties": {
                         "CADisableMinimumFrameDurationOnPhone": True,
+                        **({"UIBackgroundModes": ["audio"]} if not television else {}),
                         "NSLocalNetworkUsageDescription": "Connect to a local media server for playback regression tests.",
                         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
                     },
@@ -144,6 +145,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "targets": ["MPVUITests"],
                     "parallelizable": False,
                     "environmentVariables": {
+                        "MPVUI_RUN_IOS_PIP_SYSTEM_TESTS": os.environ.get("MPVUI_RUN_IOS_PIP_SYSTEM_TESTS", "0"),
                         "MPVUI_RUN_NATIVE_AUDIO_TESTS": os.environ.get("MPVUI_RUN_NATIVE_AUDIO_TESTS", "0"),
                         "MPVUI_RUN_DOLBY_UNDERRUN_TESTS": os.environ.get("MPVUI_RUN_DOLBY_UNDERRUN_TESTS", "0"),
                         "MPVUI_RUN_HDMI_SYNC_TESTS": os.environ.get("MPVUI_RUN_HDMI_SYNC_TESTS", "0"),

@@ -102,6 +102,20 @@ struct PlayerInspector: View {
             .prefix(3))
     }
 
+    private var pipPresentation: String? {
+        switch diagnostics.nativeOutputStatistics?.pictureInPicturePresentation {
+        case .original: "Original video"
+        case .composited: "Original color space with overlays"
+        case .hdr10BaseLayer: "HDR10 base layer"
+        case .hlgBaseLayer: "HLG base layer"
+        case .convertedHDR: "Dolby Vision converted to HDR"
+        case .toneMappedSDR: "Tone-mapped SDR"
+        case .videoOnly: "Video only · overlay unavailable"
+        case .regeneratedDolbyVision: "Dolby Vision with regenerated metadata"
+        case nil: nil
+        }
+    }
+
     private var hdr10PlusDelivery: String {
         switch diagnostics.nativeOutputStatistics?.hdr10PlusDelivery {
         case .attached: "Attached"
@@ -562,6 +576,9 @@ struct PlayerInspector: View {
                 InspectorRow("Native Samples Submitted", value: count(diagnostics.nativeOutputStatistics?.enqueuedSamples))
                 InspectorRow("Inline Overlay Samples", value: count(diagnostics.nativeOutputStatistics?.inlineOverlaySamples))
                 InspectorRow("HDR10+ Sample Metadata", value: hdr10PlusDelivery)
+                if let pipPresentation {
+                    InspectorRow("PiP Presentation", value: pipPresentation)
+                }
 
                 InspectorRow(
                     "Last Sample Build",
@@ -688,7 +705,7 @@ struct PlayerInspector: View {
         case .bakedOverlays: "Baked Video Overlays"
         case .zoomAndPan: "Zoom / Pan"
         case .inlineOverlays: "Inline App Overlays"
-        case .pictureInPictureSubtitles: "PiP App Subtitles"
+        case .pictureInPictureSubtitles: "PiP Subtitles and Overlays"
         }
     }
 

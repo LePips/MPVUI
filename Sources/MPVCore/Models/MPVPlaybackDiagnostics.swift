@@ -94,6 +94,28 @@ public struct MPVPlaybackDiagnostics: Equatable, Sendable {
         case unavailable = 4
     }
 
+    /// Presentation of the most recent sample submitted during Picture in Picture.
+    /// This reports the output of the compositor, independent of display capabilities.
+    public enum PictureInPicturePresentation: Int64, Equatable, Sendable {
+
+        /// Unmodified video with no artwork requested.
+        case original = 1
+        /// Artwork composed in the original SDR or HDR color space.
+        case composited = 2
+        /// A PQ base layer without the original dynamic metadata.
+        case hdr10BaseLayer = 3
+        /// An HLG base layer without the original dynamic metadata.
+        case hlgBaseLayer = 4
+        /// Dolby Vision reshaped and converted to BT.2020 PQ.
+        case convertedHDR = 5
+        /// Tone-mapped BT.709 video with artwork.
+        case toneMappedSDR = 6
+        /// Composition failed for this sample. The original video was submitted.
+        case videoOnly = 7
+        /// A compatible base layer with newly generated Dolby Vision metadata.
+        case regeneratedDolbyVision = 8
+    }
+
     /// Native sample-buffer output counters and build timings.
     public struct NativeOutputStatistics: Equatable, Sendable {
 
@@ -103,6 +125,8 @@ public struct MPVPlaybackDiagnostics: Equatable, Sendable {
         public var inlineOverlaySamples: Int64?
         /// Dynamic metadata delivery on the last submitted video sample.
         public var hdr10PlusDelivery: HDR10PlusDelivery?
+        /// The last enqueued PiP presentation, or `nil` for inline or unreported output.
+        public var pictureInPicturePresentation: PictureInPicturePresentation?
         /// Pixel-buffer copies for native output uploads, composition, and geometry changes.
         /// Excludes copies within the decoder, Core Image, or GPU, and copies
         /// made by the compositor or for presentation.

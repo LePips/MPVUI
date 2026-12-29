@@ -82,14 +82,13 @@ struct MPVNativeSubtitleLayerTests {
         #expect(subtitle.visible < subtitle.width * subtitle.height)
         #expect(try luma(video) == original)
 
-        // Acknowledgment requires a frame from the new route, including when
-        // playback is paused. AVKit only consumes the video layer's samples.
-        try #require(await player.setNativePictureInPictureComposition(true))
+        // AVKit only consumes the video layer. A paused source must redraw.
+        player.setNativePictureInPictureComposition(true)
         try await eventually("PiP source contains subtitle pixels") { (try? luma(video)).map { $0 != original } ?? false }
         // Removal is asynchronous even after the new video sample is enqueued.
         try await eventually("composited mode retires separate subtitle pixels") { subtitleIsClear(overlay) }
 
-        try #require(await player.setNativePictureInPictureComposition(false))
+        player.setNativePictureInPictureComposition(false)
         try await eventually("inline source restored without baked pixels") {
             (try? luma(video)) == original && ((try? alpha(overlay).visible) ?? 0) > 0
         }
@@ -205,13 +204,14 @@ struct MPVNativeSubtitleLayerTests {
     @Test(
         .disabled(if: subtitleLayerReadbackUnavailable, "Displayed subtitle pixels require macOS or a physical Apple device."),
         .enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC), "Requires a hardware Dolby Vision HEVC decoder."),
-        arguments: ["srt", "ass", "sup"]
+        arguments: ["srt", "ass", "sup"],
+        ["p5", "p81", "p84", "p7"]
     )
-    func `refused Dolby Vision PiP restores inline subtitles without modifying pixels`(format: String) async throws {
+    func `Dolby Vision PiP composites subtitles and restores the original paused frame`(format: String, profile: String) async throws {
         let fixture = PlaybackFixture(configuration: .init(
             additionalOptions: ["ao": "null", "osd-level": "0"],
             automaticallyPlays: false,
-            dolbyVisionPolicy: .strict,
+            dolbyVisionPolicy: profile == "p7" ? .profile7Compatibility : .strict,
             hardwareDecoding: .videoToolbox,
             videoOutput: .sampleBuffer
         ))
@@ -229,7 +229,7 @@ struct MPVNativeSubtitleLayerTests {
                 try? FileManager.default.removeItem(at: subtitle)
             }
         }
-        try await fixture.loadPaused(TestPaths.testMedia("dolby-vision-p5.mp4"), at: .seconds(1.25))
+        try await fixture.loadPaused(TestPaths.testMedia("dolby-vision-\(profile).mp4"), at: .seconds(1.25))
         let player = fixture.player
         let video = player.sampleBufferDisplayLayer
         let overlay = player.sampleBufferOSDLayer
@@ -243,12 +243,150 @@ struct MPVNativeSubtitleLayerTests {
         try await eventually("Dolby Vision inline subtitle") { ((try? alpha(overlay).visible) ?? 0) > 0 }
         #expect(try dolbyVisionPixels(video) == original)
 
-        // RPU metadata requires the source planes to remain untouched. A
-        // rejected composition request must roll back before returning false.
-        #expect(await player.setNativePictureInPictureComposition(true) == false)
-        try await eventually("failed PiP restores inline subtitle layer") { ((try? alpha(overlay).visible) ?? 0) > 0 }
-        #expect(try dolbyVisionPixels(video) == original)
+        let selected = player.selectedSubtitle()?.id
+        let before = await player.lifecycleDiagnostics()
+        let expectedTransfer = profile == "p84" ? kCVImageBufferTransferFunction_ITU_R_2100_HLG :
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+        for _ in 0 ..< 2 {
+            player.setNativePictureInPictureComposition(true)
+            try await eventually("PiP contains a new 10-bit HDR sample") {
+                guard let buffer = video.sampleBufferRenderer.displayedPixelBuffer(),
+                      let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil),
+                      CFEqual(transfer, expectedTransfer),
+                      CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                      self.subtitleIsClear(overlay),
+                      (try? self.luma(video)) != original[1]
+                else { return false }
+
+                let rpu = CVBufferCopyAttachment(buffer, "DolbyVisionRPUData" as CFString, nil) as? Data
+                return rpu == nil || (profile == "p84" && rpu != original[0])
+            }
+            let composited = try luma(video)
+            player.setSubtitlesVisible(false)
+            try await eventually("hiding the cue removes its pixels") {
+                (try? self.luma(video)).map { $0 != composited } == true
+            }
+            player.setSubtitlesVisible(true)
+            try await eventually("restoring the cue restores its pixels") { (try? self.luma(video)) == composited }
+            player.setNativePictureInPictureComposition(false)
+            try await eventually("the untouched frame and separate subtitle return") {
+                (try? self.dolbyVisionPixels(video)) == original && ((try? self.alpha(overlay).visible) ?? 0) > 0
+            }
+        }
+        #expect(player.selectedSubtitle()?.id == selected)
+        #expect(await player.lifecycleDiagnostics().loadCommands == before.loadCommands)
+        #expect(abs(player.position.seconds - 1.25) < 0.1)
         #expect(player.isPaused)
+        #expect(player.lastError == nil)
+    }
+
+    @Test(
+        .disabled(if: subtitleLayerReadbackUnavailable, "Requires displayed video pixels."),
+        arguments: MPVSubtitleRole.allCases
+    )
+    func `intercepted PiP text stays client owned with and without an overlay`(role: MPVSubtitleRole) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null", "sid": "no", "sub-auto": "no", "osd-level": "0"],
+            automaticallyPlays: false,
+            hardwareDecoding: .disabled,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        let video = player.sampleBufferDisplayLayer
+        player.setTextSubtitleInterceptionEnabled(true)
+        var latest = TextSubtitleSnapshot()
+        let stream = player.makeTextSubtitleStream()
+        let observation = Task { @MainActor in
+            for await snapshot in stream {
+                latest = snapshot
+            }
+        }
+        defer { observation.cancel() }
+
+        try await fixture.loadPaused(TestPaths.testMedia("subtitles.mkv"))
+        try await eventually("uncomposited frame") { (try? luma(video)) != nil }
+        let original = try luma(video)
+        let styled = try #require(player.subtitleTracks.first { $0.codec == "ass" })
+        let bitmap = try #require(player.subtitleTracks.first { $0.codec == "dvd_subtitle" })
+        let text = try TestPaths.testMedia("baseline.en.srt")
+
+        // A visible ASS cue confirms that the native PiP redraw completed
+        // before we measure the overlay in video coordinates.
+        player.selectSubtitle(styled.id)
+        player.setNativePictureInPictureComposition(true)
+        try await eventually("styled subtitles render during text interception") {
+            (try? luma(video)).map { $0 != original } == true
+        }
+        player.selectSubtitle(nil)
+        try await eventually("clearing ASS restores the source") { (try? luma(video)) == original }
+
+        // Capture a reference with just an unrelated badge. Most of the
+        // frame is transparent so an unwanted native caption remains visible.
+        var storage = Data()
+        let badge = try #require(MPVVideoOverlayBitmap(size: CGSize(width: 36, height: 64), scale: 1, storage: &storage) { context in
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 30, width: 4, height: 4))
+        })
+        try #require(await player.setPictureInPictureOverlay(badge))
+        try await eventually("the badge changes the frame") {
+            (try? luma(video)).map { $0 != original } == true
+        }
+        let badgeOnly = try luma(video)
+        try #require(await player.setPictureInPictureOverlay(nil))
+        try await eventually("removing the badge restores the source") { (try? luma(video)) == original }
+
+        player.loadExternalSubtitle(text, selecting: role)
+        try await eventually("the client receives the intercepted cue") {
+            player.selectedSubtitle(for: role) != nil && latest.regions.first?.role == role && !latest.text.isEmpty
+        }
+        let track = try #require(player.selectedSubtitle(for: role)?.id)
+        player.setPlaybackRate(1.25)
+        player.setSubtitleDelay(.milliseconds(100), for: role)
+        player.seek(to: .seconds(1.25))
+        try await eventually("the seek leaves intercepted text off the PiP frame") {
+            abs(player.position.seconds - 1.25) < 0.1 && !latest.isEmpty && (try? luma(video)) == original
+        }
+        try #require(await player.setPictureInPictureOverlay(badge))
+        try await eventually("only the badge is drawn over the video") { (try? luma(video)) == badgeOnly }
+        try #require(await player.setPictureInPictureOverlay(nil))
+        try await eventually("removing the overlay does not enable native text") {
+            !latest.isEmpty && (try? luma(video)) == original
+        }
+
+        player.selectSubtitle(bitmap.id, for: role.other)
+        try await eventually("a native bitmap still draws alongside intercepted text") {
+            player.selectedSubtitle(for: role.other)?.id == bitmap.id && !latest.isEmpty &&
+                (try? luma(video)).map { $0 != original } == true
+        }
+        player.selectSubtitle(nil, for: role.other)
+        try await eventually("clearing the bitmap leaves the source pixels intact") {
+            player.selectedSubtitle(for: role.other) == nil && (try? luma(video)) == original
+        }
+        #expect(player.selectedSubtitle(for: role)?.id == track)
+        #expect(player.isPaused && player.playbackRate == 1.25)
+
+        try await fixture.loadPaused(TestPaths.baselineMedia, at: .zero)
+        try await eventually("the replacement video has reached the display layer") {
+            player.subtitleTracks.isEmpty && latest.isEmpty && (try? luma(video)).map { $0 != original } == true
+        }
+        let clean = try luma(video)
+        player.loadExternalSubtitle(text, selecting: role)
+        try await eventually("the replacement item sends the cue to the client") { latest.regions.first?.role == role }
+        #expect(try luma(video) == clean)
+        player.setTextSubtitleInterceptionEnabled(false)
+        try await eventually("disabling interception allows mpv to draw the cue") {
+            (try? luma(video)).map { $0 != clean } == true
+        }
+        player.setTextSubtitleInterceptionEnabled(true)
+        try await eventually("enabling interception removes native text while paused") {
+            !latest.isEmpty && (try? luma(video)) == clean
+        }
+        player.setNativePictureInPictureComposition(false)
+        try await eventually("inline playback remains free of intercepted text") {
+            (try? luma(video)) == clean && subtitleIsClear(player.sampleBufferOSDLayer)
+        }
+        #expect(await player.textSubtitleInterceptionForTesting() == true)
         #expect(player.lastError == nil)
     }
 
@@ -316,7 +454,9 @@ struct MPVNativeSubtitleLayerTests {
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { throw ReadbackError.unavailable }
 
-        let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let tenBit = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0) * (tenBit ? 2 : 1)
         let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         var result = Data()

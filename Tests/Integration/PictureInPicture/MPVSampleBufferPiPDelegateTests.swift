@@ -52,6 +52,40 @@ struct MPVSampleBufferPiPDelegateTests {
     }
 
     @Test
+    func `automatic PiP stays armed through subtitle changes and an unavailable renderer`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let layer = player.sampleBufferDisplayLayer
+        let helper = makeHelper(player: player, layer: layer) { player.setNativePictureInPictureComposition($0) }
+        defer { helper.invalidate() }
+        guard helper.snapshot.isSupported else { return }
+
+        // No live VO, media, or composition acknowledgment is required.
+        helper.allowsAutomaticStartFromInline = true
+        #expect(helper.allowsAutomaticStartFromInline)
+        try await fixture.loadPaused(TestPaths.testMedia("subtitles.mkv"))
+        let platform = platformController(helper, layer: layer)
+        helper.refreshPlaybackState()
+        #expect(helper.allowsAutomaticStartFromInline)
+        helper.pictureInPictureControllerWillStartPictureInPicture(platform)
+        helper.pictureInPictureControllerDidStartPictureInPicture(platform)
+        let track = try #require(player.subtitleTracks.first { $0.codec == "dvd_subtitle" })
+        player.selectSubtitle(track.id)
+        try await eventually("bitmap selected during automatic PiP") { player.selectedSubtitle()?.id == track.id }
+        helper.refreshPlaybackState()
+        #expect(helper.snapshot.isActive && !helper.snapshot.isStopping)
+        #expect(helper.allowsAutomaticStartFromInline && helper.snapshot.lastError == nil)
+        player.selectSubtitle(nil)
+        try await eventually("bitmap disabled during automatic PiP") { player.selectedSubtitle() == nil }
+        helper.refreshPlaybackState()
+        #expect(helper.snapshot.isActive && helper.allowsAutomaticStartFromInline)
+        helper.pictureInPictureControllerDidStopPictureInPicture(platform)
+        #expect(!helper.snapshot.isActive && helper.allowsAutomaticStartFromInline)
+        #expect(helper.snapshot.lastError == nil)
+    }
+
+    @Test
     func `AVKit playback delegates reflect the native timeline and apply transport requests`() async throws {
         let fixture = PlaybackFixture()
         defer { fixture.close() }

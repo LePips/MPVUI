@@ -24,6 +24,9 @@ package enum MPVPlaybackDiagnosticsParser {
             enqueuedSamples: nonnegative(map["enqueue-count"]?.integerValue),
             inlineOverlaySamples: nonnegative(map["inline-osd-count"]?.integerValue),
             hdr10PlusDelivery: map["hdr10plus-state"]?.integerValue.flatMap(MPVPlaybackDiagnostics.HDR10PlusDelivery.init(rawValue:)),
+            pictureInPicturePresentation: map["pip-presentation"]?.integerValue.flatMap(
+                MPVPlaybackDiagnostics.PictureInPicturePresentation.init(rawValue:)
+            ),
             pixelBufferCopies: nonnegative(map["pixel-buffer-copies"]?.integerValue),
             sampleBuildCount: nonnegative(map["sample-build-count"]?.integerValue),
             lastSampleBuildNanoseconds: nonnegative(map["last-sample-build-ns"]?.integerValue),

@@ -1,0 +1,1203 @@
+diff --git a/player/command.c b/player/command.c
+index 1de7605..a6c6520 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -453,6 +453,8 @@ static int mp_property_native_video_statistics(void *ctx, struct m_property *pro
+         return M_PROPERTY_UNAVAILABLE;
+     struct m_sub_property props[] = {
+         {"osd-mode", SUB_PROP_INT(stats.osd_mode)},
++        {"pip-presentation", SUB_PROP_INT(stats.pip_presentation),
++            .unavailable = !stats.pip_presentation},
+         {"hdr10plus-state", SUB_PROP_INT(stats.hdr10plus_state),
+             .unavailable = !stats.enqueue_count},
+         {"first-enqueue-ns", SUB_PROP_INT64(stats.first_enqueue_ns),
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+index 22cede0..ca064b3 100644
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -592,6 +592,15 @@ void sub_set_play_dir(struct dec_sub *sub, int dir)
+     mp_mutex_unlock(&sub->lock);
+ }
+ 
++bool sub_is_intercepted(struct dec_sub *sub)
++{
++    mp_mutex_lock(&sub->lock);
++    struct sd *sd = sub->sd;
++    bool ret = sd->driver->is_intercepted && sd->driver->is_intercepted(sd);
++    mp_mutex_unlock(&sub->lock);
++    return ret;
++}
++
+ bool sub_is_primary_visible(struct dec_sub *sub)
+ {
+     mp_mutex_lock(&sub->lock);
+diff --git a/sub/dec_sub.h b/sub/dec_sub.h
+index 9b7875a..f0ff793 100644
+--- a/sub/dec_sub.h
++++ b/sub/dec_sub.h
+@@ -73,6 +73,7 @@ void sub_reset(struct dec_sub *sub);
+ void sub_select(struct dec_sub *sub, bool selected);
+ void sub_set_recorder_sink(struct dec_sub *sub, struct mp_recorder_sink *sink);
+ void sub_set_play_dir(struct dec_sub *sub, int dir);
++bool sub_is_intercepted(struct dec_sub *sub);
+ bool sub_is_primary_visible(struct dec_sub *sub);
+ bool sub_is_secondary_visible(struct dec_sub *sub);
+ 
+diff --git a/sub/osd.c b/sub/osd.c
+index 2788897..89250cb 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -398,6 +398,12 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+ 
+         stats_time_end(osd->stats, stat_type_render);
+ 
++        // Keep the PiP color route stable between native cues. Intercepted
++        // text belongs to the client, even when it supplies no artwork.
++        if ((draw_flags & OSD_DRAW_PIP) && obj->is_sub && obj->sub &&
++            !sub_is_intercepted(obj->sub))
++            list->has_subtitle_track = true;
++
+         if (imgs && imgs->num_parts > 0) {
+             if (formats[imgs->format]) {
+                 talloc_steal(list, imgs);
+diff --git a/sub/osd.h b/sub/osd.h
+index 8bb6b90..f2bf24f 100644
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -87,6 +87,9 @@ struct sub_bitmap_list {
+     // always within these bounds, while SUBBITMAP_BGRA is not necessarily.
+     int w, h;
+ 
++    // Retain the PiP color route across gaps between subtitle cues.
++    bool has_subtitle_track;
++
+     // Sorted by sub_bitmaps.render_index. Unused parts are not in the array,
+     // and you cannot index items[] with render_index.
+     struct sub_bitmaps **items;
+@@ -206,6 +209,7 @@ enum mp_osd_draw_flags {
+     OSD_DRAW_SUB_FILTER = (1 << 0),
+     OSD_DRAW_SUB_ONLY   = (1 << 1),
+     OSD_DRAW_OSD_ONLY   = (1 << 2),
++    OSD_DRAW_PIP        = (1 << 3),
+ };
+ 
+ void osd_draw(struct osd_state *osd, struct mp_osd_res res,
+diff --git a/sub/sd.h b/sub/sd.h
+index 2029df1..0860dbf 100644
+--- a/sub/sd.h
++++ b/sub/sd.h
+@@ -47,6 +47,7 @@ struct sd_functions {
+     bool (*accepts_packet)(struct sd *sd, double pts); // implicit default if NULL: true
+     int (*control)(struct sd *sd, enum sd_ctrl cmd, void *arg);
+ 
++    bool (*is_intercepted)(struct sd *sd);
+     struct sub_bitmaps *(*get_bitmaps)(struct sd *sd, struct mp_osd_res dim,
+                                        int format, double pts);
+     char *(*get_text)(struct sd *sd, double pts, enum sd_text_type type);
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index 6184f5f..e492bc9 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -897,6 +897,12 @@ static ASS_Image *render_events(struct sd_ass_priv *ctx, ASS_Track *track,
+     return images;
+ }
+ 
++static bool is_intercepted(struct sd *sd)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    return sd->opts->sub_text_intercept && ctx->is_converted;
++}
++
+ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+                                        int format, double pts)
+ {
+@@ -921,7 +927,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+     long long prune_deadline = 0;
+     bool prune = get_prune_deadline(sd, ts, &prune_deadline);
+ 
+-    if (opts->sub_text_intercept && ctx->is_converted) {
++    if (is_intercepted(sd)) {
+ #if LIBASS_VERSION >= 0x01703010
+         if (prune)
+             ass_prune_events(ctx->ass_track, prune_deadline);
+@@ -1306,6 +1312,7 @@ const struct sd_functions sd_ass = {
+     .accept_packets_in_advance = true,
+     .init = init,
+     .decode = decode,
++    .is_intercepted = is_intercepted,
+     .get_bitmaps = get_bitmaps,
+     .get_text = get_text,
+     .get_text_snapshot = get_text_snapshot,
+diff --git a/video/out/avfoundation_pip.h b/video/out/avfoundation_pip.h
+new file mode 100644
+index 0000000..a5036d5
+--- /dev/null
++++ b/video/out/avfoundation_pip.h
+@@ -0,0 +1,586 @@
++/* Sample-buffer PiP composition. SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef MP_AVFOUNDATION_PIP_H
++#define MP_AVFOUNDATION_PIP_H
++
++#import <Metal/Metal.h>
++#import <VideoToolbox/VideoToolbox.h>
++#import <simd/simd.h>
++#include "avfoundation_color.h"
++
++// Values exposed through avfoundation-video-statistics/pip-presentation.
++enum avf_pip_presentation {
++    AVF_PIP_NONE, AVF_PIP_ORIGINAL, AVF_PIP_COMPOSITED,
++    AVF_PIP_HDR10, AVF_PIP_HLG, AVF_PIP_CONVERTED, AVF_PIP_SDR,
++    AVF_PIP_VIDEO_ONLY, AVF_PIP_REGENERATED,
++};
++
++static inline int avf_pip_number(CVPixelBufferRef src, CFStringRef key)
++{
++    CFTypeRef value = CVBufferCopyAttachment(src, key, NULL);
++    int n = -1;
++    if (value) {
++        if (CFGetTypeID(value) == CFNumberGetTypeID())
++            CFNumberGetValue(value, kCFNumberIntType, &n);
++        CFRelease(value);
++    }
++    return n;
++}
++
++static inline bool avf_pip_marker(CVPixelBufferRef src, CFStringRef key)
++{
++    CFTypeRef value = CVBufferCopyAttachment(src, key, NULL);
++    bool marked = value == kCFBooleanTrue;
++    if (value) CFRelease(value);
++    return marked;
++}
++
++// Use only verified decoder evidence. A P7 compatibility session exposes
++// its converted 8.1 base. Never reinterpret unclassified IPT as ordinary YUV.
++static inline enum avf_pip_presentation avf_pip_route(CVPixelBufferRef src)
++{
++    if (!CVBufferHasAttachment(src, CFSTR("DolbyVisionRPUData")))
++        return AVF_PIP_COMPOSITED;
++    if (!avf_pip_marker(src, CFSTR("MPVUI.NativeDolbyVisionSession")))
++        return AVF_PIP_VIDEO_ONLY;
++    int profile = avf_pip_number(src, CFSTR("MPVUI.NativeDolbyVisionSessionProfile"));
++    int compat = avf_pip_number(src, CFSTR("MPVUI.NativeDolbyVisionSessionCompatibility"));
++    if (profile == 5)
++        return AVF_PIP_CONVERTED;
++    if (profile == 8 && compat == 4)
++        return AVF_PIP_HLG;
++    if ((profile == 8 && compat == 1) ||
++        (profile == 7 && compat == 6 &&
++         avf_pip_marker(src, CFSTR("MPVUI.NativeDolbyVisionProfile7To81"))))
++        return AVF_PIP_HDR10;
++    return AVF_PIP_VIDEO_ONLY;
++}
++
++// Copy only geometry and applicable static mastering data to converted
++// frames. In particular, never copy an RPU, decoder identity, ICC profile,
++// content light levels, or HDR10+ payload from the input to a new signal.
++static inline void avf_pip_tag(CVPixelBufferRef src, CVPixelBufferRef dst,
++                               enum avf_pip_presentation route)
++{
++    CVBufferRemoveAllAttachments(dst);
++    CFStringRef geometry[] = {kCVImageBufferCleanApertureKey,
++        kCVImageBufferPixelAspectRatioKey, kCVImageBufferChromaLocationTopFieldKey,
++        kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferMasteringDisplayColorVolumeKey};
++    for (size_t i = 0; i < sizeof(geometry) / sizeof(*geometry); i++) {
++        if (geometry[i] == kCVImageBufferMasteringDisplayColorVolumeKey &&
++            route != AVF_PIP_HDR10 && route != AVF_PIP_HLG)
++            continue;
++        CFTypeRef value = CVBufferCopyAttachment(src, geometry[i], NULL);
++        if (value) {
++            avf_set_attachment(dst, geometry[i], value);
++            CFRelease(value);
++        }
++    }
++    bool sdr = route == AVF_PIP_SDR;
++    avf_set_attachment(dst, kCVImageBufferColorPrimariesKey,
++        sdr ? kCVImageBufferColorPrimaries_ITU_R_709_2 : kCVImageBufferColorPrimaries_ITU_R_2020);
++    avf_set_attachment(dst, kCVImageBufferYCbCrMatrixKey,
++        sdr ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_2020);
++    avf_set_attachment(dst, kCVImageBufferTransferFunctionKey, sdr ?
++        kCVImageBufferTransferFunction_ITU_R_709_2 : route == AVF_PIP_HLG ?
++        kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
++}
++
++// Metal and the software conversion fallback evaluate the same per-pixel
++// program. Its scalar-only parameter layout is shared across both compilers.
++// Input/output values are unshifted 8/10-bit codes. Working RGB is in nits.
++typedef simd_float3 pip_rgb;
++#define PIP_CONST const
++#define pip_vec simd_make_float3
++#define pip_dot simd_dot
++static inline pip_rgb pip_positive(pip_rgb v) { return simd_max(v, (pip_rgb){0}); }
++static inline float pip_clip(float x) { return fminf(1, fmaxf(0, x)); }
++#define AVF_PIP_PROGRAM(...) __VA_ARGS__ static const char avf_pip_program[] = #__VA_ARGS__;
++
++AVF_PIP_PROGRAM(
++struct pip_curve {
++    int count;
++    float pivot[9];
++    int order[8];
++    float coeff[8][22];
++};
++
++struct pip_params {
++    int transfer, reshape, tone_map, overlay;
++    float kr, kb, white, maximum, y_offset, y_range, c_range;
++    float artwork[3][3];
++    float nonlinear[3][3], offset[3], linear[3][3];
++    struct pip_curve curve[3];
++};
++
++static inline pip_rgb pip_transform(PIP_CONST float m[3][3], pip_rgb x)
++{
++    pip_rgb result;
++    for (int i = 0; i < 3; i++)
++        result[i] = m[i][0] * x.x + m[i][1] * x.y + m[i][2] * x.z;
++    return result;
++}
++
++static inline float pip_pq_nits(float x)
++{
++    float p = powf(pip_clip(x), 1.0f / 78.84375f);
++    return 10000.0f * powf(fmaxf(0.0f, p - 0.8359375f) /
++        (18.8515625f - 18.6875f * p), 1.0f / 0.1593017578125f);
++}
++
++static inline float pip_reshape(PIP_CONST struct pip_curve *c, pip_rgb v, int channel)
++{
++    float x = v[channel];
++    if (!c->count)
++        return x;
++    int i = 0;
++    while (i + 2 < c->count && x >= c->pivot[i + 1])
++        i++;
++    PIP_CONST float *k = c->coeff[i];
++    float y = k[0];
++    if (!c->order[i]) {
++        y += x * (k[1] + x * k[2]);
++    } else {
++        pip_rgb power = v;
++        for (int j = 0; j < c->order[i]; j++) {
++            PIP_CONST float *a = k + 1 + j * 7;
++            float r = power.x, g = power.y, b = power.z;
++            y += a[0]*r + a[1]*g + a[2]*b + a[3]*r*g + a[4]*r*b + a[5]*g*b + a[6]*r*g*b;
++            power *= v;
++        }
++    }
++    return fminf(c->pivot[c->count - 1], fmaxf(c->pivot[0], y));
++}
++
++static inline pip_rgb pip_dovi_nits(PIP_CONST struct pip_params *p, pip_rgb code)
++{
++    pip_rgb v = code / p->maximum;
++    pip_rgb reshaped;
++    for (int i = 0; i < 3; i++)
++        reshaped[i] = pip_reshape(&p->curve[i], v, i) - p->offset[i];
++    pip_rgb signal = pip_transform(p->nonlinear, reshaped);
++    for (int i = 0; i < 3; i++)
++        signal[i] = pip_pq_nits(signal[i]);
++    return pip_positive(pip_transform(p->linear, signal));
++}
++
++static inline float pip_srgb(float v)
++{
++    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
++}
++
++static inline pip_rgb pip_decode(PIP_CONST struct pip_params *p, pip_rgb code)
++{
++    if (p->reshape)
++        return pip_dovi_nits(p, code);
++    float y = (code.x - p->y_offset) / p->y_range;
++    float center = (p->maximum + 1.0f) * 0.5f;
++    float r = y + 2.0f * (1.0f - p->kr) * (code.z - center) / p->c_range;
++    float b = y + 2.0f * (1.0f - p->kb) * (code.y - center) / p->c_range;
++    float kg = 1.0f - p->kr - p->kb;
++    pip_rgb rgb = pip_vec(r, (y - p->kr*r - p->kb*b) / kg, b);
++    for (int i = 0; i < 3; i++) {
++        float v = pip_clip(rgb[i]);
++        if (p->transfer == AVF_PQ)
++            rgb[i] = pip_pq_nits(v);
++        else if (p->transfer == AVF_HLG)
++            rgb[i] = v <= 0.5f ? v*v / 3.0f :
++                (expf((v - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f;
++        else
++            rgb[i] = 100.0f * (p->transfer == AVF_SRGB ? pip_srgb(v) :
++                p->transfer == AVF_LINEAR ? v : powf(v, 2.4f));
++    }
++    if (p->transfer == AVF_HLG)
++        rgb *= 1000.0f * powf(pip_dot(rgb, pip_vec(p->kr, kg, p->kb)), 0.2f);
++    return rgb;
++}
++
++static inline pip_rgb pip_encode(PIP_CONST struct pip_params *p, pip_rgb rgb)
++{
++    float kr = p->kr, kb = p->kb;
++    float y_offset = p->y_offset, y_range = p->y_range;
++    float center = (p->maximum + 1.0f) * 0.5f, c_range = p->c_range;
++    int trc = p->transfer;
++    if (p->tone_map) {
++        // BT.2020 to BT.709. Preserve neutral grays and use a smooth
++        // highlight shoulder above 75% of HDR reference white.
++        rgb = pip_positive(pip_vec(
++            pip_dot(rgb, pip_vec(1.66049f, -0.58764f, -0.07285f)),
++            pip_dot(rgb, pip_vec(-0.12455f, 1.13290f, -0.00835f)),
++            pip_dot(rgb, pip_vec(-0.01815f, -0.10058f, 1.11873f)))) / 203.0f;
++        float peak = fmaxf(rgb.x, fmaxf(rgb.y, rgb.z));
++        if (peak > 0.75f)
++            rgb *= (1.0f - 0.25f / (1.0f + (peak - 0.75f) * 4.0f)) / peak;
++        rgb *= 100.0f;
++        trc = AVF_BT1886;
++        kr = 0.2126f; kb = 0.0722f;
++        y_offset = 16.0f; y_range = 219.0f; center = 128.0f; c_range = 224.0f;
++    } else if (p->reshape) {
++        y_offset = 64.0f; y_range = 876.0f; c_range = 896.0f;
++    }
++    pip_rgb weights = pip_vec(kr, 1.0f - kr - kb, kb);
++    if (trc == AVF_HLG) {
++        float y = pip_dot(rgb, weights) / 1000.0f;
++        rgb *= y > 0.0f ? powf(y, -1.0f/6.0f) / 1000.0f : 0.0f;
++    }
++    for (int i = 0; i < 3; i++) {
++        float v = fmaxf(0.0f, rgb[i]);
++        if (trc == AVF_PQ) {
++            float q = powf(pip_clip(v / 10000.0f), 0.1593017578125f);
++            v = powf((0.8359375f + 18.8515625f*q) / (1.0f + 18.6875f*q), 78.84375f);
++        } else if (trc == AVF_HLG) {
++            v = v <= 1.0f/12.0f ? sqrtf(3.0f * v) :
++                0.17883277f * logf(12.0f * v - 0.28466892f) + 0.55991073f;
++        } else {
++            v /= 100.0f;
++            if (trc == AVF_SRGB)
++                v = v <= 0.0031308f ? 12.92f*v : 1.055f*powf(v, 1.0f/2.4f) - 0.055f;
++            else if (trc != AVF_LINEAR)
++                v = powf(v, 1.0f/2.4f);
++        }
++        rgb[i] = pip_clip(v);
++    }
++    float luma = pip_dot(rgb, weights);
++    return pip_vec(y_offset + y_range*luma,
++                   center + c_range*(rgb.z - luma) / (2.0f*(1.0f - kb)),
++                   center + c_range*(rgb.x - luma) / (2.0f*(1.0f - kr)));
++}
++
++static inline pip_rgb pip_pixel(PIP_CONST struct pip_params *p, pip_rgb code,
++                                 pip_rgb artwork, float alpha)
++{
++    if (!p->reshape && !p->tone_map && alpha == 0.0f)
++        return code;
++    pip_rgb nits = alpha == 1.0f ? pip_vec(0.0f, 0.0f, 0.0f) : pip_decode(p, code);
++    if (alpha > 0.0f) {
++        for (int i = 0; i < 3; i++)
++            artwork[i] = pip_srgb(pip_clip(artwork[i] / alpha));
++        pip_rgb fg = pip_positive(pip_transform(p->artwork, artwork)) * p->white;
++        nits = nits * (1.0f - alpha) + fg * alpha;
++    }
++    return pip_encode(p, nits);
++}
++)
++#undef AVF_PIP_PROGRAM
++#undef PIP_CONST
++#undef pip_vec
++#undef pip_dot
++
++_Static_assert(sizeof(struct pip_params) < 4096, "Metal inline parameter limit");
++
++static inline bool avf_pip_prepare(struct pip_params *p, const struct avf_overlay_color *color,
++                                   OSType format, const struct pl_dovi_metadata *dovi)
++{
++    bool ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
++               format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
++    bool full = format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
++                format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
++    *p = (struct pip_params){
++        .transfer = color->transfer, .kr = color->kr, .kb = color->kb,
++        .white = color->transfer == AVF_PQ || color->transfer == AVF_HLG ?
++            color->white_nits : 100,
++        .maximum = ten ? 1023 : 255,
++        .y_offset = full ? 0 : ten ? 64 : 16,
++        .y_range = full ? (ten ? 1023 : 255) : ten ? 876 : 219,
++        .c_range = full ? (ten ? 1023 : 255) : ten ? 896 : 224,
++    };
++    for (int i = 0; i < 3; i++)
++        for (int j = 0; j < 3; j++)
++            p->artwork[i][j] = color->rgb_matrix[i][j];
++    if (!dovi)
++        return true;
++
++    // mp_image owns libplacebo's normalized RPU for this exact frame.
++    // Its nonlinear matrix already includes range expansion. The linear
++    // transform produces HPE LMS, which we map to BT.2020 primaries.
++    static const float lms_to_2020[3][3] = {
++        { 3.06441879f, -2.16597676f,  0.10155818f},
++        {-0.65612108f,  1.78554118f, -0.12943749f},
++        { 0.01736321f, -0.04725154f,  1.03004253f},
++    };
++    if (!ten || color->transfer != AVF_PQ)
++        return false;
++    p->reshape = 1;
++    for (int i = 0; i < 3; i++) {
++        p->offset[i] = dovi->nonlinear_offset[i] * (1024.0f / 1023.0f);
++        if (!isfinite(p->offset[i]))
++            return false;
++        for (int j = 0; j < 3; j++) {
++            p->nonlinear[i][j] = dovi->nonlinear.m[i][j];
++            for (int k = 0; k < 3; k++)
++                p->linear[i][j] += lms_to_2020[i][k] * dovi->linear.m[k][j];
++            if (!isfinite(p->linear[i][j]) || !isfinite(p->nonlinear[i][j]))
++                return false;
++        }
++        struct pip_curve *curve = &p->curve[i];
++        const struct pl_reshape_data *src = &dovi->comp[i];
++        curve->count = src->num_pivots;
++        if (curve->count < 2 || curve->count > 9)
++            return false;
++        for (int j = 0; j < curve->count; j++) {
++            float pivot = src->pivots[j];
++            if (!isfinite(pivot) || pivot < 0 || pivot > 1 ||
++                (j && pivot < curve->pivot[j - 1]))
++                return false;
++            curve->pivot[j] = pivot;
++        }
++        for (int j = 0; j + 1 < curve->count; j++) {
++            if (src->method[j] == 0) {
++                memcpy(curve->coeff[j], src->poly_coeffs[j], 3 * sizeof(float));
++            } else if (src->method[j] == 1 && src->mmr_order[j] >= 1 && src->mmr_order[j] <= 3) {
++                curve->order[j] = src->mmr_order[j];
++                curve->coeff[j][0] = src->mmr_constant[j];
++                memcpy(curve->coeff[j] + 1, src->mmr_coeffs[j], 7 * curve->order[j] * sizeof(float));
++            } else {
++                return false;
++            }
++            int coeffs = curve->order[j] ? 1 + curve->order[j] * 7 : 3;
++            for (int k = 0; k < coeffs; k++)
++                if (!isfinite(curve->coeff[j][k]))
++                    return false;
++        }
++    }
++    return true;
++}
++
++struct avf_pip_context {
++    id<MTLCommandQueue> queue;
++    id<MTLComputePipelineState> pipeline;
++    CVMetalTextureCacheRef cache;
++    CFTypeRef generator;
++    float fps;
++    int64_t retry_gpu_ns, retry_metadata_ns;
++    int64_t retry_hdr_ns, retry_overlay_ns;
++};
++
++static inline void avf_pip_release(struct avf_pip_context *ctx)
++{
++    if (ctx->generator) CFRelease(ctx->generator);
++    if (ctx->cache) CFRelease(ctx->cache);
++    [ctx->pipeline release];
++    [ctx->queue release];
++    *ctx = (struct avf_pip_context){0};
++}
++
++// VideoToolbox can author new metadata for supported HLG frames. This is
++// never applied to a decoder surface or used to claim the original RPU.
++API_AVAILABLE(macos(15.0), ios(18.0), tvos(18.0), visionos(2.0))
++static inline bool avf_pip_generate(struct avf_pip_context *ctx, CVPixelBufferRef dst,
++                                    float fps)
++{
++    if (!isfinite(fps) || fps <= 0)
++        return false;
++    if (ctx->generator && fabsf(ctx->fps - fps) > 0.01f) {
++        CFRelease(ctx->generator);
++        ctx->generator = NULL;
++    }
++    bool first = !ctx->generator;
++    if (first) {
++        NSDictionary *options = @{
++            (id)kVTHDRPerFrameMetadataGenerationOptionsKey_HDRFormats:
++                @[(id)kVTHDRPerFrameMetadataGenerationHDRFormatType_DolbyVision]
++        };
++        VTHDRPerFrameMetadataGenerationSessionRef generator = NULL;
++        if (VTHDRPerFrameMetadataGenerationSessionCreate(NULL, fps,
++            (CFDictionaryRef)options, &generator) != noErr || !generator)
++            return false;
++        ctx->generator = generator;
++        ctx->fps = fps;
++    }
++    OSStatus status = VTHDRPerFrameMetadataGenerationSessionAttachMetadata(
++        (VTHDRPerFrameMetadataGenerationSessionRef)ctx->generator, dst, first);
++    CFTypeRef rpu = CVBufferCopyAttachment(dst, CFSTR("DolbyVisionRPUData"), NULL);
++    bool valid = status == noErr && rpu && CFGetTypeID(rpu) == CFDataGetTypeID() &&
++        CFDataGetLength((CFDataRef)rpu) > 0;
++    if (rpu) CFRelease(rpu);
++    if (!valid) {
++        CVBufferRemoveAttachment(dst, CFSTR("DolbyVisionRPUData"));
++        CFRelease(ctx->generator);
++        ctx->generator = NULL;
++    }
++    return valid;
++}
++
++#define AVF_MSL(...) #__VA_ARGS__
++static inline bool avf_pip_init_gpu(struct avf_pip_context *ctx, NSError **error)
++{
++    if (ctx->pipeline)
++        return true;
++    id<MTLDevice> device = [MTLCreateSystemDefaultDevice() autorelease];
++    if (!device)
++        return false;
++    NSString *source = [NSString stringWithFormat:
++        @"#include <metal_stdlib>\nusing namespace metal;\n"
++        "#define PIP_CONST constant\n#define pip_vec float3\n#define pip_dot dot\n"
++        "#define fmaxf max\n#define fminf min\n#define powf pow\n#define sqrtf sqrt\n"
++        "#define expf exp\n#define logf log\n"
++        "typedef float3 pip_rgb;\n"
++        "enum {AVF_SRGB=%d, AVF_BT1886=%d, AVF_PQ=%d, AVF_HLG=%d, AVF_LINEAR=%d};\n"
++        "inline float3 pip_positive(float3 v) { return max(v, 0.0f); }\n"
++        "inline float pip_clip(float v) { return saturate(v); }\n%s\n"
++        AVF_MSL(
++        kernel void composite(texture2d<float, access::read> y [[texture(0)]],
++                              texture2d<float, access::read> uv [[texture(1)]],
++                              texture2d<float, access::read> sub [[texture(2)]],
++                              texture2d<float, access::write> dst_y [[texture(3)]],
++                              texture2d<float, access::write> dst_uv [[texture(4)]],
++                              constant pip_params &p [[buffer(0)]],
++                              uint2 cell [[thread_position_in_grid]]) {
++            if (cell.x >= uv.get_width() || cell.y >= uv.get_height()) return;
++            float scale = p.maximum > 255.0f ? 65535.0f / 64.0f : 255.0f;
++            float out_scale = p.tone_map ? 255.0f : scale;
++            float2 chroma = round(uv.read(cell).xy * scale);
++            float2 total = 0;
++            uint count = 0;
++            for (uint i = 0; i < 4; i++) {
++                uint2 xy = cell * 2 + uint2(i & 1, i >> 1);
++                if (xy.x >= y.get_width() || xy.y >= y.get_height()) continue;
++                float4 overlay = p.overlay ? sub.read(xy) : float4(0);
++                float3 code = float3(round(y.read(xy).r * scale), chroma);
++                float3 result = pip_pixel(&p, code, overlay.rgb, overlay.a);
++                dst_y.write(float4(round(result.x) / out_scale), xy);
++                total += result.yz;
++                count++;
++            }
++            dst_uv.write(float4(round(total / float(count)) / out_scale, 0, 0), cell);
++        }), AVF_SRGB, AVF_BT1886, AVF_PQ, AVF_HLG, AVF_LINEAR, avf_pip_program];
++    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:error];
++    id<MTLFunction> function = [library newFunctionWithName:@"composite"];
++    [library release];
++    if (!function)
++        return false;
++    ctx->pipeline = [device newComputePipelineStateWithFunction:function error:error];
++    [function release];
++    ctx->queue = [device newCommandQueueWithMaxCommandBufferCount:1];
++    if (!ctx->pipeline || !ctx->queue ||
++        CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &ctx->cache) != kCVReturnSuccess) {
++        avf_pip_release(ctx);
++        return false;
++    }
++    return true;
++}
++#undef AVF_MSL
++
++// One work item owns the entire 4:2:0 cell. Read unmodified planes directly
++// from the decoder IOSurface and write one pooled output, without a staging
++// image or a CPU readback. Hold all texture wrappers through completion.
++static inline bool avf_pip_gpu(struct avf_pip_context *ctx, const struct pip_params *p,
++                               CVPixelBufferRef src, CVPixelBufferRef sub, CVPixelBufferRef dst)
++{
++    CVMetalTextureRef refs[5] = {0};
++    CVPixelBufferRef buffers[] = {src, src, sub ?: src, dst, dst};
++    id<MTLCommandBuffer> command = [ctx->queue commandBuffer];
++    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++    if (!encoder)
++        return false;
++    [encoder setComputePipelineState:ctx->pipeline];
++    bool valid = true;
++    for (int i = 0; i < 5; i++) {
++        size_t plane = i == 1 || i == 4;
++        bool ten = p->maximum > 255 && !(i >= 3 && p->tone_map);
++        MTLPixelFormat fmt = i == 2 && sub ? MTLPixelFormatBGRA8Unorm :
++            plane ? (ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)
++                  : (ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
++        CVPixelBufferRef buffer = buffers[i];
++        size_t width = plane ? CVPixelBufferGetWidthOfPlane(buffer, 1) : CVPixelBufferGetWidth(buffer);
++        size_t height = plane ? CVPixelBufferGetHeightOfPlane(buffer, 1) : CVPixelBufferGetHeight(buffer);
++        NSDictionary *attributes = @{(id)kCVMetalTextureUsage:
++            @(i < 3 ? MTLTextureUsageShaderRead : MTLTextureUsageShaderWrite)};
++        if (CVMetalTextureCacheCreateTextureFromImage(NULL, ctx->cache, buffer,
++            (CFDictionaryRef)attributes, fmt, width, height, plane, &refs[i]) != kCVReturnSuccess ||
++            !refs[i] || !CVMetalTextureGetTexture(refs[i])) {
++            valid = false;
++            break;
++        }
++        [encoder setTexture:CVMetalTextureGetTexture(refs[i]) atIndex:i];
++    }
++    if (valid) {
++        [encoder setBytes:p length:sizeof(*p) atIndex:0];
++        size_t w = CVPixelBufferGetWidthOfPlane(dst, 1);
++        size_t h = CVPixelBufferGetHeightOfPlane(dst, 1);
++        [encoder dispatchThreadgroups:MTLSizeMake((w+7)/8, (h+7)/8, 1)
++                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++    }
++    [encoder endEncoding];
++    if (valid) {
++        [command commit];
++        [command waitUntilCompleted];
++        valid = command.status == MTLCommandBufferStatusCompleted;
++    }
++    for (int i = 0; i < 5; i++)
++        if (refs[i]) CFRelease(refs[i]);
++    if (!valid)
++        CVMetalTextureCacheFlush(ctx->cache, 0);
++    return valid;
++}
++
++// Background GPU access may be restricted. Use the same transform in
++// parallel over independent chroma rows. No intermediate RGB frame.
++static inline bool avf_pip_cpu(const struct pip_params *p, CVPixelBufferRef src,
++                               CVPixelBufferRef sub, CVPixelBufferRef dst)
++{
++    CVPixelBufferRef buffers[] = {dst, src, sub};
++    int locked = 0;
++    for (; locked < (sub ? 3 : 2); locked++) {
++        if (CVPixelBufferLockBaseAddress(buffers[locked],
++                locked ? kCVPixelBufferLock_ReadOnly : 0) != kCVReturnSuccess)
++            break;
++    }
++    bool ok = locked == (sub ? 3 : 2);
++    if (ok) {
++        size_t w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src);
++        uint8_t *sy = CVPixelBufferGetBaseAddressOfPlane(src, 0);
++        uint8_t *sc = CVPixelBufferGetBaseAddressOfPlane(src, 1);
++        uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
++        uint8_t *dc = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
++        uint8_t *bgra = sub ? CVPixelBufferGetBaseAddress(sub) : NULL;
++        size_t ys = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
++        size_t cs = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
++        size_t yo = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
++        size_t co = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
++        size_t stride = sub ? CVPixelBufferGetBytesPerRow(sub) : 0;
++        ok = sy && sc && dy && dc && (!sub || bgra);
++        if (ok) {
++            bool ten = p->maximum > 255;
++            dispatch_apply((h+1)/2, DISPATCH_APPLY_AUTO, ^(size_t cy) {
++                const uint8_t *chroma = sc + cy*cs;
++                uint8_t *uv = dc + cy*co;
++                for (size_t x = 0; x < w; x += 2) {
++                    float u = ten ? ((const uint16_t *)chroma)[x] >> 6 : chroma[x];
++                    float v = ten ? ((const uint16_t *)chroma)[x+1] >> 6 : chroma[x+1];
++                    float sum_u = 0, sum_v = 0;
++                    int count = 0;
++                    for (size_t j = cy*2; j < cy*2+2 && j < h; j++) {
++                        const uint8_t *luma = sy + j*ys;
++                        uint8_t *output = dy + j*yo;
++                        for (size_t i = x; i < x+2 && i < w; i++) {
++                            const uint8_t *a = bgra ? bgra + j*stride + 4*i : NULL;
++                            float y = ten ? ((const uint16_t *)luma)[i] >> 6 : luma[i];
++                            pip_rgb fg = a ? simd_make_float3(a[2], a[1], a[0]) / 255.0f : (pip_rgb){0};
++                            pip_rgb result = pip_pixel(p, simd_make_float3(y, u, v), fg, a ? a[3] / 255.0f : 0);
++                            if (ten && !p->tone_map)
++                                ((uint16_t *)output)[i] = (uint16_t)roundf(result.x) << 6;
++                            else
++                                output[i] = (uint8_t)avf_clamp(roundf(result.x), 0, 255);
++                            sum_u += result.y;
++                            sum_v += result.z;
++                            count++;
++                        }
++                    }
++                    if (ten && !p->tone_map) {
++                        ((uint16_t *)uv)[x] = (uint16_t)avf_clamp(roundf(sum_u / count), 0, 1023) << 6;
++                        ((uint16_t *)uv)[x+1] = (uint16_t)avf_clamp(roundf(sum_v / count), 0, 1023) << 6;
++                    } else {
++                        uv[x] = (uint8_t)avf_clamp(roundf(sum_u / count), 0, 255);
++                        uv[x+1] = (uint8_t)avf_clamp(roundf(sum_v / count), 0, 255);
++                    }
++                }
++            });
++        }
++    }
++    while (locked > 0) {
++        locked--;
++        CVPixelBufferUnlockBaseAddress(buffers[locked], locked ? kCVPixelBufferLock_ReadOnly : 0);
++    }
++    return ok;
++}
++#endif
+diff --git a/video/out/vo.c b/video/out/vo.c
+index 582acbe..0732705 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1149,6 +1149,14 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         bool working = render_frame(vo);
+         int64_t now = mp_time_ns();
+         int64_t wait_until = now + MP_TIME_S_TO_NS(working ? 0 : 1000);
++        if (vo->redraw_at) {
++            if (vo->redraw_at <= now) {
++                vo->want_redraw = true;
++                vo->redraw_at = 0;
++            } else {
++                wait_until = MPMIN(wait_until, vo->redraw_at);
++            }
++        }
+         bool wakeup_on_done = false;
+         int64_t wakeup_core_after = 0;
+ 
+diff --git a/video/out/vo.h b/video/out/vo.h
+index f172950..b6cf3fc 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -144,8 +144,9 @@ enum mp_voctrl {
+ 
+ struct voctrl_native_video_statistics {
+     // Last enqueued frame: 0 = pending, 1 = separate, 2 = composited,
+-    // 3 = preserved Dolby Vision cannot include the requested subtitle.
++    // 3 = video-only fallback.
+     int osd_mode;
++    int pip_presentation;
+     // Evidence from frames submitted to AVFoundation, separate from attempts
+     // to build samples and from actual display presentation.
+     int hdr10plus_state;
+@@ -534,6 +535,7 @@ struct vo {
+     struct mp_vo_opts *opts;
+ 
+     bool want_redraw;   // redraw as soon as possible
++    int64_t redraw_at;  // optional one-shot retry on the VO thread, in ns
+     int64_t previous_redraw_time;
+ 
+     // current window state
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 1376b7e..6ff0d60 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -36,6 +36,7 @@
+ #include "sub/osd.h"
+ #include "avfoundation_color.h"
+ #include "avfoundation_hdr10plus.h"
++#include "avfoundation_pip.h"
+ 
+ #import <CoreMedia/CoreMedia.h>
+ #import <AVFoundation/AVFoundation.h>
+@@ -307,6 +308,9 @@ struct priv {
+     double overlay_rgb_matrix[3][3];
+     int subtitle_x0, subtitle_y0, subtitle_x1, subtitle_y1;
+     bool has_subtitle;
++    bool has_subtitle_track;
++    struct avf_pip_context pip;
++    enum avf_pip_presentation pending_presentation;
+ 
+     // Software upload.
+     CVPixelBufferPoolRef swUploadPool;
+@@ -381,9 +385,8 @@ static const struct m_sub_options avfoundation_conf;
+ 
+ static bool should_composite_into_video(struct priv *p)
+ {
+-    // Compositing would invalidate the RPU. Keep the separate inline
+-    // layer even with forced composition. PiP only consumes video and
+-    // must still report an unsupported composition to the host.
++    // Protect inline RPU samples even when forced composition is requested.
++    // PiP uses a separate destination and manages its own color conversion.
+     if (p->osdLayer && !p->opts->pip_active && p->opts->composite_osd) {
+         // OSD rendering precedes validation of the first video sample.
+         mp_image_t *frame = p->next_image;
+@@ -1021,6 +1024,10 @@ static void update_avfoundation_options(struct vo *vo)
+         // a PiP transition. A paused frame is replaced by the requested redraw.
+         sample_buffer_renderer_flush(p->displayLayer, false);
+         p->video_statistics.osd_mode = 0;
++        p->video_statistics.pip_presentation = 0;
++        vo->redraw_at = 0;
++        if (!p->opts->pip_active)
++            avf_pip_release(&p->pip);
+     }
+ 
+     if (composite_changed) {
+@@ -2378,7 +2385,10 @@ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+         return NULL;
+     }
+ 
+-    CVPixelBufferLockBaseAddress(pixbuf, 0);
++    if (CVPixelBufferLockBaseAddress(pixbuf, 0) != kCVReturnSuccess) {
++        CVPixelBufferRelease(pixbuf);
++        return NULL;
++    }
+     void *base = CVPixelBufferGetBaseAddress(pixbuf);
+     size_t stride = CVPixelBufferGetBytesPerRow(pixbuf);
+     if (!base || !stride) {
+@@ -2425,7 +2435,10 @@ static CVPixelBufferRef render_subtitle_pixel_buffer(struct vo *vo,
+     if (!pixbuf)
+         return NULL;
+ 
+-    CVPixelBufferLockBaseAddress(pixbuf, 0);
++    if (CVPixelBufferLockBaseAddress(pixbuf, 0) != kCVReturnSuccess) {
++        CVPixelBufferRelease(pixbuf);
++        return NULL;
++    }
+     void *base = CVPixelBufferGetBaseAddress(pixbuf);
+     size_t stride = CVPixelBufferGetBytesPerRow(pixbuf);
+     if (!base || !stride) {
+@@ -2646,7 +2659,9 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
+         [SUBBITMAP_BGRA] = true,
+         [SUBBITMAP_LIBASS] = true,
+     };
+-    struct sub_bitmap_list *list = osd_render(vo->osd, p->osd_res, pts, 0, formats);
++    int flags = p->opts->pip_active && p->opts->pip_composite_osd ? OSD_DRAW_PIP : 0;
++    struct sub_bitmap_list *list = osd_render(vo->osd, p->osd_res, pts, flags, formats);
++    p->has_subtitle_track = list->has_subtitle_track;
+     if (p->osd_cache_valid && list->change_id == p->osd_change_id) {
+         p->perf.skipped++;
+         talloc_free(list);
+@@ -2800,6 +2815,14 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
+     };
+     for (int i = 0; cvprim && i < MP_ARRAY_SIZE(candidates); i++)
+         if (CFEqual(cvprim, get_cv_color_primaries(candidates[i]))) prim = candidates[i];
++    if (p->opts->pip_active && CVBufferHasAttachment(videoBuffer, CFSTR("DolbyVisionRPUData"))) {
++        // Compatible layers and reshaped P5 are BT.2020. P5 itself has
++        // no ordinary YUV matrix or transfer to inherit.
++        color.transfer = avf_pip_route(videoBuffer) == AVF_PIP_HLG ? AVF_HLG : AVF_PQ;
++        color.kr = 0.2627;
++        color.kb = 0.0593;
++        prim = PL_COLOR_PRIM_BT_2020;
++    }
+     if (prim == PL_COLOR_PRIM_UNKNOWN) prim = PL_COLOR_PRIM_BT_709;
+     if (!p->overlay_matrix_valid || p->overlay_matrix_primaries != prim) {
+         pl_matrix3x3 matrix = pl_get_color_mapping_matrix(
+@@ -2825,7 +2848,7 @@ static CIImage *subtitle_ci_image(struct vo *vo, CVPixelBufferRef videoBuffer)
+     if (!sub) return nil;
+     CGColorSpaceRef cs = CVImageBufferGetColorSpace(videoBuffer);
+     if (!cs) {
+-        MP_ERR(vo, "MPVUI_NATIVE_VIDEO_UNSUPPORTED: no color space for native CI overlay\n");
++        MP_WARN(vo, "No color space for native CI overlay\n");
+         return nil;
+     }
+     struct avf_overlay_color color = get_overlay_color(vo, videoBuffer);
+@@ -3421,6 +3444,147 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+     return true;
+ }
+ 
++// PiP never changes the decoder, filter graph, clock, or track selection.
++// Returning NULL leaves the original sample and its metadata available.
++static CVPixelBufferRef pip_frame(struct vo *vo, mp_image_t *mpi,
++                                  CVPixelBufferRef src, bool uploaded,
++                                  bool hdr10plus, bool force_sdr)
++{
++    struct priv *p = vo->priv;
++    p->pending_presentation = AVF_PIP_VIDEO_ONLY;
++    if (!p->osd_cache_valid)
++        return NULL;
++
++    if (!p->has_subtitle && !p->has_subtitle_track) {
++        p->pending_presentation = AVF_PIP_ORIGINAL;
++        return NULL;
++    }
++    enum avf_pip_presentation route = avf_pip_route(src);
++    if (route == AVF_PIP_COMPOSITED && hdr10plus)
++        route = AVF_PIP_HDR10;
++    // Do not switch dynamic range at cue boundaries. Plain SDR/HDR can
++    // pass through between cues. Dolby Vision needs a stable base layer.
++    if (!p->has_subtitle && route == AVF_PIP_COMPOSITED) {
++        p->pending_presentation = AVF_PIP_ORIGINAL;
++        return NULL;
++    }
++    int64_t now = mp_time_ns();
++    if (route == AVF_PIP_VIDEO_ONLY || now < p->pip.retry_overlay_ns)
++        return NULL;
++    force_sdr |= now < p->pip.retry_hdr_ns;
++
++    OSType format = CVPixelBufferGetPixelFormatType(src);
++    if (!is_biplanar_yuv_format(format)) {
++        if (route != AVF_PIP_COMPOSITED || force_sdr)
++            return NULL;
++        CVPixelBufferRef result = composite_frame(vo, src, uploaded);
++        if (result)
++            p->pending_presentation = route;
++        return result;
++    }
++    if (route != AVF_PIP_COMPOSITED && !is_p010_format(format))
++        return NULL;
++
++    CVPixelBufferRef sub = p->cachedSubtitleBuffer;
++    int w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src);
++    if (w <= 0 || h <= 0 || CVPixelBufferGetPlaneCount(src) != 2 ||
++        (sub && (CVPixelBufferGetWidth(sub) != (size_t)w ||
++                 CVPixelBufferGetHeight(sub) != (size_t)h)))
++        return NULL;
++    const struct pl_dovi_metadata *dovi = NULL;
++    if (route == AVF_PIP_CONVERTED) {
++        if (!mpi->dovi || mpi->dovi->size < sizeof(*dovi))
++            return NULL;
++        dovi = (const struct pl_dovi_metadata *)mpi->dovi->data;
++    }
++
++    struct avf_overlay_color color = get_overlay_color(vo, src);
++    bool hdr = color.transfer == AVF_PQ || color.transfer == AVF_HLG;
++    if (force_sdr && !hdr)
++        return NULL;
++
++    // A software upload is already an owned copy. The sparse compositor
++    // only touches cells covered by artwork and needs no second buffer.
++    if (uploaded && !force_sdr && sub && route == AVF_PIP_COMPOSITED) {
++        CVPixelBufferRef result = composite_yuv_frame(vo, src, format, true);
++        if (result) {
++            p->pending_presentation = route;
++            return result;
++        }
++    }
++
++    struct pip_params params;
++    if (!avf_pip_prepare(&params, &color, format, dovi))
++        return NULL;
++    params.overlay = sub != NULL;
++    for (int sdr = force_sdr; sdr <= (int)hdr; sdr++) {
++        params.tone_map = sdr;
++        OSType output = sdr ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :
++            dovi ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : format;
++        CVPixelBufferRef dst = NULL;
++        if (!create_output_pool(vo, w, h, output) ||
++            avf_pool_get_buffer_for_frame(vo, p->outputPool, &p->outputReservePool,
++                                          &dst) != kCVReturnSuccess || !dst)
++            continue;
++
++        bool rendered = false;
++        if (now >= p->pip.retry_gpu_ns) {
++            NSError *error = nil;
++            rendered = avf_pip_init_gpu(&p->pip, &error) &&
++                       avf_pip_gpu(&p->pip, &params, src, sub, dst);
++            if (!rendered) {
++                if (error)
++                    MP_VERBOSE(vo, "PiP Metal unavailable: %s\\n",
++                               error.localizedDescription.UTF8String);
++                p->pip.retry_gpu_ns = now + MP_TIME_S_TO_NS(1);
++            }
++        }
++        if (!rendered && !dovi && !sdr) {
++            // When Metal is restricted, use the sparse YUV compositor.
++            // Do not evaluate transfer functions over the whole video.
++            rendered = copy_pixel_buffer_planes(src, dst);
++            if (rendered && sub) {
++                if (route == AVF_PIP_COMPOSITED)
++                    copy_pixel_buffer_metadata(src, dst, output);
++                else
++                    avf_pip_tag(src, dst, route);
++                CVPixelBufferRef overlay = composite_yuv_frame(vo, dst, output, true);
++                rendered = overlay != NULL;
++                if (overlay) CVPixelBufferRelease(overlay);
++            }
++        } else if (!rendered) {
++            rendered = avf_pip_cpu(&params, src, sub, dst);
++        }
++        if (!rendered) {
++            CVPixelBufferRelease(dst);
++            continue;
++        }
++
++        enum avf_pip_presentation actual = sdr ? AVF_PIP_SDR : route;
++        if (actual == AVF_PIP_COMPOSITED) {
++            copy_pixel_buffer_metadata(src, dst, output);
++            CVBufferRemoveAttachment(dst, kCVImageBufferContentLightLevelInfoKey);
++            CVBufferRemoveAttachment(dst, CFSTR("HDR10PlusPerFrameData"));
++        } else {
++            avf_pip_tag(src, dst, actual);
++        }
++        if (actual == AVF_PIP_HLG && now >= p->pip.retry_metadata_ns) {
++            float fps = mpi->nominal_fps;
++            if (!(fps > 0) && p->pool_frame_duration_ns > 0)
++                fps = 1e9 / p->pool_frame_duration_ns;
++            if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
++                if (avf_pip_generate(&p->pip, dst, fps))
++                    actual = AVF_PIP_REGENERATED;
++                else
++                    p->pip.retry_metadata_ns = now + MP_TIME_S_TO_NS(1);
++            }
++        }
++        p->pending_presentation = actual;
++        return dst;
++    }
++    return NULL;
++}
++
+ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *mpi)
+ {
+     @autoreleasepool {
+@@ -3448,6 +3612,17 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+             p->video_statistics.pixel_buffer_copies++;
+         }
+ 
++        const void *hdr10plus = NULL;
++        size_t hdr10plus_size = 0;
++        for (int i = 0; i < mpi->num_ff_side_data; i++) {
++            if (mpi->ff_side_data[i].type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS) {
++                hdr10plus = mpi->ff_side_data[i].buf->data;
++                hdr10plus_size = mpi->ff_side_data[i].buf->size;
++                break;
++            }
++        }
++
++        p->pending_presentation = AVF_PIP_NONE;
+         CVPixelBufferRef finalBuffer = pixbuf;
+         bool needsRelease = false;
+         bool pixels_transformed = false;
+@@ -3514,7 +3689,9 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+ 
+         if (!needsRelease && !applyGeometry && should_composite_into_video(p)) {
+             // Composite this flip's subtitle.
+-            CVPixelBufferRef composited = composite_frame(vo, pixbuf, pixbufNeedsRelease);
++            CVPixelBufferRef composited = p->opts->pip_active
++                ? pip_frame(vo, mpi, pixbuf, pixbufNeedsRelease, hdr10plus != NULL, false)
++                : composite_frame(vo, pixbuf, pixbufNeedsRelease);
+             if (composited && composited != pixbuf)
+                 p->video_statistics.pixel_buffer_copies++;
+             if (composited && should_use_frame_space_osd(p) &&
+@@ -3533,6 +3710,8 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+                     p->composite_size_mismatch_logged = true;
+                 }
+                 CVPixelBufferRelease(composited);
++                if (p->opts->pip_active)
++                    p->pending_presentation = AVF_PIP_VIDEO_ONLY;
+                 composited = NULL;
+             }
+             if (composited) {
+@@ -3560,6 +3739,28 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+         CMSampleBufferRef buf = NULL;
+         OSStatus err = create_video_sample(p, finalBuffer, &info, &buf);
+ 
++        // If CoreMedia rejects a converted format, try an SDR destination
++        // and finally submit the untouched input at exactly the same PTS.
++        while ((err != noErr || !buf) && needsRelease && finalBuffer != pixbuf &&
++               p->opts->pip_active) {
++            if (buf) CFRelease(buf);
++            buf = NULL;
++            CVPixelBufferRelease(finalBuffer);
++            finalBuffer = p->pending_presentation != AVF_PIP_SDR
++                ? pip_frame(vo, mpi, pixbuf, pixbufNeedsRelease, hdr10plus != NULL, true) : NULL;
++            needsRelease = pixels_transformed = finalBuffer != NULL;
++            if (!finalBuffer) {
++                p->pending_presentation = AVF_PIP_VIDEO_ONLY;
++                finalBuffer = pixbuf;
++                if (!pixbufNeedsRelease)
++                    restore_dolby_vision_transfer(finalBuffer, &mpi->params);
++            } else {
++                p->video_statistics.pixel_buffer_copies++;
++            }
++            tag_pixel_buffer_pixel_aspect(vo, finalBuffer);
++            err = create_video_sample(p, finalBuffer, &info, &buf);
++        }
++
+         if (err != noErr || !buf) {
+             MP_ERR(vo, "Failed to create sample buffer: %d\n", (int)err);
+             if (needsRelease)
+@@ -3569,15 +3770,6 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+             return NULL;
+         }
+ 
+-        const void *hdr10plus = NULL;
+-        size_t hdr10plus_size = 0;
+-        for (int i = 0; i < mpi->num_ff_side_data; i++) {
+-            if (mpi->ff_side_data[i].type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS) {
+-                hdr10plus = mpi->ff_side_data[i].buf->data;
+-                hdr10plus_size = mpi->ff_side_data[i].buf->size;
+-                break;
+-            }
+-        }
+         // Static source mastering metadata remains meaningful after an overlay,
+         // but dynamic scene mapping describes the untouched original pixels.
+         int hdr_state = avf_attach_hdr10plus(buf, hdr10plus, hdr10plus_size,
+@@ -3689,6 +3881,20 @@ static void flip_page(struct vo *vo)
+         CMSampleBufferRef osd_buf = NULL;
+         bool osd_needed = false;
+ 
++        // AVFoundation can reject a format *after* accepting the sample.
++        // Back off that route while the normal layer recovery runs. A
++        // renderer failure is never a reason to stop the PiP controller.
++        if (p->opts->pip_active && p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
++            int previous = p->video_statistics.pip_presentation;
++            int64_t retry = mp_time_ns() + MP_TIME_S_TO_NS(1);
++            if (previous == AVF_PIP_REGENERATED)
++                p->pip.retry_metadata_ns = retry;
++            else if (previous == AVF_PIP_HDR10 || previous == AVF_PIP_HLG || previous == AVF_PIP_CONVERTED)
++                p->pip.retry_hdr_ns = retry;
++            else if (previous == AVF_PIP_SDR || previous == AVF_PIP_COMPOSITED)
++                p->pip.retry_overlay_ns = retry;
++        }
++
+         // Enqueue OSD immediately before matching video. Slow subtitle
+         // rendering delays both, preserving frame alignment.
+         render_osd(vo, p->next_pts);
+@@ -3740,21 +3946,30 @@ static void flip_page(struct vo *vo)
+             }
+ 
+             bool video_enqueued = enqueue_video_sample(vo, video_buf);
+-            // Do not acknowledge a PiP subtitle composition that preserved
+-            // Dolby Vision pixels deliberately rejected. The host restores
+-            // inline mode instead of starting PiP with missing subtitles.
+-            if (video_enqueued && osd_enqueued) {
+-                p->video_statistics.osd_mode = should_composite_into_video(p)
+-                    ? (p->dovi_validated_state > 0 && p->has_subtitle ? 3 : 2) : 1;
++            if (video_enqueued && (osd_enqueued || p->opts->pip_active)) {
++                bool fallback = p->pending_presentation == AVF_PIP_VIDEO_ONLY;
++                p->video_statistics.osd_mode = !should_composite_into_video(p) ? 1 :
++                    fallback ? 3 : 2;
++                p->video_statistics.pip_presentation = p->pending_presentation;
++                // Playing frames retry naturally. A paused source needs a
++                // delayed redraw without a seek, timer task or busy loop.
++                bool retry = fallback || p->pending_presentation == AVF_PIP_SDR;
++                vo->redraw_at = retry && p->playback_paused
++                    ? mp_time_ns() + MP_TIME_MS_TO_NS(500) : 0;
+             }
+         }
+ 
+         if (osd_needed && !osd_enqueued) {
+             p->osd_change_id = 0;
+             p->osd_cache_valid = false;
+-            if (p->playback_paused)
++            if (p->playback_paused && !p->opts->pip_active)
+                 vo->want_redraw = true;
+         }
++        // A failed transparent layer clear or a busy renderer should not
++        // spin the VO or strand a paused frame in the previous mode.
++        if (p->opts->pip_active && p->playback_paused &&
++            (!video_ready || !osd_enqueued))
++            vo->redraw_at = mp_time_ns() + MP_TIME_MS_TO_NS(500);
+ 
+         if (osd_buf)
+             CFRelease(osd_buf);
+@@ -3899,7 +4114,9 @@ static void clear_subtitle_cache(struct priv *p)
+ // Clear subtitle state on video change/stop.
+ static void clear_subtitle_state(struct vo *vo)
+ {
+-    clear_subtitle_cache(vo->priv);
++    struct priv *p = vo->priv;
++    p->has_subtitle_track = false;
++    clear_subtitle_cache(p);
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+@@ -3917,6 +4134,13 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+         return -1;
+     }
+ 
++    // VideoToolbox can also attach dynamic metadata to the IOSurface.
++    // Do not recycle previously generated surfaces for a different signal.
++    if (p->outputPool) CVPixelBufferPoolRelease(p->outputPool);
++    if (p->outputReservePool) CVPixelBufferPoolRelease(p->outputReservePool);
++    p->outputPool = p->outputReservePool = NULL;
++    avf_pip_release(&p->pip);
++    vo->redraw_at = 0;
+     // Clear subtitles on video reconfig.
+     clear_subtitle_state(vo);
+     sync_osd_layer_frame(vo);
+@@ -3975,6 +4199,7 @@ static void uninit(struct vo *vo)
+         p->video_format_desc = NULL;
+     }
+ 
++    avf_pip_release(&p->pip);
+     release_ci_compositor(p);
+ 
+     [p->renderer release];
+@@ -4017,6 +4242,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         sync_osd_layer_frame(vo);
+         return VO_TRUE;
+     case VOCTRL_RESET:
++        vo->redraw_at = 0;
++        if (p->pip.generator) {
++            CFRelease(p->pip.generator);
++            p->pip.generator = NULL;
++        }
+         p->dovi_validated_state = p->hdr10plus_state = 0;
+         p->video_statistics = (struct voctrl_native_video_statistics){0};
+         p->dovi_unsupported_logged = false;

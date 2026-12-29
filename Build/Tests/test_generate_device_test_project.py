@@ -49,6 +49,7 @@ class DeviceTestProjectTests(unittest.TestCase):
     def test_playback_system_opt_in_reaches_the_test_process(self):
         for key in (
             "MPVUI_RUN_NATIVE_AUDIO_TESTS",
+            "MPVUI_RUN_IOS_PIP_SYSTEM_TESTS",
             "MPVUI_RUN_DOLBY_UNDERRUN_TESTS",
             "MPVUI_RUN_HDMI_SYNC_TESTS",
             "MPVUI_RUN_AIRPLAY_AUDIO_TESTS",

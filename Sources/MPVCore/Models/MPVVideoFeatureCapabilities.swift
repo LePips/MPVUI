@@ -4,7 +4,7 @@ public enum MPVVideoFeature: String, CaseIterable, Hashable, Sendable {
     /// ASS/SSA and bitmap subtitles composed by mpv into the video frame.
     /// - Note: Unavailable for native Dolby Vision sample buffers.
     case nativeSubtitles
-    /// Graphics rasterized into the video sample, including iOS PiP overlays.
+    /// Graphics rasterized directly into the original video presentation.
     /// - Note: Unavailable for native Dolby Vision sample buffers.
     case bakedOverlays
     /// Scaling and repositioning video content within the output frame.
@@ -12,8 +12,8 @@ public enum MPVVideoFeature: String, CaseIterable, Hashable, Sendable {
     case zoomAndPan
     /// App UI placed above the inline video. It does not modify decoder pixels.
     case inlineOverlays
-    /// App-provided subtitle overlays carried into PiP. Native ASS/bitmap
-    /// composition remains separately described by `nativeSubtitles`.
+    /// Automatic picture-in-picture presentation of subtitles and app overlays.
+    /// The renderer may convert video or temporarily omit artwork when resources are unavailable.
     case pictureInPictureSubtitles
     /// Styled text and bitmap subtitles rendered by mpv during inline playback.
     /// Native Apple output uses a separate layer to preserve original video frames.
@@ -74,7 +74,8 @@ public struct MPVVideoFeatureCapabilities: Equatable, Sendable {
     public let zoomAndPan: Capability
     /// Support for SwiftUI content above the inline video.
     public let inlineOverlays: Capability
-    /// Support for app-provided subtitle overlays in picture in picture.
+    /// Support for managed subtitles and overlays in picture in picture.
+    /// This is independent of platform readiness and direct composition into the original format.
     public let pictureInPictureSubtitles: Capability
 
     package init(
@@ -109,7 +110,7 @@ public struct MPVVideoFeatureCapabilities: Equatable, Sendable {
         } else if pictureInPictureRequiresNativeOutput && backend != .sampleBuffer {
             pictureInPictureSubtitles = Capability(availability: .unavailable, restriction: .pictureInPictureRequiresNativeOutput)
         } else if pictureInPictureRequiresNativeOutput {
-            pictureInPictureSubtitles = videoCapability
+            pictureInPictureSubtitles = inlineSubtitles
         } else {
             // macOS PiP can carry the view and inline app overlays. This does
             // not mean ASS can be baked into an untouched native DV frame.
@@ -180,7 +181,7 @@ public extension MPVVideoFeatureCapabilities {
             outcome = .unavailable
 
             if unavailable.contains(where: { self[$0].restriction == .nativeDolbyVisionPreservesRPU }) {
-                reason = "Native Dolby Vision preserves unmodified RPU frames; baked subtitles, overlays, and geometry are unavailable."
+                reason = "Native Dolby Vision protects original pixels. Picture in Picture handles subtitles and overlays separately."
             } else if unavailable.contains(where: { self[$0].restriction == .nativeSurfaceCompositionUnavailable }) {
                 reason = "Native surfaces cannot compose subtitles, baked overlays, or video geometry changes."
             } else {

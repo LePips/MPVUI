@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
                 "apply",
                 "--allow-empty",
                 "--include=video/out/avfoundation_color.h",
+                "--include=video/out/avfoundation_pip.h",
                 "--include=video/out/avfoundation_color_math.h",
                 "--include=video/out/vo_avfoundation.m",
                 "--include=video/out/avfoundation_hdr10plus.h",
@@ -104,6 +105,17 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
     )
     end = vo_source.index("    // Per-frame content statistics", start)
     (work / "video/out/compositor_loop.h").write_text(vo_source[start:end])
+    pip_functions = []
+    for signature in [
+        "static bool is_p010_format(",
+        "static bool is_nv12_format(",
+        "static bool is_biplanar_yuv_format(",
+        "static CVPixelBufferRef pip_frame(",
+    ]:
+        start = vo_source.index(signature)
+        end = vo_source.index("\n}", start) + 2
+        pip_functions.append(vo_source[start:end])
+    (work / "video/out/pip_frame.h").write_text("\n\n".join(pip_functions))
     upload_functions = []
     for function in ["clear_sw_upload_metadata", "tag_sw_upload_metadata"]:
         start = vo_source.index("static void " + function + "(")
@@ -225,6 +237,7 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
     for name, ext in [
         ("color", "c"),
         ("compositor", "c"),
+        ("pip", "m"),
         ("upload_cache", "m"),
         ("pool", "m"),
         ("metadata", "m"),
@@ -255,6 +268,8 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
             "-o",
             str(output),
         ]
+        if name == "pip":
+            command += ["-framework", "Metal", "-framework", "VideoToolbox"]
         if name == "hdr10plus":
             command += [str(ffobject), str(ffmpeg / "lib/libavutil.a")]
         if name == "dovi":
@@ -272,12 +287,13 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
 
 publish_evidence(
     summary={
-        "tests": {"framework": "native", "count": 9, "outcome": "passed", "issues": 0},
+        "tests": {"framework": "native", "count": 10, "outcome": "passed", "issues": 0},
         "nativeHDR": {
             "sanitizers": ["address", "undefined"],
             "checks": [
                 "color",
                 "compositor",
+                "PiP color and fallback",
                 "upload cache",
                 "pool",
                 "metadata",

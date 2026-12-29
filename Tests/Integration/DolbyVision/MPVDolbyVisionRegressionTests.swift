@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -358,15 +359,34 @@ struct MPVDolbyVisionRegressionTests {
             #expect(player.mediaInformation.hardwareDecoder == "videotoolbox")
             #expect(layer.sampleBufferRenderer.status == .rendering)
 
-            let overlay = ImageRenderer(content: Color.white
-                .frame(width: 32, height: 32))
+            let overlay = ImageRenderer(content: Color.clear
+                .frame(width: 160, height: 90)
+                .overlay(alignment: .bottom) { Color.white.frame(width: 80, height: 6) })
 
             let bitmap = try #require(overlay.cgImage.flatMap(MPVVideoOverlayBitmap.init))
 
-            #expect(
-                await player.setPictureInPictureOverlay(bitmap) == false,
-                "The overlay API must not claim composition on unchanged Dolby Vision RPU frames."
-            )
+            player.setNativePictureInPictureComposition(true)
+            try #require(await player.setPictureInPictureOverlay(bitmap))
+            try await eventually("PiP uses a converted overlay frame") {
+                guard let frame = layer.sampleBufferRenderer.displayedPixelBuffer() else { return false }
+
+                return CVBufferCopyAttachment(frame, "DolbyVisionRPUData" as CFString, nil) == nil &&
+                    CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            }
+            if clip.isChart {
+                let converted = try #require(layer.sampleBufferRenderer.displayedPixelBuffer())
+                let image = CIImage(cvPixelBuffer: converted)
+                let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+                let chart = try #require(CIContext().createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: srgb))
+                try expectChartColors(pixels(chart))
+            }
+            player.clearPictureInPictureOverlay()
+            player.setNativePictureInPictureComposition(false)
+            try await eventually("native Profile 5 metadata returns") {
+                guard let frame = layer.sampleBufferRenderer.displayedPixelBuffer() else { return false }
+
+                return (CVBufferCopyAttachment(frame, "DolbyVisionRPUData" as CFString, nil) as? Data) == rpu
+            }
 
             print(
                 """

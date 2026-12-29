@@ -33,7 +33,7 @@ public final class MPVPictureInPictureController {
     /// The current picture-in-picture render size.
     public private(set) var renderSize: CGSize = .zero
     /// Whether the custom video overlay is hosted or accepted for native PiP
-    /// composition. iOS cannot composite overlays onto native Dolby Vision RPU frames.
+    /// composition. A frame can still fall back to video alone if conversion fails.
     public private(set) var isVideoOverlayActive = false
     /// The most recent picture-in-picture failure.
     public private(set) var lastError: MPVPlayerError?
@@ -73,6 +73,8 @@ public final class MPVPictureInPictureController {
     private var isNativeRendering = false
     @ObservationIgnored
     private var overlayMediaInformation: MPVMediaInformation?
+    @ObservationIgnored
+    private var overlayGeneration: UInt64?
     #elseif os(macOS)
     @ObservationIgnored
     private var macController: MPVMacPictureInPictureController?
@@ -177,7 +179,13 @@ public final class MPVPictureInPictureController {
 
     func attach(to surface: MPVPlatformVideoPlayer) {
         self.surface = surface
-        #if os(macOS)
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if isNativeRendering, overlaySurface !== surface {
+            removeNativeOverlay()
+            overlaySurface = surface
+            updateNativeOverlay()
+        }
+        #elseif os(macOS)
         macController?.attach(to: surface)
         #endif
         refreshPlaybackState()
@@ -254,7 +262,10 @@ public final class MPVPictureInPictureController {
 
     /// Shared entry point for AVKit's manual/automatic-start and teardown callbacks.
     func setNativeRendering(_ enabled: Bool) {
-        if enabled, !isNativeRendering {
+        guard enabled != isNativeRendering else { return }
+
+        if enabled {
+            player?.setNativePictureInPictureComposition(true)
             overlaySurface = surface
 
             let measuredWidth = surface?.videoOverlayHost?.layoutSize.width ?? 0
@@ -272,6 +283,7 @@ public final class MPVPictureInPictureController {
             // reenter invalidate() and read overlaySurface during this write.
             let retiredSurface = overlaySurface
             removeNativeOverlay()
+            player?.setNativePictureInPictureComposition(false)
             overlaySurface = nil
             overlayLayoutWidth = nil
             withExtendedLifetime(retiredSurface) {}
@@ -332,7 +344,8 @@ public final class MPVPictureInPictureController {
             rasterSize: renderSize
         )
 
-        if overlayMediaInformation != player.mediaInformation {
+        if overlayGeneration != player.mediaGeneration || overlayMediaInformation != player.mediaInformation {
+            overlayGeneration = player.mediaGeneration
             overlayMediaInformation = player.mediaInformation
 
             if let content = overlaySurface?.videoOverlay?.content {
@@ -350,6 +363,7 @@ public final class MPVPictureInPictureController {
 
         overlaySurface?.videoOverlayHost?.isHidden = false
         overlayMediaInformation = nil
+        overlayGeneration = nil
         isVideoOverlayActive = false
     }
     #endif

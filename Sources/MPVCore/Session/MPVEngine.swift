@@ -107,7 +107,7 @@ public final class MPVSession: @unchecked Sendable {
 
     // MARK: - Picture in picture
 
-    package var nativePiPCompositionRequestID: UInt64 = 0
+    package var nativePiPCompositionEnabled = false
 
     // MARK: - Diagnostics and color updates
 
