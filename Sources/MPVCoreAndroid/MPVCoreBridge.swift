@@ -72,7 +72,12 @@ public func coreSessionCreate(_ configuration: UnsafePointer<MPVCoreConfiguratio
 
     let settings = MPVSessionConfiguration(
         additionalOptions: options,
-        audio: .init(equalizer: equalizer ?? .init()),
+        audio: .init(
+            equalizer: equalizer ?? .init(),
+            gaplessPlayback: setting(MPVAudioConfiguration.GaplessPlayback.self, "gaplessPlayback", in: fields) ?? .automatic,
+            prefetchesNextPlaylistEntry: fields["prefetchesNextPlaylistEntry"]?.bool ?? false,
+            replayGain: setting(MPVAudioConfiguration.ReplayGain.self, "replayGain", in: fields) ?? .disabled
+        ),
         automaticallyPlays: fields["autoPlay"]?.bool ?? (value.auto_play != 0),
         cache: .init(
             mode: setting(MPVCacheConfiguration.Mode.self, "mode", in: cache) ?? .automatic,

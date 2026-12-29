@@ -433,9 +433,9 @@ package extension MPVSession {
             reusing: latestSnapshot.mediaInformation.tracks
         )
 
-        // A route change can temporarily make the native track list unavailable.
-        // Keep the last known selection until mpv reports the new tracks.
-        if tracks.isEmpty, isLoading || (isFileLoaded && !latestSnapshot.mediaInformation.tracks.isEmpty) {
+        // Keep an active selection when a route change temporarily hides the tracks.
+        // An unselected list must not carry stale metadata into the next item.
+        if tracks.isEmpty, isLoading || (isFileLoaded && latestSnapshot.mediaInformation.tracks.contains(where: \.isSelected)) {
             return
         }
 

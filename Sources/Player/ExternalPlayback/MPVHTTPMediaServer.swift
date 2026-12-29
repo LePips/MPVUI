@@ -21,10 +21,16 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
         case bytes(Data)
         case segment(FileHandle, remaining: Int)
+        case encrypted(MPVHLSEncryptedSegment)
 
         func nextChunk() -> (data: Data, rest: Body)? {
             let limit = 256 * 1024
             switch self {
+            case let .encrypted(segment):
+                guard let data = segment.nextChunk() else { return nil }
+
+                return (data, self)
+
             case let .bytes(data):
                 guard !data.isEmpty else { return nil }
 
@@ -42,6 +48,7 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
     private static let firstMediaSequence = Data("\n#EXT-X-MEDIA-SEQUENCE:0\n".utf8)
     private static let endList = Data("\n#EXT-X-ENDLIST".utf8)
     private let directory: URL
+    private let encryption: MPVHLSEncryption?
     private let token = UUID().uuidString
     private let queue = DispatchQueue(label: "com.lepips.MPVUI.media-server", qos: .utility)
     private var listener: NWListener?
@@ -49,8 +56,9 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
     private var startContinuation: CheckedContinuation<URL, Error>?
     private var isStopped = false
 
-    init(directory: URL) {
+    init(directory: URL, encryption: MPVHLSEncryption? = nil) {
         self.directory = directory
+        self.encryption = encryption
     }
 
     deinit {
@@ -58,8 +66,13 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         connections.values.forEach { $0.cancel() }
     }
 
-    static func response(to request: Data, directory: URL, token: String) -> Data {
-        var (response, body) = responseParts(to: requestHeader(in: request) ?? request, directory: directory, token: token)
+    static func response(to request: Data, directory: URL, token: String, encryption: MPVHLSEncryption? = nil) -> Data {
+        var (response, body) = responseParts(
+            to: requestHeader(in: request) ?? request,
+            directory: directory,
+            token: token,
+            encryption: encryption
+        )
         while let (data, rest) = body.nextChunk() {
             response.append(data)
             body = rest
@@ -97,7 +110,18 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         return start ..< (min(end, count - 1) + 1)
     }
 
-    static func localAddress() throws -> String {
+    // Personal Hotspot can provide the receiver's LAN while Wi-Fi is disconnected.
+    // Only consider a private IPv4 bridge. Never advertise a cellular or VPN address.
+    static func isHotspotCandidate(interface: String, flags: UInt32, address: String) -> Bool {
+        let required = UInt32(IFF_UP | IFF_RUNNING | IFF_BROADCAST)
+        guard interface.hasPrefix("bridge"), flags & required == required,
+              flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+              let bytes = IPv4Address(address)?.rawValue else { return false }
+
+        return bytes[0] == 10 || (bytes[0] == 172 && (16 ... 31).contains(bytes[1])) || (bytes[0] == 192 && bytes[1] == 168)
+    }
+
+    private static func localAddress() throws -> (host: String, hotspot: Bool) {
         var addresses: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addresses) == 0 else { throw ServerError("Cannot inspect the local network.") }
 
@@ -105,12 +129,13 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
         var cursor = addresses
         var ipv6: String?
+        var hotspot: String?
 
         while let interface = cursor?.pointee {
             cursor = interface.ifa_next
 
-            guard String(cString: interface.ifa_name).hasPrefix("en"),
-                  interface.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING),
+            let name = String(cString: interface.ifa_name)
+            guard interface.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING),
                   let address = interface.ifa_addr else { continue }
 
             let family = Int32(address.pointee.sa_family)
@@ -123,8 +148,17 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
             let value = String(decoding: hostname.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
 
+            guard name.hasPrefix("en") else {
+                #if os(iOS) && !targetEnvironment(macCatalyst) && !targetEnvironment(simulator)
+                if family == AF_INET, isHotspotCandidate(interface: name, flags: interface.ifa_flags, address: value) {
+                    hotspot = value
+                }
+                #endif
+                continue
+            }
+
             if family == AF_INET {
-                return value
+                return (value, false)
             }
 
             if !value.hasPrefix("fe80:") {
@@ -132,8 +166,11 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             }
         }
 
+        if let hotspot {
+            return (hotspot, true)
+        }
         if let ipv6 {
-            return ipv6
+            return (ipv6, false)
         }
 
         throw ServerError("Connect to Wi-Fi or Ethernet so the AirPlay receiver can reach the converted stream.")
@@ -146,7 +183,12 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         return bytes[..<delimiter.lowerBound]
     }
 
-    private static func responseParts(to request: Data, directory: URL, token: String) -> (header: Data, body: Body) {
+    private static func responseParts(
+        to request: Data,
+        directory: URL,
+        token: String,
+        encryption: MPVHLSEncryption?
+    ) -> (header: Data, body: Body) {
         func response(
             _ status: String,
             headers: [String: String] = [:],
@@ -201,8 +243,8 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
         // Both the renderer and the native packager can serve a growing media playlist.
         var playlist: Data?
-        if filename.hasSuffix(".m3u8"), info.st_size > 0 {
-            guard var contents = try? file.read(upToCount: Int(info.st_size)), contents.count == info.st_size else {
+        if filename.hasSuffix(".m3u8") {
+            guard info.st_size > 0, var contents = try? file.read(upToCount: Int(info.st_size)), contents.count == info.st_size else {
                 return response("404 Not Found")
             }
 
@@ -211,9 +253,10 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             if let firstWindow = contents.range(of: firstMediaSequence), contents.range(of: endList) == nil {
                 contents.insert(contentsOf: "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".utf8, at: firstWindow.upperBound)
             }
-            playlist = contents
+            playlist = encryption?.playlist(contents) ?? contents
         }
-        let count = playlist?.count ?? Int(info.st_size)
+        let size = Int(info.st_size)
+        let count = playlist?.count ?? (encryption == nil ? size : MPVHLSEncryptedSegment.ciphertextCount(for: size))
 
         var headers = [
             "Content-Type": filename.hasSuffix("m3u8") ? "application/vnd.apple.mpegurl" : filename
@@ -248,6 +291,13 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
         if let playlist {
             return response(status, headers: headers, body: .bytes(playlist[range]))
         }
+        if let encryption {
+            guard let segment = encryption.segment(file: file, name: filename, count: size, range: range) else {
+                return response("500 Internal Server Error")
+            }
+
+            return response(status, headers: headers, body: .encrypted(segment))
+        }
         if range.lowerBound > 0 {
             do {
                 try file.seek(toOffset: UInt64(range.lowerBound))
@@ -259,7 +309,7 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
     }
 
     func start(advertisedHost: String? = nil) async throws -> URL {
-        let host = try advertisedHost ?? Self.localAddress()
+        let (host, hotspot) = try advertisedHost.map { ($0, false) } ?? Self.localAddress()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -270,6 +320,9 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
                     do {
                         let parameters = NWParameters.tcp
+                        if hotspot {
+                            parameters.acceptLocalOnly = true
+                        }
                         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: .any)
                         let listener = try NWListener(using: parameters)
                         self.listener = listener
@@ -400,7 +453,7 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
     private func respond(_ id: UUID, request: Data) {
         guard let connection = connections[id] else { return }
 
-        let response = Self.responseParts(to: request, directory: directory, token: token)
+        let response = Self.responseParts(to: request, directory: directory, token: token, encryption: encryption)
 
         connection.send(content: response.header, completion: .contentProcessed { [weak self] error in
             guard error == nil else { self?.close(id)
@@ -417,6 +470,11 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             return
         }
 
+        // Yield to other connections while encrypting a prefix before a requested range.
+        if data.isEmpty {
+            queue.async { [weak self] in self?.sendBody(id, body: rest) }
+            return
+        }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard error == nil else { self?.close(id)
                 return

@@ -1932,7 +1932,7 @@ class PlaybackIntegrationTest {
         startTime: Double? = null,
         sourceUrl: String? = null,
         duringPlayback: ((MPVPlayer) -> Unit)? = null,
-        equalizer: AudioEqualizer = AudioEqualizer(),
+        audio: AudioConfiguration = AudioConfiguration(gaplessPlayback = AudioConfiguration.GaplessPlayback.DISABLED),
         checkState: (PlaybackSnapshot) -> Unit,
     ): ByteArray {
         val context = instrumentation.targetContext
@@ -1945,10 +1945,9 @@ class PlaybackIntegrationTest {
                 "audio-format" to "s16",
                 "audio-samplerate" to "48000",
                 "audio-channels" to "mono",
-                "gapless-audio" to "no",
             )
             MPVPlayer(context, PlayerConfiguration(
-                audio = AudioConfiguration(AudioConfiguration.AudioSession.HOST_MANAGED, equalizer),
+                audio = audio.copy(audioSession = AudioConfiguration.AudioSession.HOST_MANAGED),
                 hardwareDecoding = HardwareDecoding.DISABLED,
                 additionalOptions = defaults + options,
             )).use { player ->
@@ -1982,7 +1981,8 @@ class PlaybackIntegrationTest {
         val name = "audio-flac.flac"
         val curve = AudioEqualizer(isEnabled = true, bands = listOf(AudioEqualizer.Band(220.0, 6.0, 30.0)),
             preamp = -2.0, automaticHeadroom = false)
-        fun capture(value: AudioEqualizer) = capturePcmBytes(name, mapOf("audio-channels" to "stereo"), equalizer = value) {
+        fun capture(value: AudioEqualizer) = capturePcmBytes(name, mapOf("audio-channels" to "stereo"),
+            audio = AudioConfiguration(equalizer = value, gaplessPlayback = AudioConfiguration.GaplessPlayback.DISABLED)) {
             assertEquals(value, it.audioEqualizer)
         }
         fun power(bytes: ByteArray, channel: Int): Double {
@@ -2051,8 +2051,10 @@ class PlaybackIntegrationTest {
         val name = "audio-flac-gapless.m3u"
         fixture("audio-flac-gapless-01.flac")
         fixture("audio-flac-gapless-02.flac")
-        val options = mapOf("ad" to "flac,-", "gapless-audio" to "yes", "audio-channels" to "stereo")
-        val samples = capturePcmBytes(name, options) { state ->
+        val options = mapOf("ad" to "flac,-", "audio-channels" to "stereo")
+        val audio = AudioConfiguration(gaplessPlayback = AudioConfiguration.GaplessPlayback.ENABLED,
+            prefetchesNextPlaylistEntry = true, replayGain = AudioConfiguration.ReplayGain.ALBUM)
+        val samples = capturePcmBytes(name, options, audio = audio) { state ->
             assertContainer(name, "flac", state)
             assertEquals("flac", state.audioTracks.single { it.isSelected }.codec)
             assertTrue("the playlist ended after the second track", state.title.contains("audio-flac-gapless-02"))

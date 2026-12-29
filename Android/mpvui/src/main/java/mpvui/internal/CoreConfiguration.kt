@@ -23,6 +23,9 @@ internal fun PlayerConfiguration.coreRecord(context: Context): ByteArray {
         "hdrPolicy" to hdrPolicy.name.lowercase(), "logLevel" to logLevel.mpvName,
         "additionalOptions" to options,
         "audioEqualizer" to audio.equalizer.coreFields(),
+        "gaplessPlayback" to audio.gaplessPlayback.mpvName,
+        "prefetchesNextPlaylistEntry" to audio.prefetchesNextPlaylistEntry,
+        "replayGain" to audio.replayGain.mpvName,
         "rebufferSeconds" to rebufferSeconds,
         "cache" to mapOf(
             "mode" to cache.mode.mpvName, "maximumBytes" to cache.maximumBytes, "maximumBackBytes" to cache.maximumBackBytes,

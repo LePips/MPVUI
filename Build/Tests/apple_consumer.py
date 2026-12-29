@@ -67,6 +67,11 @@ import SwiftUI
             renderingQuality: .init(isDebandingEnabled: true)
         )
         let player = MPVPlayer(configuration: configuration)
+        let music = MPVAudioConfiguration(gaplessPlayback: .enabled, prefetchesNextPlaylistEntry: true, replayGain: .album)
+        let queue = MPVAudioQueue(configuration: .init(audio: music), crossfadeDuration: .seconds(4))
+        let _: ([URL], Bool?) -> Void = queue.load
+        let _: (MPVMediaSource) -> Void = queue.enqueue
+        precondition(queue.snapshot.state == .idle && queue.crossfadeDuration == .seconds(4))
         // These method references and command payloads are used by existing Swift clients.
         let _: (Duration) -> Void = player.seek(to:)
         let _: (Duration) -> Void = player.seek(by:)

@@ -53,6 +53,28 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
         }
     }
 
+    /// Audio output reuse between entries in a playlist opened by mpv.
+    public enum GaplessPlayback: String, CaseIterable, Sendable {
+
+        /// Reuse the output when the decoded formats are compatible.
+        case automatic = "weak"
+        /// Keep the first output format, resampling subsequent tracks as needed.
+        case enabled = "yes"
+        /// Drain and reopen the output between entries.
+        case disabled = "no"
+    }
+
+    /// Loudness adjustment using gain tags embedded in the source.
+    public enum ReplayGain: String, CaseIterable, Sendable {
+
+        /// Preserve the recorded levels.
+        case disabled = "no"
+        /// Adjust each track independently.
+        case track
+        /// Preserve relative levels within an album, falling back to track gain.
+        case album
+    }
+
     /// Audio-session ownership on iOS and tvOS. Defaults to `.automatic`.
     public let audioSession: AudioSession
 
@@ -69,18 +91,33 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
     /// Initial curve, retained until the session receives a live equalizer change.
     public let equalizer: MPVAudioEqualizer
 
+    /// Output reuse for native playlists. Slow loads can still interrupt playback.
+    public let gaplessPlayback: GaplessPlayback
+
+    /// Open the following native playlist entry once the current input is fully read.
+    public let prefetchesNextPlaylistEntry: Bool
+
+    /// Which embedded loudness adjustment to apply before playback.
+    public let replayGain: ReplayGain
+
     /// Creates the audio settings for a playback session.
     public init(
         audioSession: AudioSession = .automatic,
         dolbyDecoding: DolbyDecoding = .automatic,
         spatialization: Spatialization = .automatic,
         isLevelMeteringEnabled: Bool = false,
-        equalizer: MPVAudioEqualizer = .init()
+        equalizer: MPVAudioEqualizer = .init(),
+        gaplessPlayback: GaplessPlayback = .automatic,
+        prefetchesNextPlaylistEntry: Bool = false,
+        replayGain: ReplayGain = .disabled
     ) {
         self.audioSession = audioSession
         self.dolbyDecoding = dolbyDecoding
         self.spatialization = spatialization
         self.isLevelMeteringEnabled = isLevelMeteringEnabled
         self.equalizer = equalizer
+        self.gaplessPlayback = gaplessPlayback
+        self.prefetchesNextPlaylistEntry = prefetchesNextPlaylistEntry
+        self.replayGain = replayGain
     }
 }

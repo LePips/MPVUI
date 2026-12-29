@@ -9,7 +9,8 @@ import SwiftUI
 /// Opening or dismissing the picker while playing locally does not prepare media.
 /// Keep ``MPVVideoPlayer`` in the view hierarchy and use ``MPVPlayer`` for playback controls.
 /// Selecting the local device returns playback to mpv. Preparation errors appear in
-/// ``MPVExternalPlaybackController/lastError``.
+/// ``MPVExternalPlaybackController/lastError``. When a receiver rejects encrypted HLS,
+/// present ``MPVExternalPlaybackController/unencryptedStreamingRequest`` for explicit approval.
 @MainActor
 public struct MPVRoutePicker {
 

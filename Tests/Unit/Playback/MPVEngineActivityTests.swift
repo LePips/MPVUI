@@ -374,6 +374,22 @@ struct MPVEngineActivityTests {
     }
 
     @Test
+    func `temporary loss of native tracks retains the active audio selection`() {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        engine.queue.sync {
+            engine.playbackRequestIsActive = true
+            engine.isFileLoaded = true
+            let playing = MPVMediaInformation(
+                title: "Current song",
+                tracks: [.init(id: 1, type: .audio, isSelected: true)]
+            )
+            engine.latestSnapshot.mediaInformation = playing
+            sendProperty("track-list", to: engine)
+            #expect(engine.latestSnapshot.mediaInformation == playing)
+        }
+    }
+
+    @Test
     func `reconfiguration shares a track refresh and keeps container metadata until invalidated`() throws {
         let engine = MPVSession(configuration: .init()) { _ in }
         let handle = try #require(mpv_create())

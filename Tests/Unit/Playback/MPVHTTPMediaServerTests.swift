@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
@@ -5,6 +6,23 @@ import Testing
 
 @Suite(.tags(.unit))
 struct MPVHTTPMediaServerTests {
+
+    @Test
+    func `hotspot fallback requires a running private IPv4 bridge`() {
+        let flags = UInt32(IFF_UP | IFF_RUNNING | IFF_BROADCAST)
+        for address in ["172.20.10.1", "192.168.1.1", "10.0.0.1"] {
+            #expect(MPVHTTPMediaServer.isHotspotCandidate(interface: "bridge100", flags: flags, address: address))
+        }
+        for address in ["172.15.0.1", "172.32.0.1", "169.254.1.1", "127.0.0.1", "203.0.113.1", "fe80::1", ""] {
+            #expect(!MPVHTTPMediaServer.isHotspotCandidate(interface: "bridge100", flags: flags, address: address))
+        }
+        for name in ["pdp_ip0", "utun0", "lo0", "en0"] {
+            #expect(!MPVHTTPMediaServer.isHotspotCandidate(interface: name, flags: flags, address: "172.20.10.1"))
+        }
+        for invalid in [flags & ~UInt32(IFF_RUNNING), flags | UInt32(IFF_LOOPBACK), flags | UInt32(IFF_POINTOPOINT)] {
+            #expect(!MPVHTTPMediaServer.isHotspotCandidate(interface: "bridge0", flags: invalid, address: "172.20.10.1"))
+        }
+    }
 
     @Test
     @MainActor

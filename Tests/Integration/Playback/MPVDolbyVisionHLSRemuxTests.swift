@@ -196,7 +196,6 @@ struct MPVDolbyVisionHLSRemuxTests {
         layer.frame = fixture.surface.bounds
         fixture.surface.layer?.addSublayer(layer)
         defer { layer.removeFromSuperlayer() }
-        playback.allowsUnencryptedLocalStreaming = true
         try await playback.start()
         try #require(playback.preparationPlan?.method == .remuxing)
         let original = try #require(playback.systemPlayer.currentItem)
@@ -217,7 +216,7 @@ struct MPVDolbyVisionHLSRemuxTests {
         #expect(replacement !== original)
         #expect(fixture.player.isPaused)
         #expect(abs(fixture.player.position.seconds - 1) < 0.2)
-        #expect(playback.allowsUnencryptedLocalStreaming)
+        #expect(!playback.allowsUnencryptedLocalStreaming)
         rejectOriginal()
         await Task.yield()
         #expect(playback.systemPlayer.currentItem === replacement)

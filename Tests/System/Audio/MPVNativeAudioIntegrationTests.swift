@@ -16,6 +16,33 @@ struct MPVNativeAudioIntegrationTests {
 
     private typealias Session = NativeAudioSession
 
+    @Test
+    func `queued crossfade advances both muted AVFoundation outputs and releases the old renderer`() async throws {
+        let queue = MPVAudioQueue(configuration: .init(volume: 0), crossfadeDuration: .seconds(1.5))
+        defer { queue.stop() }
+        queue.setMuted(true)
+        try queue.load([TestPaths.testMedia("audio-flac.flac"), TestPaths.testMedia("audio-pcm-float-44100.wav")])
+        try await eventually("both native audio clocks advance during the overlap", timeout: .seconds(15)) {
+            if let failure = queue.snapshot.error ?? queue.nextItemError {
+                throw failure
+            }
+            guard let current = queue.current?.session, let next = queue.next?.session else { return false }
+
+            return queue.crossfadeProgress != nil && next.snapshot.position > .milliseconds(100)
+                && current.snapshot.state == .playing && next.snapshot.state == .playing
+                && current.snapshot.isMuted && next.snapshot.isMuted
+                && current.queue.sync { current.getString("current-ao") } == "avfoundation"
+                && next.queue.sync { next.getString("current-ao") } == "avfoundation"
+        }
+        let outgoing = try #require(queue.current?.session)
+        let incoming = try #require(queue.next?.session)
+        try await eventually("the new renderer continues after the handoff") {
+            queue.currentIndex == 1 && queue.snapshot.position > .seconds(1)
+        }
+        #expect(queue.current?.session === incoming)
+        #expect(outgoing.snapshot.isClosed)
+    }
+
     @Test(.enabled(
         if: ProcessInfo.processInfo.environment["MPVUI_DOLBY_AUDIO_REFERENCE"] != nil,
         "Set MPVUI_DOLBY_AUDIO_REFERENCE to a verified E-AC-3/JOC file or URL."

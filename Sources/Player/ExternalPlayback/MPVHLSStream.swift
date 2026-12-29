@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import MPVCore
 #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -22,6 +23,8 @@ final class MPVHLSStream {
     private var transcoder: MPVMediaTranscoder?
     private let directory: URL
     private let server: MPVHTTPMediaServer
+    private let encryption: MPVHLSEncryption?
+
     private var updatesTask: Task<Void, Never>?
     private var encodedPosition: Double
     private var playbackPosition: Double
@@ -33,11 +36,15 @@ final class MPVHLSStream {
     @MPVMainActorResource
     private var applicationObservers: [NSObjectProtocol] = []
 
+    var isEncrypted: Bool {
+        encryption != nil
+    }
+
     var isTranscoding: Bool {
         preparationPlan?.isTranscoding ?? false
     }
 
-    init(startTime: Duration) throws {
+    init(startTime: Duration, allowsUnencryptedStreaming: Bool = false) throws {
         self.startTime = startTime
         encodedPosition = startTime.seconds
         playbackPosition = startTime.seconds
@@ -47,13 +54,15 @@ final class MPVHLSStream {
             .appendingPathComponent("MPVUI-Stream-\(UUID().uuidString)", isDirectory: true)
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        server = MPVHTTPMediaServer(directory: directory)
+        encryption = allowsUnencryptedStreaming ? nil : MPVHLSEncryption()
+        server = MPVHTTPMediaServer(directory: directory, encryption: encryption)
     }
 
     nonisolated deinit {
         guard !isStopped else { return }
 
         updatesTask?.cancel()
+        encryption?.expire()
         performMainActorCleanup { [_applicationObservers, transcoder, packager, server, directory] in
             _applicationObservers.wrappedValue.forEach { NotificationCenter.default.removeObserver($0) }
             _applicationObservers.release()
@@ -84,6 +93,10 @@ final class MPVHLSStream {
             }
         }
         return peak
+    }
+
+    func asset(url: URL) -> AVURLAsset {
+        encryption?.asset(url: url) ?? AVURLAsset(url: url)
     }
 
     func start(source: URL, options: [String: String], toneMapHDR: Bool = false, advertisedHost: String? = nil) async throws -> URL {
@@ -267,6 +280,7 @@ final class MPVHLSStream {
         applicationObservers.removeAll()
         updatesTask?.cancel()
         updatesTask = nil
+        encryption?.expire()
         await server.stop()
         await packager?.stop()
         await transcoder?.stop()

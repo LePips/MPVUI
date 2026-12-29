@@ -94,7 +94,7 @@ struct MPVExternalPlaybackTests {
 
     @Test(arguments: playbackMedia)
     func `incompatible codecs convert and compatible HDR remuxes into playable system video`(_ name: String) async throws {
-        let stream = try MPVHLSStream(startTime: .seconds(1))
+        let stream = try MPVHLSStream(startTime: .seconds(1), allowsUnencryptedStreaming: true)
         let fixture = PlaybackFixture()
         defer { fixture.close() }
 
@@ -176,7 +176,7 @@ struct MPVExternalPlaybackTests {
     }
 
     @Test
-    func `local streaming requires consent and revocation restores local playback`() async throws {
+    func `local streaming encrypts by default and plaintext consent is revocable`() async throws {
         let fixture = PlaybackFixture()
         defer { fixture.close() }
         try await fixture.loadPaused(TestPaths.multitrackMedia)
@@ -185,15 +185,29 @@ struct MPVExternalPlaybackTests {
 
         #expect(!playback.allowsUnencryptedLocalStreaming)
         #expect(try await playback.makePreparationPlan().requiresLocalHLS)
+        #if targetEnvironment(simulator)
+        // Simulator AVPlayer passes the key URI to the network stack instead of ClearKey.
         await #expect(throws: MPVExternalPlaybackController.localStreamingPermissionRequired) {
             try await playback.start()
         }
-        #expect(playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired)
         #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+        #else
+        try await playback.start()
+        let secureAsset = try #require(playback.systemPlayer.currentItem?.asset as? AVURLAsset)
+        let path = secureAsset.url.deletingLastPathComponent().appendingPathComponent("media.m3u8")
+        let (playlist, _) = try await URLSession.shared.data(from: path)
+        #expect(String(decoding: playlist, as: UTF8.self).contains("#EXT-X-KEY:METHOD=AES-128"))
+        #expect(!playback.allowsUnencryptedLocalStreaming && playback.isPrepared)
+        playback.stop()
+        #endif
+        try await eventually("local playback recovers after encrypted handoff") { fixture.player.isPlaybackReady }
 
         playback.allowsUnencryptedLocalStreaming = true
         try await playback.start()
         let asset = try #require(playback.systemPlayer.currentItem?.asset as? AVURLAsset)
+        let clearPath = asset.url.deletingLastPathComponent().appendingPathComponent("media.m3u8")
+        let (clear, _) = try await URLSession.shared.data(from: clearPath)
+        #expect(!String(decoding: clear, as: UTF8.self).contains("#EXT-X-KEY"))
         let request = URLRequest(url: asset.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
         let (_, response) = try await URLSession.shared.data(for: request)
         #expect((response as? HTTPURLResponse)?.statusCode == 200)
@@ -229,9 +243,22 @@ struct MPVExternalPlaybackTests {
         #expect(player.externalPlayback.preparationPlan == nil)
         #expect(player.externalPlayback.systemPlayer.currentItem == nil)
 
+        #if targetEnvironment(simulator)
         player.externalPlayback.allowsUnencryptedLocalStreaming = true
+        #endif
         try await player.externalPlayback.start()
 
+        #if !targetEnvironment(simulator)
+        func keyTag() async throws -> String {
+            let asset = try #require(player.externalPlayback.systemPlayer.currentItem?.asset as? AVURLAsset)
+            let url = remux ? asset.url.deletingLastPathComponent().appendingPathComponent("media.m3u8") : asset.url
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let playlist = String(decoding: data, as: UTF8.self)
+            let tag = try #require(playlist.split(separator: "\n").first { $0.hasPrefix("#EXT-X-KEY:METHOD=AES-128,") })
+            return try String(#require(tag.split(separator: ",").first { $0.hasPrefix("URI=") }))
+        }
+        let firstKey = try await keyTag()
+        #endif
         #expect(player.externalPlayback.preparationPlan == plan)
         #expect(player.externalPlayback.isTranscoding == !remux)
         #expect(player.isPaused)
@@ -261,6 +288,10 @@ struct MPVExternalPlaybackTests {
             #expect(player.externalPlayback.isPrepared && player.isPaused)
         }
 
+        #if !targetEnvironment(simulator)
+        #expect(try await keyTag() != firstKey)
+        #expect(!player.externalPlayback.allowsUnencryptedLocalStreaming)
+        #endif
         #expect(player.currentChapterIndex == 0)
         player.setMuted(true)
         player.play()
@@ -666,7 +697,7 @@ struct MPVExternalPlaybackTests {
         }
         #expect(try await player.externalPlayback.makePreparationPlan().method == .remuxing)
         let options = await player.externalPlaybackOptions()
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
         do {
             let url = try await stream.start(source: source, packaging: options, advertisedHost: "127.0.0.1")
             let file = try await downloadFirstFragment(from: url)
@@ -737,6 +768,7 @@ struct MPVExternalPlaybackTests {
         let player = fixture.player
         let playback = player.externalPlayback
         playback.updateAirPlayRoute(isSelected: true)
+        try await rejectEncryptedItem(playback)
         try await eventually("the permission request returns playback to mpv") {
             playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired
                 && !playback.controlsPlayback && player.isPlaybackReady && player.isPaused
@@ -763,6 +795,7 @@ struct MPVExternalPlaybackTests {
         let playback = player.externalPlayback
         playback.updateAirPlayRoute(isSelected: true)
         player.load(TestPaths.multitrackMedia, playAutomatically: true)
+        try await rejectEncryptedItem(playback)
         try await eventually("only the receiver may autoplay after permission") {
             playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired
                 && !playback.controlsPlayback && player.isPlaybackReady && player.isPaused
@@ -870,7 +903,7 @@ struct MPVExternalPlaybackTests {
 
     @Test
     func `Matroska remuxes to fragmented MP4 HLS with playable segments`() async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             let url = try await stream.start(
@@ -924,7 +957,7 @@ struct MPVExternalPlaybackTests {
         let plan = try await MPVMediaPackager().inspect(source: source, startTime: .zero, options: options)
         #expect(plan.method == (forceAAC ? .audioTranscoding : .remuxing))
 
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
         do {
             let url = try await stream.start(source: source, packaging: options, advertisedHost: "127.0.0.1")
             #expect(stream.preparationPlan == plan)
@@ -963,7 +996,7 @@ struct MPVExternalPlaybackTests {
         configuration: Data
     ) async throws {
         let source = try TestPaths.testMedia(name)
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
         do {
             let url = try await stream.start(source: source, options: [:], advertisedHost: "127.0.0.1")
             #expect(stream.preparationPlan?.method == .remuxing)
@@ -995,7 +1028,7 @@ struct MPVExternalPlaybackTests {
 
     @Test
     func `unsupported selected audio converts while video stays compressed`() async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             var options = MPVMediaPackagingOptions(mpv: ["sid": "no"])
@@ -1028,7 +1061,7 @@ struct MPVExternalPlaybackTests {
 
     @Test
     func `unsupported video converts while Dolby surround stays compressed`() async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             let url = try await stream.start(
@@ -1063,7 +1096,7 @@ struct MPVExternalPlaybackTests {
 
     @Test(arguments: ["audio-ac3-5.1.mka", "audio-eac3-5.1.mka", "audio-pcm-5.1.mka", "audio-pcm-7.1.mka"])
     func `surround audio is copied or converted without a stereo downmix`(_ name: String) async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             let url = try await stream.start(source: TestPaths.testMedia(name), options: ["sid": "no"], advertisedHost: "127.0.0.1")
@@ -1095,7 +1128,7 @@ struct MPVExternalPlaybackTests {
 
     @Test(arguments: ["color-hdr10.mkv", "color-hlg.mkv", "dolby-vision-p5-hls.mp4", "dolby-vision-p81-hls.mp4", "dolby-vision-p84.mp4"])
     func `HEVC remux preserves HDR signaling`(_ name: String) async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             let url = try await stream.start(source: TestPaths.testMedia(name), options: ["sid": "no"], advertisedHost: "127.0.0.1")
@@ -1188,7 +1221,7 @@ struct MPVExternalPlaybackTests {
 
     @Test(arguments: ["baseline.mp4", "dolby-vision-p84.mp4"])
     func `remux copies compressed video packets exactly`(_ name: String) async throws {
-        let stream = try MPVHLSStream(startTime: .zero)
+        let stream = try MPVHLSStream(startTime: .zero, allowsUnencryptedStreaming: true)
 
         do {
             let url = try await stream.start(source: TestPaths.testMedia(name), options: ["sid": "no"], advertisedHost: "127.0.0.1")
@@ -1463,6 +1496,23 @@ struct MPVExternalPlaybackTests {
         #expect(try await player.externalPlayback.makePreparationPlan().method == .directPlayback)
         #expect(player.externalPlayback.lastError == nil && player.externalPlayback.preparationPlan == nil)
         #expect(player.isPaused)
+    }
+
+    private func rejectEncryptedItem(_ playback: MPVExternalPlaybackController) async throws {
+        try await eventually("the selected destination accepts or rejects the key", timeout: .seconds(10)) {
+            playback.isPrepared || playback.lastError != nil
+        }
+        try #require(!playback.allowsUnencryptedLocalStreaming)
+        if playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired {
+            return
+        }
+
+        let item = try #require(playback.systemPlayer.currentItem)
+        NotificationCenter.default.post(
+            name: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: AVError(.contentIsProtected)]
+        )
     }
 
     private func routeFixture() -> PlaybackFixture {

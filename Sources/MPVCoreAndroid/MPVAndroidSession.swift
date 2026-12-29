@@ -29,15 +29,28 @@ public enum MPVAndroidSession {
         makeSession(configuration: configuration, isLowPowerModeEnabled: isLowPowerModeEnabled, prepareHandle: { _ in 0 })
     }
 
+    /// Creates an audio queue for a Swift host that manages Android audio focus.
+    @MainActor
+    public static func makeAudioQueue(
+        configuration: MPVSessionConfiguration = .init(videoOutput: .gpu),
+        crossfadeDuration: Duration = .zero
+    ) -> MPVAudioQueue {
+        MPVAudioQueue(settings: configuration, platform: platformServices(), crossfadeDuration: crossfadeDuration)
+    }
+
     package static func makeSession(
         configuration: MPVSessionConfiguration,
         isLowPowerModeEnabled: Bool,
         prepareHandle: @escaping @Sendable (OpaquePointer) -> Int32
     ) -> MPVSession {
-        var platform = MPVPlatformServices()
+        var platform = platformServices()
         platform.lowPowerMode = { isLowPowerModeEnabled }
         platform.prepareHandle = prepareHandle
+        return MPVSession(settings: configuration, platform: platform)
+    }
 
+    private static func platformServices() -> MPVPlatformServices {
+        var platform = MPVPlatformServices()
         platform.mediaPath = { url in
             let path = url.isFileURL ? url.path : url.absoluteString
 
@@ -80,6 +93,6 @@ public enum MPVAndroidSession {
             ]
         }
 
-        return MPVSession(settings: configuration, platform: platform)
+        return platform
     }
 }

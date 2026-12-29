@@ -163,6 +163,9 @@ package extension MPVSession {
             )
 
             try setInitialOption("loop-file", value: configuration.isLoopingEnabled ? "inf" : "no")
+            try setInitialOption("gapless-audio", value: configuration.audio.gaplessPlayback.rawValue)
+            try setInitialOption("prefetch-playlist", value: configuration.audio.prefetchesNextPlaylistEntry ? "yes" : "no")
+            try setInitialOption("replaygain", value: configuration.audio.replayGain.rawValue)
             try setInitialOption("volume", value: Self.format(configuration.volume))
             try setInitialOption("speed", value: Self.format(configuration.playbackRate))
 

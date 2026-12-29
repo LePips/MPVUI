@@ -80,16 +80,23 @@ struct MPVAirPlayRoutePickerTests {
             previousWindow?.makeKey()
         }
 
-        func play(_ url: URL, audioOnly: Bool, playAutomatically: Bool = true) async throws {
+        func play(_ url: URL, audioOnly: Bool, playAutomatically: Bool = true, remux: Bool = false) async throws {
             // Only the mounted picker and the real route notifications may initiate handoff.
             player.load(url, playAutomatically: playAutomatically)
             let timeout: Duration = playAutomatically ? .seconds(30) : .seconds(90)
             try await eventually("the selected route prepares \(url.lastPathComponent)", timeout: timeout) {
                 try #require(player.lastError == nil && external.lastError == nil)
-                return external.isPrepared && (receiver.currentItem?.asset as? AVURLAsset)?.url == url
+                return external.isPrepared && (remux || (receiver.currentItem?.asset as? AVURLAsset)?.url == url)
             }
             let item = try #require(receiver.currentItem)
             try #require(receiver.isMuted && external.isAudioOnly == audioOnly)
+            if remux {
+                try #require(!external.allowsUnencryptedLocalStreaming && external.preparationPlan?.method == .remuxing)
+                let asset = try #require(item.asset as? AVURLAsset)
+                let playlist = asset.url.deletingLastPathComponent().appendingPathComponent("media.m3u8")
+                let (data, _) = try await URLSession.shared.data(from: playlist)
+                try #require(String(decoding: data, as: UTF8.self).contains("#EXT-X-KEY:METHOD=AES-128"))
+            }
             let artwork = player.videoTracks.first { $0.isStillImage }
             defer {
                 print(
@@ -122,7 +129,11 @@ struct MPVAirPlayRoutePickerTests {
             try await eventually("the receiver clock advances for \(url.lastPathComponent)") {
                 try #require(receiver.currentItem === item && external.isPrepared)
                 try #require(audioOnly || receiver.isExternalPlaybackActive)
-                return receiver.currentTime().seconds >= initial + 1 && player.state == .playing
+                return receiver.currentTime().seconds >= initial + (remux ? 3 : 1) && player.state == .playing
+            }
+            if remux {
+                try await eventually("the receiver plays encrypted video") { external.clearKeyCompatibility == .observedPlayback }
+                #expect(external.unencryptedStreamingRequest == nil)
             }
             if audioOnly {
                 let track = try #require(artwork)
@@ -133,7 +144,9 @@ struct MPVAirPlayRoutePickerTests {
 
         let movie = try TestPaths.testMedia("video-h264-long-gop.mp4")
         try await play(movie, audioOnly: false, playAutomatically: false)
+        #expect(external.clearKeyCompatibility == .unknown)
         try await play(TestPaths.testMedia("codecs-album.m4a"), audioOnly: true)
+        try await play(TestPaths.multitrackMedia, audioOnly: false, remux: true)
         try await play(movie, audioOnly: false)
 
         player.pause()

@@ -6,19 +6,28 @@ import SwiftUI
 @MainActor
 struct AppleAirPlayButton {
 
+    private struct Notice {
+
+        let message: String
+        let request: MPVExternalPlaybackController.UnencryptedStreamingRequest?
+    }
+
     let model: PlayerModel
 }
 
 extension AppleAirPlayButton: View {
 
     var body: some View {
+        let playback = model.player.externalPlayback
+        let notice = playback.lastError.map { Notice(message: $0.message, request: playback.unencryptedStreamingRequest) }
+
         MPVRoutePicker(player: model.player)
             .frame(width: 46, height: 48)
             .disabled(!model.hasMedia)
             .accessibilityLabel("AirPlay")
             .accessibilityIdentifier("airPlayButton")
             .overlay(alignment: .topTrailing) {
-                if model.player.externalPlayback.isPreparing {
+                if playback.isPreparing {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(.white)
@@ -26,31 +35,29 @@ extension AppleAirPlayButton: View {
                 }
             }
             .alert("AirPlay", isPresented: Binding(
-                get: { model.player.externalPlayback.lastError != nil },
-                set: {
-                    if !$0 {
-                        model.player.externalPlayback.clearLastError()
+                get: { playback.lastError != nil },
+                set: { presented in
+                    // The approval task consumes its request after SwiftUI dismisses the alert.
+                    if !presented, playback.unencryptedStreamingRequest == nil {
+                        playback.clearLastError()
                     }
                 }
-            )) {
-                if model.player.externalPlayback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired {
-                    Button("Allow for This Session") {
-                        let playback = model.player.externalPlayback
-                        let generation = model.player.generation
-                        Task {
-                            guard model.player.generation == generation, ExampleAudioSession.hasAirPlayRoute,
-                                  !playback.isPrepared, !playback.isPreparing else { return }
+            ), presenting: notice) { notice in
+                if let request = notice.request {
+                    Button("Stream Unencrypted for This Session") {
+                        Task { try? await playback.startUnencrypted(for: request) }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        guard playback.unencryptedStreamingRequest == request else { return }
 
-                            playback.allowsUnencryptedLocalStreaming = true
-                            try? await playback.start()
-                        }
+                        playback.clearLastError()
+                        model.player.pause()
                     }
-                    Button("Cancel", role: .cancel) { model.player.pause() }
                 } else {
-                    Button("OK") { model.player.externalPlayback.clearLastError() }
+                    Button("OK") {}
                 }
-            } message: {
-                Text(model.player.externalPlayback.lastError?.message ?? "Unable to prepare AirPlay.")
+            } message: { notice in
+                Text(notice.message)
             }
     }
 }

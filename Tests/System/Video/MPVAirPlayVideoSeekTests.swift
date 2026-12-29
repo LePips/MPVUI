@@ -24,10 +24,10 @@ struct MPVAirPlayVideoSeekTests {
         fixture.window.layer.addSublayer(layer)
         defer { layer.removeFromSuperlayer() }
 
-        external.allowsUnencryptedLocalStreaming = remux
         let began = ContinuousClock.now
         try await external.start()
         let prepared = ContinuousClock.now
+        #expect(!external.allowsUnencryptedLocalStreaming)
         #expect(external.preparationPlan?.method == (remux ? .remuxing : .directPlayback))
         let initialTime = external.systemPlayer.currentTime().seconds
         player.play()

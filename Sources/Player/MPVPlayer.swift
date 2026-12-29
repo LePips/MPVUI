@@ -4,6 +4,7 @@ import MPVCore
 import Observation
 
 /// Playback control and observable state for one mpv session.
+/// For overlapping transitions between songs, use ``MPVAudioQueue``.
 ///
 /// Keep the player alive across view updates and attach an ``MPVVideoPlayer``
 /// for rendering. Configure and load media on the main actor:

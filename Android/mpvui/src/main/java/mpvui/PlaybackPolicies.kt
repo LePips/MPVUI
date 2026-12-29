@@ -1,11 +1,18 @@
 package mpvui
 
-/** Audio focus ownership and the initial equalizer for this session. */
+/** Audio focus, equalization, native playlist transitions and tagged loudness. */
 data class AudioConfiguration @JvmOverloads constructor(
     val audioSession: AudioSession = AudioSession.AUTOMATIC,
     val equalizer: AudioEqualizer = AudioEqualizer(),
+    val gaplessPlayback: GaplessPlayback = GaplessPlayback.AUTOMATIC,
+    val prefetchesNextPlaylistEntry: Boolean = false,
+    val replayGain: ReplayGain = ReplayGain.DISABLED,
 ) {
     enum class AudioSession { AUTOMATIC, HOST_MANAGED }
+    /** Reuse compatible output, keep the first format, or reopen between playlist entries. */
+    enum class GaplessPlayback(val mpvName: String) { AUTOMATIC("weak"), ENABLED("yes"), DISABLED("no") }
+    /** Album gain falls back to track gain when album tags are absent. */
+    enum class ReplayGain(val mpvName: String) { DISABLED("no"), TRACK("track"), ALBUM("album") }
 }
 
 /** Demuxer packet limits in bytes. These do not limit decoder or GPU allocations. */

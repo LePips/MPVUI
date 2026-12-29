@@ -42,6 +42,35 @@ struct MPVMediaSourceTests {
     }
 
     @Test
+    @MainActor
+    func `generated audio loops through an independent reader without restarting the incoming item`() async throws {
+        let source = MPVMediaSource.pcmFloat32 { Samples(frames: 72000, shortReads: false) }
+        let queue = MPVAudioQueue(
+            settings: .init(additionalOptions: ["ao": "null"], isLoopingEnabled: true),
+            platform: .init(),
+            crossfadeDuration: .seconds(3)
+        )
+        defer { queue.stop() }
+        queue.load([source])
+        let generation = queue.snapshot.generation
+        let deadline = ContinuousClock.now + .seconds(6)
+        var overlapped = false
+        while queue.snapshot.generation == generation, ContinuousClock.now < deadline {
+            if let error = queue.snapshot.error ?? queue.nextItemError {
+                throw error
+            }
+            if (queue.crossfadeProgress ?? 0) > 0 {
+                overlapped = true
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(overlapped && queue.snapshot.generation > generation)
+        #expect(queue.snapshot.position > .milliseconds(150))
+        #expect(queue.currentIndex == 0 && queue.nextIndex == 0)
+    }
+
+    @Test
     func `PCM fragments reuse one sample frame until the next frame is requested`() throws {
         let samples = Samples()
         let stream = try open(.pcmFloat32 { samples })
