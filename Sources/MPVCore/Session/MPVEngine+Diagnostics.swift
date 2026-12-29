@@ -223,14 +223,7 @@ package extension MPVSession {
         var result = playbackDiagnostics
         result.stalls = stallTracker.snapshot()
 
-        result.audio = MPVAudioStatusParser.parse(
-            output: getString("current-ao"),
-            codec: getString("audio-codec-name"),
-            sourceChannels: getString("current-tracks/audio/demux-channels"),
-            outputChannels: getString("audio-out-params/channels"),
-            outputFormat: getString("audio-out-params/format"),
-            native: getNode("avfoundation-audio-spatialization")
-        )
+        result.audio = audioDiagnostics()
 
         result.decoderDroppedFrames = MPVPlaybackDiagnosticsParser.nonnegative(getInt64("decoder-frame-drop-count"))
         result.outputDroppedFrames = MPVPlaybackDiagnosticsParser.nonnegative(getInt64("frame-drop-count"))
@@ -248,10 +241,11 @@ package extension MPVSession {
         result.freshRenderPasses = passes?.fresh
         result.redrawRenderPasses = passes?.redraw
 
-        let statistics = videoOutput == .sampleBuffer ? getNode("avfoundation-video-statistics") : nil
-        result.nativeOutputStatistics = MPVPlaybackDiagnosticsParser.nativeStatistics(statistics)
+        let statistics = videoOutput == .sampleBuffer
+            ? withNode("avfoundation-video-statistics", MPVPlaybackDiagnosticsParser.nativeStatistics) : nil
+        result.nativeOutputStatistics = statistics?.output
         if result.firstVideoEnqueueSeconds == nil, let nativeLoadStart,
-           let enqueued = statistics?.mapValue?["first-enqueue-ns"]?.integerValue,
+           let enqueued = statistics?.firstEnqueue,
            enqueued >= nativeLoadStart, isRequestedPlaylistEntryActive, isFileLoaded, hasPlaybackStarted
         {
             result.firstVideoEnqueueSeconds = Double(enqueued - nativeLoadStart) / 1_000_000_000
@@ -314,15 +308,7 @@ package extension MPVSession {
     func refreshAudioDiagnostics() {
         guard handle != nil else { return }
 
-        let audio = MPVAudioStatusParser.parse(
-            output: getString("current-ao"),
-            codec: getString("audio-codec-name"),
-            sourceChannels: getString("current-tracks/audio/demux-channels"),
-            outputChannels: getString("audio-out-params/channels"),
-            outputFormat: getString("audio-out-params/format"),
-            native: getNode("avfoundation-audio-spatialization")
-        )
-
+        let audio = audioDiagnostics()
         guard playbackDiagnostics.audio != audio else { return }
 
         playbackDiagnostics.audio = audio
@@ -395,6 +381,26 @@ package extension MPVSession {
         case .none, .fatal, .error, .warning, .info, .status:
             break
         }
+    }
+
+    private func audioDiagnostics() -> MPVAudioStatus {
+        let output = getString("current-ao")
+        // Each audio-out-params query builds a native audio frame. Read the
+        // format and layout from the same frame, while its strings are valid.
+        let parameters = output == nil ? nil : withNode("audio-out-params") { node in
+            (
+                channels: node.field("channels")?.borrowedString.flatMap { String(validatingCString: $0) },
+                format: node.field("format")?.borrowedString.flatMap { String(validatingCString: $0) }
+            )
+        }
+        return MPVAudioStatusParser.parse(
+            output: output,
+            codec: getString("audio-codec-name"),
+            sourceChannels: getString("current-tracks/audio/demux-channels"),
+            outputChannels: parameters?.channels,
+            outputFormat: parameters?.format,
+            native: output == "avfoundation" ? getNode("avfoundation-audio-spatialization") : nil
+        )
     }
 
     private func diagnosticFallbackReasons(_ result: MPVPlaybackDiagnostics) -> [String] {

@@ -77,6 +77,23 @@ struct MPVEngineActivityTests {
     }
 
     @Test
+    func `audio diagnostics skip output properties when there is no active device`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+
+            let before = engine.lifecycleDiagnostics.engineActivity.propertyReads
+            engine.refreshAudioDiagnostics()
+            #expect(engine.lifecycleDiagnostics.engineActivity.propertyReads - before == 3)
+            #expect(engine.playbackDiagnostics.audio == .init())
+        }
+    }
+
+    @Test
     func `headless diagnostics skip video details until an output is present`() throws {
         let engine = MPVSession(configuration: .init()) { _ in }
         let handle = try #require(mpv_create())

@@ -163,6 +163,9 @@ struct MPVAudioTrackSwitchingTests {
         player.play()
         try await eventually("audio and video are playing") { player.state == .playing }
         try await eventually("requested audio output is active") { player.playbackDiagnostics.audio.output == audioOutput }
+        let audio = player.playbackDiagnostics.audio
+        #expect(audio.outputChannels?.isEmpty == false)
+        #expect(audio.outputFormat?.isEmpty == false)
 
         let beforeDrops = player.playbackDiagnostics.outputDroppedFrames
 

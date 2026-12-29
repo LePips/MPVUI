@@ -17,23 +17,6 @@ package enum MPVPlaybackDiagnosticsParser {
         value.flatMap { $0 >= 0 ? $0 : nil }
     }
 
-    package static func nativeStatistics(_ node: MPVNodeValue?) -> MPVPlaybackDiagnostics.NativeOutputStatistics? {
-        guard let map = node?.mapValue else { return nil }
-
-        return .init(
-            enqueuedSamples: nonnegative(map["enqueue-count"]?.integerValue),
-            inlineOverlaySamples: nonnegative(map["inline-osd-count"]?.integerValue),
-            hdr10PlusDelivery: map["hdr10plus-state"]?.integerValue.flatMap(MPVPlaybackDiagnostics.HDR10PlusDelivery.init(rawValue:)),
-            pictureInPicturePresentation: map["pip-presentation"]?.integerValue.flatMap(
-                MPVPlaybackDiagnostics.PictureInPicturePresentation.init(rawValue:)
-            ),
-            pixelBufferCopies: nonnegative(map["pixel-buffer-copies"]?.integerValue),
-            sampleBuildCount: nonnegative(map["sample-build-count"]?.integerValue),
-            lastSampleBuildNanoseconds: nonnegative(map["last-sample-build-ns"]?.integerValue),
-            totalSampleBuildNanoseconds: nonnegative(map["total-sample-build-ns"]?.integerValue)
-        )
-    }
-
     package static func videoToolboxSession(_ log: MPVLogMessage) -> VideoToolboxSessionResult? {
         guard log.prefix == "ffmpeg/video",
               let payload = MPVNativeDiagnosticParser.payload(log, sentinel: "MPVUI_VIDEOTOOLBOX_SESSION:", allowsDecoder: true)
@@ -91,6 +74,29 @@ package enum MPVPlaybackDiagnosticsParser {
         }
 
         return result
+    }
+
+    static func nativeStatistics(_ node: mpv_node)
+    -> (output: MPVPlaybackDiagnostics.NativeOutputStatistics?, firstEnqueue: Int64?) {
+        guard node.format == MPV_FORMAT_NODE_MAP else { return (nil, nil) }
+
+        // Keep only scalar counters. No native pointers escape the property read.
+        let output = MPVPlaybackDiagnostics.NativeOutputStatistics(
+            enqueuedSamples: nonnegative(node.field("enqueue-count")?.scalar.integerValue),
+            inlineOverlaySamples: nonnegative(node.field("inline-osd-count")?.scalar.integerValue),
+            hdr10PlusDelivery: node.field("hdr10plus-state")?
+                .scalar
+                .integerValue
+                .flatMap(MPVPlaybackDiagnostics.HDR10PlusDelivery.init(rawValue:)),
+            pictureInPicturePresentation: node.field("pip-presentation")?.scalar.integerValue.flatMap(
+                MPVPlaybackDiagnostics.PictureInPicturePresentation.init(rawValue:)
+            ),
+            pixelBufferCopies: nonnegative(node.field("pixel-buffer-copies")?.scalar.integerValue),
+            sampleBuildCount: nonnegative(node.field("sample-build-count")?.scalar.integerValue),
+            lastSampleBuildNanoseconds: nonnegative(node.field("last-sample-build-ns")?.scalar.integerValue),
+            totalSampleBuildNanoseconds: nonnegative(node.field("total-sample-build-ns")?.scalar.integerValue)
+        )
+        return (output, node.field("first-enqueue-ns")?.scalar.integerValue)
     }
 
     static func renderPasses(_ node: mpv_node)

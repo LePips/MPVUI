@@ -24,7 +24,7 @@ index d3ee9f245fc96827c0e8b36927685f2161ff6471..a1e52dce9457549545a827de410ce598
          {"sample-build-count", SUB_PROP_INT64(stats.sample_build_count)},
          {"last-sample-build-ns", SUB_PROP_INT64(stats.last_sample_build_ns)},
 diff --git a/video/out/avfoundation_color.h b/video/out/avfoundation_color.h
-index 4264b58aa099377344e9d3ac1b77bc13b128795b..1e1551c621976e7efc20b2cbec2f92b2c359cd3a 100644
+index 4264b58aa099377344e9d3ac1b77bc13b128795b..2aff49ba6147ada2c4497bb1bce422e92fdf8f76 100644
 --- a/video/out/avfoundation_color.h
 +++ b/video/out/avfoundation_color.h
 @@ -6,6 +6,9 @@
@@ -152,8 +152,8 @@ index 4264b58aa099377344e9d3ac1b77bc13b128795b..1e1551c621976e7efc20b2cbec2f92b2
 -        for (size_t x = 0; x < width; x++) {
 +    // Repeated fills, outlines and antialiased edges share the same conversion
 +    // within a cue. Check all four components before reusing a premultiplied pixel.
-+    uint32_t keys[256] = {0};
-+    float rgba[256][4];
++    uint32_t keys[512] = {0};
++    float rgba[512][4];
 +    for (size_t y = bounds.y0; y < bounds.y1; y++) {
 +        for (size_t x = bounds.x0; x < bounds.x1; x++) {
              const uint8_t *bgra = base + y * stride + x * 4;
@@ -167,7 +167,7 @@ index 4264b58aa099377344e9d3ac1b77bc13b128795b..1e1551c621976e7efc20b2cbec2f92b2
 -            for (int c = 0; c < 3; c++) dst[offset + c] = rgb[c] * alpha;
 -            dst[offset + 3] = alpha;
 +            uint32_t key = avf_subtitle_key(bgra);
-+            unsigned slot = key >> 24;
++            unsigned slot = key >> 23;
 +            if (keys[slot] != key) {
 +                double rgb[3];
 +                avf_subtitle_nits(color, bgra, rgb);
@@ -194,7 +194,7 @@ index 4264b58aa099377344e9d3ac1b77bc13b128795b..1e1551c621976e7efc20b2cbec2f92b2
  
  // Owned by the VO thread. The caller keeps the source bitmap immutable until
 diff --git a/video/out/avfoundation_color_math.h b/video/out/avfoundation_color_math.h
-index 8702b3b61006a3143081e33ee6a551e40f7298e9..38246246da8c5b27ad6e9f7a3541f6d37640834b 100644
+index 8702b3b61006a3143081e33ee6a551e40f7298e9..28aadfb5d775b74e110f82e28988699b0ae6bde0 100644
 --- a/video/out/avfoundation_color_math.h
 +++ b/video/out/avfoundation_color_math.h
 @@ -4,6 +4,7 @@
@@ -223,7 +223,7 @@ index 8702b3b61006a3143081e33ee6a551e40f7298e9..38246246da8c5b27ad6e9f7a3541f6d3
      }
      double white = color->transfer == AVF_PQ || color->transfer == AVF_HLG ? color->white_nits : 100;
      for (int c = 0; c < 3; c++) {
-@@ -110,27 +118,49 @@ static inline void avf_blend_pixel(const struct avf_overlay_color *color,
+@@ -110,27 +118,50 @@ static inline void avf_blend_pixel(const struct avf_overlay_color *color,
      double a = bgra[3] / 255.0;
      if (a == 0) return; // preserve even out-of-range original values exactly
      double kr = color->kr, kb = color->kb, kg = 1 - kr - kb;
@@ -256,7 +256,7 @@ index 8702b3b61006a3143081e33ee6a551e40f7298e9..38246246da8c5b27ad6e9f7a3541f6d3
  }
  
 +// Multiplication by an odd number permutes 32-bit BGRA without losing bits.
-+// The high bits choose a slot. Comparing the full key also checks the alpha.
++// Comparing the full key also checks the alpha.
 +static inline uint32_t avf_subtitle_key(const uint8_t bgra[4])
 +{
 +    uint32_t key;
@@ -267,9 +267,10 @@ index 8702b3b61006a3143081e33ee6a551e40f7298e9..38246246da8c5b27ad6e9f7a3541f6d3
 +// Scope the palette to one frame so the transfer function and matrix are fixed.
 +// Zero keys mark empty slots because transparent pixels never reach the palette.
 +struct avf_blend_palette {
-+    uint32_t keys[64];
++    // Keep the background-dependent edges separate from opaque colors.
++    uint32_t keys[64 + 256];
 +    double background[64][3];
-+    double result[64][3];
++    double result[64 + 256][3];
 +};
 +
  // A 4:2:0 sample covers every extant luma pixel in its 2x2 cell, including
@@ -282,19 +283,23 @@ index 8702b3b61006a3143081e33ee6a551e40f7298e9..38246246da8c5b27ad6e9f7a3541f6d3
                                         const uint8_t bgra[4][4], double y[4],
                                         double uv[2], int count)
  {
-@@ -139,7 +169,19 @@ static inline bool avf_blend_chroma_cell(const struct avf_overlay_color *color,
+@@ -139,7 +170,23 @@ static inline bool avf_blend_chroma_cell(const struct avf_overlay_color *color,
      for (int i = 0; i < count; i++) {
          if (!bgra[i][3]) continue;
          double pixel[3] = {y[i], uv[0], uv[1]};
 -        avf_blend_pixel(color, bgra[i], pixel);
 +        uint32_t key = avf_subtitle_key(bgra[i]);
-+        unsigned slot = key >> 26;
-+        // Opaque glyphs replace the video. For shadows and edges require
-+        // an exact match of the original luma and both chroma components.
++        // An odd sum of weights gives every opaque gray its own slot,
++        // including the antialiasing between a glyph and its outline.
++        bool opaque = bgra[i][3] == 255;
++        unsigned slot = opaque
++            ? 64 + (uint8_t)(bgra[i][0] + 3 * bgra[i][1] + 5 * bgra[i][2])
++            : key >> 26;
 +        if (palette->keys[slot] != key ||
-+            (bgra[i][3] != 255 && memcmp(pixel, palette->background[slot], sizeof(pixel)))) {
++            (!opaque && memcmp(pixel, palette->background[slot], sizeof(pixel)))) {
 +            palette->keys[slot] = key;
-+            memcpy(palette->background[slot], pixel, sizeof(pixel));
++            if (!opaque)
++                memcpy(palette->background[slot], pixel, sizeof(pixel));
 +            avf_blend_pixel(color, bgra[i], pixel);
 +            memcpy(palette->result[slot], pixel, sizeof(pixel));
 +        } else {
@@ -318,7 +323,7 @@ index 2ef5391fdbb9ae3ca44c6ac774f994de864364aa..6d116d4013e06565ecabfda48f8a17b4
      int64_t sample_build_count;
      int64_t last_sample_build_ns;
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f811497763 100644
+index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..6a38e6d9ba95c043eac04e4ab5f6f5e4f7d9a01b 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
 @@ -78,6 +78,9 @@ struct avfoundation_opts {
@@ -762,7 +767,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
 +}
 +
 +// A renderer can retain its last displayed IOSurface after a removal flush.
-+// Replace it with explicit transparent pixels. This transition-only sample
++// Replace it with explicit transparent pixels. This clear sample
 +// uses a tiny surface and can be timed or displayed immediately.
 +static CMSampleBufferRef create_transparent_osd_sample(struct vo *vo, int64_t pts_ns)
 +{
@@ -794,7 +799,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
                                                    int64_t media_pts_ns,
                                                    bool *needed)
-@@ -2277,12 +2570,17 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+@@ -2277,43 +2570,41 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
      if (needed)
          *needed = false;
  
@@ -807,16 +812,15 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      if (needed)
          *needed = true;
  
-+    if (!inline_osd || (p->osd_clear_pending && !p->has_subtitle))
-+        return create_transparent_osd_sample(vo, media_pts_ns);
-+
-     CVPixelBufferRef pixbuf = NULL;
-     if (p->has_subtitle && p->cachedSubtitleBuffer) {
-         pixbuf = CVPixelBufferRetain(p->cachedSubtitleBuffer);
-@@ -2292,28 +2590,30 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
-     if (!pixbuf)
-         return NULL;
- 
+-    CVPixelBufferRef pixbuf = NULL;
+-    if (p->has_subtitle && p->cachedSubtitleBuffer) {
+-        pixbuf = CVPixelBufferRetain(p->cachedSubtitleBuffer);
+-    } else {
+-        pixbuf = create_empty_osd_pixel_buffer(vo);
+-    }
+-    if (!pixbuf)
+-        return NULL;
+-
 -    CMSampleTimingInfo info = {
 -        .presentationTimeStamp = cm_time_from_ns(media_pts_ns),
 -        .duration = kCMTimeInvalid,
@@ -831,9 +835,13 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
 -
 -    if (format)
 -        CFRelease(format);
-+    CMSampleBufferRef buf = create_osd_image_sample(vo, pixbuf, media_pts_ns);
-     CVPixelBufferRelease(pixbuf);
-+    return buf;
+-    CVPixelBufferRelease(pixbuf);
++    // A cue ending needs only transparent pixels at the matching PTS.
++    // Leave full-size pool buffers available for the next visible cue.
++    if (!inline_osd || !p->has_subtitle || !p->cachedSubtitleBuffer)
++        return create_transparent_osd_sample(vo, media_pts_ns);
++
++    return create_osd_image_sample(vo, p->cachedSubtitleBuffer, media_pts_ns);
 +}
  
 -    if (err != noErr || !buf) {
@@ -863,7 +871,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  }
  
  static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
-@@ -2333,6 +2633,12 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+@@ -2333,6 +2624,12 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
          return false;
      }
  
@@ -876,7 +884,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      sample_buffer_renderer_enqueue(osdLayer, buf);
      [osdLayer release];
  
-@@ -2352,6 +2658,7 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
+@@ -2352,6 +2649,7 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
      if (!osd_res_equals(p->osd_res, geometry.osd_res)) {
          p->osd_res = geometry.osd_res;
          p->osd_change_id = 0;
@@ -884,7 +892,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      }
      p->osd_w = geometry.w;
      p->osd_h = geometry.h;
-@@ -2360,13 +2667,17 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
+@@ -2360,13 +2658,17 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
          [SUBBITMAP_LIBASS] = true,
      };
      struct sub_bitmap_list *list = osd_render(vo->osd, p->osd_res, pts, 0, formats);
@@ -903,7 +911,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          talloc_free(list);
          return true;
      }
-@@ -2379,31 +2690,44 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
+@@ -2379,31 +2681,44 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
      }
      void *base = CVPixelBufferGetBaseAddress(buf);
      size_t stride = CVPixelBufferGetBytesPerRow(buf);
@@ -957,7 +965,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      CVPixelBufferUnlockBaseAddress(buf, 0);
      p->cachedSubtitleBuffer = buf;
      p->subtitle_x0 = bounds.x0;
-@@ -2412,6 +2736,7 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
+@@ -2412,6 +2727,7 @@ static bool render_osd_with_geometry(struct vo *vo, double pts,
      p->subtitle_y1 = bounds.y1;
      osd_buf_record_dirty(p, buf, bounds);
      p->osd_change_id = list->change_id;
@@ -965,7 +973,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      p->has_subtitle = true;
      p->perf.renders++;
      int64_t elapsed = mp_time_ns() - start;
-@@ -2496,11 +2821,16 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
+@@ -2496,11 +2812,16 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
      for (int i = 0; cvprim && i < MP_ARRAY_SIZE(candidates); i++)
          if (CFEqual(cvprim, get_cv_color_primaries(candidates[i]))) prim = candidates[i];
      if (prim == PL_COLOR_PRIM_UNKNOWN) prim = PL_COLOR_PRIM_BT_709;
@@ -987,7 +995,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
      return color;
  }
-@@ -2567,7 +2897,8 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
+@@ -2567,7 +2888,8 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
          if (!create_output_pool(vo, videoW, videoH, sourceFormat))
              return NULL;
  
@@ -997,7 +1005,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          if (status != kCVReturnSuccess || !outputBuffer) {
              MP_ERR(vo, "Failed to get YUV composite buffer: %d\n", status);
              return NULL;
-@@ -2614,38 +2945,74 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
+@@ -2614,38 +2936,74 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
      double cCenter = p010 ? 512.0 : 128.0;
      double cRange = fullRange ? (p010 ? 1023.0 : 255.0) : (p010 ? 896.0 : 224.0);
  
@@ -1016,35 +1024,34 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
 +            sy = MPCLAMP(sy, 0, subH - 1);
 +            subRows[dy] = subBase + (size_t)sy * subStride;
 +        }
++        int direct_end = identity_mapping && subRows[0] && subRows[1] ? MPMIN(vx1, subW) : 0;
          uint8_t *uvRow = uvBase + (size_t)cy * uvStride;
          for (int cx = vx0 / 2; cx < (vx1 + 1) / 2; cx++) {
-+            int columns = MPMIN(2, videoW - cx * 2);
-+            int count = rows * columns;
++            int x0 = cx * 2;
++            int columns = MPMIN(2, videoW - x0);
 +            uint8_t bgra[4][4] = {{0}};
-+            int xs[4], ys[4];
-+            bool covered = false;
-+            for (int dx = 0; dx < columns; dx++) {
-+                int x = cx * 2 + dx;
-+                if (x < vx0 || x >= vx1)
-+                    continue;
-+                int sx = identity_mapping ? x :
-+                    dst.x0 + (int)(((int64_t)(x - src.x0) * dstW) / srcW);
-+                sx = MPCLAMP(sx, 0, subW - 1);
-+                for (int dy = 0; dy < rows; dy++) {
-+                    if (!subRows[dy])
++            // Read both BGRA pairs directly inside a frame-space subtitle.
++            if (x0 >= vx0 && x0 + 1 < direct_end) {
++                memcpy(bgra,     subRows[0] + (size_t)x0 * 4, 8);
++                memcpy(bgra + 2, subRows[1] + (size_t)x0 * 4, 8);
++            } else {
++                for (int dx = 0; dx < columns; dx++) {
++                    int x = x0 + dx;
++                    if (x < vx0 || x >= vx1)
 +                        continue;
-+                    int i = dy * columns + dx;
-+                    memcpy(bgra[i], subRows[dy] + (size_t)sx * 4, 4);
-+                    xs[i] = x;
-+                    ys[i] = cy * 2 + dy;
-+                    covered |= bgra[i][3] != 0;
++                    int sx = identity_mapping ? x :
++                        dst.x0 + (int)(((int64_t)(x - src.x0) * dstW) / srcW);
++                    sx = MPCLAMP(sx, 0, subW - 1);
++                    for (int dy = 0; dy < rows; dy++) {
++                        if (subRows[dy])
++                            memcpy(bgra[dy * columns + dx], subRows[dy] + (size_t)sx * 4, 4);
++                    }
 +                }
 +            }
-+            // Sparse subtitle bounds often contain mostly transparent cells.
-+            // Do not read or normalize video samples until artwork covers one.
-+            if (!covered)
++            if (!(bgra[0][3] | bgra[1][3] | bgra[2][3] | bgra[3][3]))
 +                continue;
 +
++            int count = rows * columns;
              double uv[2];
              for (int k = 0; k < 2; k++) {
                  double code = p010 ? ((uint16_t *)uvRow)[2 * cx + k] >> 6 : uvRow[2 * cx + k];
@@ -1055,12 +1062,13 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
 -            int xs[4], ys[4], count = 0;
 -            for (int dy = 0; dy < 2 && cy * 2 + dy < videoH; dy++) {
 -                int y = cy * 2 + dy;
++            // Only partially transparent pixels need the background luma.
 +            double luma[4] = {0};
 +            for (int i = 0; i < count; i++) {
-+                if (!bgra[i][3])
++                if (!bgra[i][3] || bgra[i][3] == 255)
 +                    continue;
-+                int x = xs[i];
-+                int y = ys[i];
++                int x = x0 + (i & (columns - 1));
++                int y = cy * 2 + (i >= columns);
                  uint8_t *yRow = yBase + (size_t)y * yStride;
 -                for (int dx = 0; dx < 2 && cx * 2 + dx < videoW; dx++) {
 -                    int x = cx * 2 + dx, i = count++;
@@ -1080,8 +1088,8 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
              for (int i = 0; i < count; i++) {
                  if (!bgra[i][3]) continue; // bit-exact untouched luma, including P010 low bits
 -                uint8_t *yRow = yBase + (size_t)ys[i] * yStride;
-+                int x = xs[i];
-+                int y = ys[i];
++                int x = x0 + (i & (columns - 1));
++                int y = cy * 2 + (i >= columns);
 +                uint8_t *yRow = yBase + (size_t)y * yStride;
                  double code = yOffset + yRange * luma[i];
 -                if (p010) ((uint16_t *)yRow)[xs[i]] = clip_u10(code) << 6;
@@ -1091,7 +1099,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
              }
              for (int k = 0; k < 2; k++) {
                  double code = cCenter + cRange * uv[k];
-@@ -2691,7 +3058,8 @@ static CVPixelBufferRef render_video_geometry_frame(struct vo *vo,
+@@ -2691,7 +3049,8 @@ static CVPixelBufferRef render_video_geometry_frame(struct vo *vo,
          return NULL;
  
      CVPixelBufferRef outputBuffer = NULL;
@@ -1101,7 +1109,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
      if (status != kCVReturnSuccess || !outputBuffer) {
          MP_ERR(vo, "Failed to get geometry output buffer: %d\n", status);
-@@ -2780,7 +3148,8 @@ static CVPixelBufferRef render_video_geometry_frame(struct vo *vo,
+@@ -2780,7 +3139,8 @@ static CVPixelBufferRef render_video_geometry_frame(struct vo *vo,
  }
  
  // GPU Core Image subtitle composite; HDR-compatible.
@@ -1111,7 +1119,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  {
      struct priv *p = vo->priv;
  
-@@ -2796,7 +3165,7 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+@@ -2796,7 +3156,7 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
  
      OSType sourceFormat = CVPixelBufferGetPixelFormatType(videoBuffer);
      if (is_biplanar_yuv_format(sourceFormat)) {
@@ -1120,7 +1128,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          if (composited)
              return composited;
      }
-@@ -2828,7 +3197,8 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+@@ -2828,7 +3188,8 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
  
      // Acquire output buffer.
      CVPixelBufferRef outputBuffer = NULL;
@@ -1130,7 +1138,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
      if (status != kCVReturnSuccess || !outputBuffer) {
          MP_ERR(vo, "Failed to get output buffer from pool: %d\n", status);
-@@ -2936,10 +3306,23 @@ static int preinit(struct vo *vo)
+@@ -2936,10 +3297,23 @@ static int preinit(struct vo *vo)
          return -1;
      }
      p->displayLayer = [layer retain];
@@ -1154,7 +1162,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          return -1;
      }
      p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
-@@ -2949,6 +3332,7 @@ static int preinit(struct vo *vo)
+@@ -2949,6 +3323,7 @@ static int preinit(struct vo *vo)
      // Renderer owns controlTimebase; host must not replace it. PiP playback
      // delegate may read it on main queue.
      p->displayLayer.controlTimebase = p->timebase;
@@ -1162,7 +1170,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1);
      update_avfoundation_geometry(vo);
      vo->hwdec_devs = hwdec_devices_create();
-@@ -3066,6 +3450,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3066,6 +3441,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
  
          CVPixelBufferRef finalBuffer = pixbuf;
          bool needsRelease = false;
@@ -1170,7 +1178,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
          bool applyGeometry = should_apply_video_geometry(vo);
          // Native dvh1 RPU describes untouched frames. Core Image redraw
-@@ -3083,11 +3468,14 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3083,11 +3459,14 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
          if (applyGeometry) {
              CVPixelBufferRef overlay = NULL;
              if (p->has_subtitle && is_biplanar_yuv_format(CVPixelBufferGetPixelFormatType(pixbuf)))
@@ -1187,7 +1195,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
                  CVPixelBufferRelease(overlay);
              }
              if (rendered) {
-@@ -3104,6 +3492,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3104,6 +3483,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
                  }
                  finalBuffer = rendered;
                  needsRelease = true;
@@ -1195,7 +1203,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
                  p->applied_geometry_last_frame = true;
                  p->geometry_render_failure_logged = false;
              } else if (!p->geometry_render_failure_logged) {
-@@ -3125,8 +3514,8 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3125,8 +3505,8 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
  
          if (!needsRelease && !applyGeometry && should_composite_into_video(p)) {
              // Composite this flip's subtitle.
@@ -1206,7 +1214,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
                  p->video_statistics.pixel_buffer_copies++;
              if (composited && should_use_frame_space_osd(p) &&
                  (CVPixelBufferGetWidth(composited) != CVPixelBufferGetWidth(pixbuf) ||
-@@ -3149,6 +3538,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3149,6 +3529,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
              if (composited) {
                  finalBuffer = composited;
                  needsRelease = true;
@@ -1214,7 +1222,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
              }
          }
  
-@@ -3219,7 +3609,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3219,7 +3600,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
          // Static source mastering metadata remains meaningful after an overlay,
          // but dynamic scene mapping describes the untouched original pixels.
          int hdr_state = avf_attach_hdr10plus(buf, hdr10plus, hdr10plus_size,
@@ -1223,7 +1231,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          if (hdr_state != p->hdr10plus_state) {
              const char *states[] = {"absent", "attached", "invalid",
                                      "pixels-transformed", "os-unavailable"};
-@@ -3312,6 +3702,8 @@ static void flip_page(struct vo *vo)
+@@ -3312,6 +3693,8 @@ static void flip_page(struct vo *vo)
              // Retire future samples before readiness check: rate-zero queue
              // cannot drain. Replace equal-PTS image without blanking.
              sample_buffer_renderer_flush(p->displayLayer, false);
@@ -1232,7 +1240,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          }
          CMSampleBufferRef osd_buf = NULL;
          bool osd_needed = false;
-@@ -3330,6 +3722,8 @@ static void flip_page(struct vo *vo)
+@@ -3330,6 +3713,8 @@ static void flip_page(struct vo *vo)
          p->video_statistics.sample_build_count++;
          p->video_statistics.last_sample_build_ns = sample_ns;
          p->video_statistics.total_sample_build_ns += sample_ns;
@@ -1241,7 +1249,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
          bool osd_enqueued = !osd_needed;
  
-@@ -3348,6 +3742,7 @@ static void flip_page(struct vo *vo)
+@@ -3348,6 +3733,7 @@ static void flip_page(struct vo *vo)
                  p->perf.enqueue_ns += mp_time_ns() - t;
                  if (osd_enqueued) {
                      p->osd_needs_enqueue = false;
@@ -1249,7 +1257,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
                      // Lead from OSD/video enqueue to intended presentation,
                      // same clock.
                      int64_t lead = p->next_present_host_ns - mp_time_ns();
-@@ -3360,11 +3755,22 @@ static void flip_page(struct vo *vo)
+@@ -3360,11 +3746,22 @@ static void flip_page(struct vo *vo)
                  }
              }
  
@@ -1274,7 +1282,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
          if (osd_buf)
              CFRelease(osd_buf);
-@@ -3429,6 +3835,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3429,6 +3826,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                                      frame->ideal_frame_duration > 0.0
              ? MP_TIME_S_TO_NS(frame->ideal_frame_duration)
              : frame->duration > 0.0 ? (int64_t)llrint(frame->duration) : 0;
@@ -1284,7 +1292,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          p->next_timebase_rate_valid = avf_rate_sample(
              &p->rate_est, p->next_media_pts_ns, frame_duration_ns,
              p->timebase_rate > 0.0 ? p->timebase_rate : 1.0,
-@@ -3460,6 +3869,7 @@ static void clear_subtitle_cache(struct priv *p)
+@@ -3460,6 +3860,7 @@ static void clear_subtitle_cache(struct priv *p)
      }
      p->has_subtitle = false;
      p->osd_change_id = 0;
@@ -1292,7 +1300,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      p->osd_needs_enqueue = false;
      p->osd_callback_invoked = false;
      p->subtitle_x0 = p->subtitle_y0 = p->subtitle_x1 = p->subtitle_y1 = 0;
-@@ -3478,6 +3888,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+@@ -3478,6 +3879,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
      p->dovi_validated_state = p->hdr10plus_state = 0;
      p->video_statistics = (struct voctrl_native_video_statistics){0};
      p->dovi_unsupported_logged = false;
@@ -1300,7 +1308,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
      if (params->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
          params->imgfmt != IMGFMT_VIDEOTOOLBOX) {
-@@ -3500,16 +3911,24 @@ static void uninit(struct vo *vo)
+@@ -3500,16 +3902,24 @@ static void uninit(struct vo *vo)
  
      mp_image_unrefp(&p->next_image);
      sample_buffer_renderer_flush(p->displayLayer, true);
@@ -1326,7 +1334,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      if (p->outputPool) {
          CVPixelBufferPoolRelease(p->outputPool);
          p->outputPool = NULL;
-@@ -3537,6 +3956,8 @@ static void uninit(struct vo *vo)
+@@ -3537,6 +3947,8 @@ static void uninit(struct vo *vo)
  
      [p->displayLayer release];
      p->displayLayer = nil;
@@ -1335,7 +1343,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
  
      talloc_free(p->opts_cache);
      p->opts_cache = NULL;
-@@ -3588,7 +4009,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3588,7 +4000,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
          p->playback_paused = was_paused;
          p->timebase_paused = was_paused;
          sample_buffer_renderer_flush(p->displayLayer, false);
@@ -1344,7 +1352,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          if (p->presentation_host && p->timebase) {
              // Fresh host samples have future timestamps. Free-running clock
              // needs only reseed if CoreMedia clamped it between videos.
-@@ -3614,6 +4035,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3614,6 +4026,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
          return VO_TRUE;
      case VOCTRL_REDRAW:
          p->osd_change_id = 0;
@@ -1352,7 +1360,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
          return VO_TRUE;
      case VOCTRL_UPDATE_WINDOW_TITLE:
          return VO_TRUE;
-@@ -3636,6 +4058,10 @@ static const struct m_option avfoundation_options[] = {
+@@ -3636,6 +4049,10 @@ static const struct m_option avfoundation_options[] = {
          {"no", 0}, {"p8.1", 1})},
      {"composite-osd", OPT_BOOL(composite_osd)},
      {"pip-composite-osd", OPT_BOOL(pip_composite_osd)},
@@ -1363,7 +1371,7 @@ index 81e2116ffaaa772dd8eabd1101ef0dc727c15a87..f2e416a7279a8e0a4219241d77b324f8
      {"queue-lead-ms", OPT_INT(queue_lead_ms), M_RANGE(0, 1000)},
      {"presentation", OPT_CHOICE(presentation,
          {"media", AVF_PRESENTATION_MEDIA},
-@@ -3655,7 +4081,8 @@ static const struct m_sub_options avfoundation_conf = {
+@@ -3655,7 +4072,8 @@ static const struct m_sub_options avfoundation_conf = {
      .size = sizeof(struct avfoundation_opts),
      .defaults = &(const struct avfoundation_opts){
          .native_dovi_profile7 = 0,

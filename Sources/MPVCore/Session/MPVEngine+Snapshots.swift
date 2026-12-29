@@ -127,7 +127,7 @@ package extension MPVSession {
 
                 return descriptors[ExternalKey(type: type, path: path)]
             }
-            let externalURL = path.flatMap { value in
+            let externalURL = external?.url ?? path.flatMap { value in
                 value.hasPrefix("/") ? URL(fileURLWithPath: value) : URL(string: value)
             }
 

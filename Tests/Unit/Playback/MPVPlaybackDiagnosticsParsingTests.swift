@@ -61,22 +61,43 @@ struct MPVPlaybackDiagnosticsParsingTests {
 
     @Test
     func `native statistics and session logs keep unknowns explicit`() {
-        let native = MPVPlaybackDiagnosticsParser.nativeStatistics(.map([
-            "enqueue-count": .integer(2),
-            "inline-osd-count": .integer(1),
-            "hdr10plus-state": .integer(1),
-            "pixel-buffer-copies": .integer(8),
-            "sample-build-count": .integer(3),
-            "last-sample-build-ns": .integer(4000),
-            "total-sample-build-ns": .integer(19000),
-        ]))
-
+        typealias Node = NativeNodeFixture
+        let statistics = Node.withList(
+            [2, 1, 1, 5, 8, 3, 4000, 19000, 123].map(Node.integer),
+            keys: [
+                "enqueue-count",
+                "inline-osd-count",
+                "hdr10plus-state",
+                "pip-presentation",
+                "pixel-buffer-copies",
+                "sample-build-count",
+                "last-sample-build-ns",
+                "total-sample-build-ns",
+                "first-enqueue-ns",
+            ],
+            MPVPlaybackDiagnosticsParser.nativeStatistics
+        )
+        let native = statistics.output
+        #expect(statistics.firstEnqueue == 123)
         #expect(native?.enqueuedSamples == 2)
         #expect(native?.inlineOverlaySamples == 1)
         #expect(native?.hdr10PlusDelivery == .attached)
-        #expect(MPVPlaybackDiagnosticsParser.nativeStatistics(.map(["hdr10plus-state": .integer(99)]))?.hdr10PlusDelivery == nil)
+        #expect(native?.pictureInPicturePresentation == .convertedHDR)
         #expect(native?.pixelBufferCopies == 8)
         #expect(native?.sampleBuildCount == 3)
+        #expect(native?.lastSampleBuildNanoseconds == 4000)
+        #expect(native?.totalSampleBuildNanoseconds == 19000)
+
+        let invalid = Node.withList(
+            [Node.integer(99), Node.integer(-1), Node.integer(99)],
+            keys: ["hdr10plus-state", "sample-build-count", "pip-presentation"],
+            MPVPlaybackDiagnosticsParser.nativeStatistics
+        )
+        #expect(invalid.output?.hdr10PlusDelivery == nil)
+        #expect(invalid.output?.sampleBuildCount == nil)
+        #expect(invalid.output?.pictureInPicturePresentation == nil)
+        #expect(invalid.firstEnqueue == nil)
+        #expect(MPVPlaybackDiagnosticsParser.nativeStatistics(Node.integer(0)).output == nil)
 
         let valid = MPVLogMessage(
             prefix: "ffmpeg/video",

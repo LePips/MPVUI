@@ -8,8 +8,8 @@ package enum MPVTextSubtitleParser {
         private let fields: [String: MPVNodeValue]
         private let text: String
 
-        var timeRange: Range<Duration>? {
-            Self.timeRange(start: fields["start"]?.doubleValue, end: fields["end"]?.doubleValue)
+        var millisecondRange: Range<Int64>? {
+            Self.millisecondRange(start: fields["start"]?.doubleValue, end: fields["end"]?.doubleValue)
         }
 
         init?(_ value: MPVNodeValue) {
@@ -20,14 +20,14 @@ package enum MPVTextSubtitleParser {
         }
 
         // sub-text-cues encodes integer milliseconds as floating-point seconds.
-        // Restore exact boundaries before comparing against Swift durations.
-        static func timeRange(start: Double?, end: Double?) -> Range<Duration>? {
+        // Keep the original units while sorting and merging cue boundaries.
+        static func millisecondRange(start: Double?, end: Double?) -> Range<Int64>? {
             guard let start, let end,
                   let lower = Int64(exactly: (start * 1000).rounded()),
                   let upper = Int64(exactly: (end * 1000).rounded()),
                   lower < upper else { return nil }
 
-            return .milliseconds(lower) ..< .milliseconds(upper)
+            return lower ..< upper
         }
 
         func region(resolvingWebVTT resolve: (String, String) -> WebVTTPlacement = webVTTPlacement) -> TextSubtitleRegion {

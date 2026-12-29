@@ -149,6 +149,7 @@ struct MPVPlaybackParsingTests {
         ]
         let original = MPVSession.parseTrackList(values, externalTracks: external).tracks
         #expect(original.map(\.clientID) == ["remote", "audio", "first", nil])
+        #expect(original.map(\.externalURL) == [remote, local, local, URL(fileURLWithPath: "/tmp/other.vtt")])
         #expect(original.map(\.title) == ["Native", "Native", "Captions", "Native"])
         #expect(original.map(\.language) == ["fr", "en", "en", "en"])
 

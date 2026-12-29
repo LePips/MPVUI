@@ -38,6 +38,19 @@ struct MPVTextSubtitleTimelineTests {
     }
 
     @Test
+    func `point queries floor negative fractions and handle timestamps beyond native limits`() {
+        let cues = MPVNodeValue.array([cue(-1.001, -1, "first"), cue(-1, 0, "second")])
+        let boundary = Duration.seconds(-1)
+        #expect(MPVTextSubtitleTimeline.snapshot(from: cues, at: boundary - .nanoseconds(1))?.text == "first")
+        #expect(MPVTextSubtitleTimeline.snapshot(from: cues, at: boundary)?.text == "second")
+        #expect(MPVTextSubtitleTimeline.snapshot(from: cues, at: .nanoseconds(-1))?.text == "second")
+        #expect(MPVTextSubtitleTimeline.snapshot(from: cues, at: .zero)?.isEmpty == true)
+        for seconds in [Int64.min, Int64.max] {
+            #expect(MPVTextSubtitleTimeline.snapshot(from: cues, at: .seconds(seconds))?.isEmpty == true)
+        }
+    }
+
+    @Test
     func `point queries handle thousands of overlapping cues with distinct boundaries`() throws {
         let count = 2048
         let cues = MPVNodeValue.array((0 ..< count).map { cue(Double($0), Double($0 + count), String($0)) })

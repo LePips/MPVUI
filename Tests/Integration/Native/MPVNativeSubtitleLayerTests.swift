@@ -104,6 +104,14 @@ struct MPVNativeSubtitleLayerTests {
 
         player.setProperty("sub-visibility", to: "no")
         try await eventually("timed clear removes subtitle alpha") { (try? alpha(overlay).visible) == 0 }
+        let clear = try alpha(overlay)
+        #expect(clear.width == 2 && clear.height == 2)
+        player.setProperty("sub-visibility", to: "yes")
+        try await eventually("visible cue restores the capped raster after the clear") {
+            guard let cue = try? alpha(overlay) else { return false }
+
+            return cue.height == 90 && cue.visible > 0
+        }
         #expect(try luma(video) == original)
         #expect(player.isPaused)
         #expect(player.lastError == nil)

@@ -8,11 +8,12 @@ package enum MPVTextSubtitleTimeline {
     package static func snapshot(from node: MPVNodeValue?, at timestamp: Duration) -> TextSubtitleSnapshot? {
         guard let values = node?.arrayValue else { return nil }
 
+        let instant = millisecond(containing: timestamp)
         var regions: [TextSubtitleRegion] = []
         for value in values {
-            guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.timeRange else { return nil }
+            guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.millisecondRange else { return nil }
 
-            if range.contains(timestamp) {
+            if let instant, range.contains(instant) {
                 regions.append(cue.region())
             }
         }
@@ -25,12 +26,12 @@ package enum MPVTextSubtitleTimeline {
             return nil
         }
 
-        var cues: [(range: Range<Duration>, region: TextSubtitleRegion)] = []
+        var cues: [(range: Range<Int64>, region: TextSubtitleRegion)] = []
         cues.reserveCapacity(values.count)
         var settings = MPVTextSubtitleParser.TimelineSettings()
         var ordered = true
         for value in values {
-            guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.timeRange else { return nil }
+            guard let cue = MPVTextSubtitleParser.Cue(value), let range = cue.millisecondRange else { return nil }
 
             let region = settings.region(for: cue)
             if let previous = cues.last {
@@ -52,8 +53,8 @@ package enum MPVTextSubtitleTimeline {
         if ordered {
             return cues.map { cue in
                 TimedTextSubtitleSnapshot(
-                    startTime: cue.range.lowerBound,
-                    endTime: cue.range.upperBound,
+                    startTime: .milliseconds(cue.range.lowerBound),
+                    endTime: .milliseconds(cue.range.upperBound),
                     snapshot: TextSubtitleSnapshot(regions: [cue.region])
                 )
             }
@@ -61,7 +62,7 @@ package enum MPVTextSubtitleTimeline {
 
         struct Boundary {
 
-            let time: Duration
+            let time: Int64
             let cue: Int
         }
 
@@ -110,15 +111,16 @@ package enum MPVTextSubtitleTimeline {
                 continue
             }
 
-            let end = boundaries[index].time
-            if let last = result.last, last.endTime == start,
+            let startTime = Duration.milliseconds(start)
+            let endTime = Duration.milliseconds(boundaries[index].time)
+            if let last = result.last, last.endTime == startTime,
                active.count == last.snapshot.regions.count,
                active.elementsEqual(last.snapshot.regions, by: { cues[$0].region == $1 })
             {
-                result[result.count - 1] = TimedTextSubtitleSnapshot(startTime: last.startTime, endTime: end, snapshot: last.snapshot)
+                result[result.count - 1] = TimedTextSubtitleSnapshot(startTime: last.startTime, endTime: endTime, snapshot: last.snapshot)
             } else {
                 let snapshot = TextSubtitleSnapshot(regions: active.map { cues[$0].region })
-                result.append(TimedTextSubtitleSnapshot(startTime: start, endTime: end, snapshot: snapshot))
+                result.append(TimedTextSubtitleSnapshot(startTime: startTime, endTime: endTime, snapshot: snapshot))
             }
         }
 
@@ -131,18 +133,28 @@ package enum MPVTextSubtitleTimeline {
 
         // Even invisible cues must be valid. Copy only the matching maps
         // before the next mpv event invalidates the reply.
+        let instant = millisecond(containing: timestamp)
         var matches: [MPVNodeValue] = []
         for cue in cues {
             guard let text = cue.field("text")?.borrowedString, text.pointee != 0,
-                  let range = MPVTextSubtitleParser.Cue.timeRange(
+                  let range = MPVTextSubtitleParser.Cue.millisecondRange(
                       start: cue.field("start")?.scalar.doubleValue,
                       end: cue.field("end")?.scalar.doubleValue
                   ) else { return .none }
 
-            if range.contains(timestamp) {
+            if let instant, range.contains(instant) {
                 matches.append(MPVNodeValue(copying: cue))
             }
         }
         return .array(matches)
+    }
+
+    // Cue boundaries are integral milliseconds. Floor the query once, including
+    // negative fractions. An out-of-range timestamp cannot match any valid cue.
+    private static func millisecond(containing time: Duration) -> Int64? {
+        let (seconds, attoseconds) = time.components
+        let unit: Int64 = 1_000_000_000_000_000
+        let fraction = attoseconds / unit - (attoseconds % unit < 0 ? 1 : 0)
+        return Int64(exactly: Int128(seconds) * 1000 + Int128(fraction))
     }
 }
