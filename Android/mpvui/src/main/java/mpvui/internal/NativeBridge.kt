@@ -8,6 +8,7 @@ internal object NativeBridge {
     init { System.loadLibrary("mpvui") }
     external fun create(context: Context, settings: ByteArray, output: Int, decoder: Int, lowPower: Boolean, compatibility: Boolean): Long
     external fun send(handle: Long, kind: Int, flags: Int, trackType: Int, role: Int, trackId: Long, value: Double, hasValue: Boolean, strings: Array<String>): LongArray
+    external fun setAudioEqualizer(handle: Long, settings: ByteArray)
     external fun waitForEvents(handle: Long): Boolean
     external fun event(handle: Long): CoreEvent?
     external fun snapshot(handle: Long): ByteArray

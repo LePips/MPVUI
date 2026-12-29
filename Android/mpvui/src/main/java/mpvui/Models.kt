@@ -149,6 +149,10 @@ data class PlaybackSnapshot(
     val container: String? = null, val fileSize: Long? = null, val buffer: BufferStatus = BufferStatus(),
     val videoFeatureCapabilities: VideoFeatureCapabilities = VideoFeatureCapabilities(),
     val videoFeatureRequestResult: VideoFeatureRequestResult? = null,
+    /** Accepted configuration, retained across media loads and output changes. */
+    val audioEqualizer: AudioEqualizer = AudioEqualizer(),
+    /** Effective processing on the active audio output. */
+    val audioEqualizerStatus: AudioEqualizer.Status = AudioEqualizer.Status.DISABLED,
 ) {
     val isPlaying: Boolean get() = state == PlaybackState.PLAYING
     val videoTracks: List<MediaTrack> get() = tracks.filter { it.id.type == TrackType.VIDEO }

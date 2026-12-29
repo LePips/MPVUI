@@ -31,11 +31,12 @@ public func coreSessionCreate(_ configuration: UnsafePointer<MPVCoreConfiguratio
     }
 
     let preparation = NativePreparation(context: value.platform_context, prepare: value.prepare_handle)
-    guard value.settings.length == 0 || copiedRecord(value.settings)?.isRecord == true else {
+    let record = copiedRecord(value.settings)
+    guard value.settings.length == 0 || record?.isRecord == true else {
         return nil
     }
 
-    let fields = copiedRecord(value.settings)?.fields ?? [:]
+    let fields = record?.fields ?? [:]
     let render = fields["rendering"]?.fields ?? [:]
     let deinterlace = fields["deinterlace"]?.fields ?? [:]
     let cache = fields["cache"]?.fields ?? [:]
@@ -64,8 +65,14 @@ public func coreSessionCreate(_ configuration: UnsafePointer<MPVCoreConfiguratio
         return nil
     }
 
+    let equalizer = fields["audioEqualizer"]?.audioEqualizer
+    guard fields["audioEqualizer"] == nil || equalizer != nil else {
+        return nil
+    }
+
     let settings = MPVSessionConfiguration(
         additionalOptions: options,
+        audio: .init(equalizer: equalizer ?? .init()),
         automaticallyPlays: fields["autoPlay"]?.bool ?? (value.auto_play != 0),
         cache: .init(
             mode: setting(MPVCacheConfiguration.Mode.self, "mode", in: cache) ?? .automatic,

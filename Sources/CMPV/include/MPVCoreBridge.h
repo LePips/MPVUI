@@ -108,6 +108,8 @@ void mpvcore_session_release(MPVCoreSession session);
 void mpvcore_buffer_release(MPVCoreBuffer buffer);
 int32_t mpvcore_session_send(MPVCoreSession session, const MPVCoreCommand *command, MPVCoreOperation *operation);
 MPVCoreBuffer mpvcore_session_snapshot(MPVCoreSession session);
+/* ABI v1 equalizer record. Bands are consecutive [frequency Hz, gain dB, Q] triples. */
+int32_t mpvcore_session_set_audio_equalizer(MPVCoreSession session, MPVCoreString settings);
 /* Bit positions follow nativeSubtitles, bakedOverlays, zoomAndPan, inlineOverlays, PiP subtitles, inlineSubtitles. */
 MPVCoreBuffer mpvcore_session_request_features(MPVCoreSession session, uint32_t mask);
 MPVCoreSubscription mpvcore_session_subscribe(MPVCoreSession session, void *context, MPVCoreDelivery delivery);

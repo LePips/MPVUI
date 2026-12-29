@@ -22,6 +22,7 @@ internal fun PlayerConfiguration.coreRecord(context: Context): ByteArray {
         "nativeVideoFeaturePolicy" to if (nativeVideoFeaturePolicy == NativeVideoFeaturePolicy.PREFER_FEATURES) "preferFeatures" else "preserveDolbyVision",
         "hdrPolicy" to hdrPolicy.name.lowercase(), "logLevel" to logLevel.mpvName,
         "additionalOptions" to options,
+        "audioEqualizer" to audio.equalizer.coreFields(),
         "rebufferSeconds" to rebufferSeconds,
         "cache" to mapOf(
             "mode" to cache.mode.mpvName, "maximumBytes" to cache.maximumBytes, "maximumBackBytes" to cache.maximumBackBytes,
@@ -45,6 +46,15 @@ internal fun PlayerConfiguration.coreRecord(context: Context): ByteArray {
         ),
     ))
 }
+
+internal fun AudioEqualizer.coreFields() = mapOf(
+    "isEnabled" to isEnabled, "automaticHeadroom" to automaticHeadroom, "preamp" to preamp,
+    "minimumGain" to gainRange.start, "maximumGain" to gainRange.endInclusive,
+    // Consecutive frequency, gain, Q triples keep snapshots compact without per-band maps.
+    "bands" to buildList(bands.size * 3) {
+        for (band in bands) { add(band.frequency); add(band.gain); add(band.q) }
+    },
+)
 
 internal fun DisplayCapabilities.coreRecord(): ByteArray = CoreWire.encode(mapOf(
     "hdr10" to hdr10, "hlg" to hlg, "dolbyVision" to dolbyVision, "wideGamut" to wideGamut, "refreshRate" to refreshRate,

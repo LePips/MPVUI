@@ -261,6 +261,65 @@ indirect enum CoreValue {
 
 extension CoreValue {
 
+    private static let defaultEqualizer = MPVAudioEqualizer()
+
+    // Flat frequency, gain and Q triples avoid a dictionary and repeated field names per band.
+    var audioEqualizer: MPVAudioEqualizer? {
+        let values = fields
+
+        guard let enabled = values["isEnabled"]?.bool,
+              let automaticHeadroom = values["automaticHeadroom"]?.bool,
+              let preamp = values["preamp"]?.double,
+              let lower = values["minimumGain"]?.double, lower <= 0,
+              let upper = values["maximumGain"]?.double, upper >= 0,
+              case let .list(triples) = values["bands"], triples.count.isMultiple(of: 3)
+        else {
+            return nil
+        }
+
+        var bands: [MPVAudioEqualizer.Band] = []
+        bands.reserveCapacity(triples.count / 3)
+
+        for index in stride(from: 0, to: triples.count, by: 3) {
+            guard let frequency = triples[index].double, frequency > 0,
+                  let gain = triples[index + 1].double,
+                  let q = triples[index + 2].double, q > 0
+            else {
+                return nil
+            }
+
+            bands.append(.init(frequency: frequency, gain: gain, q: q))
+        }
+
+        return .init(
+            isEnabled: enabled,
+            bands: bands,
+            gainRange: lower ... upper,
+            preamp: preamp,
+            automaticHeadroom: automaticHeadroom
+        )
+    }
+
+    static func audioEqualizer(_ value: MPVAudioEqualizer) -> Self {
+        var triples: [Self] = []
+        triples.reserveCapacity(value.bands.count * 3)
+
+        for band in value.bands {
+            triples.append(.number(band.frequency))
+            triples.append(.number(band.gain))
+            triples.append(.number(band.q))
+        }
+
+        return .record([
+            "isEnabled": .flag(value.isEnabled),
+            "automaticHeadroom": .flag(value.automaticHeadroom),
+            "preamp": .number(value.preamp),
+            "minimumGain": .number(value.gainRange.lowerBound),
+            "maximumGain": .number(value.gainRange.upperBound),
+            "bands": .list(triples)
+        ])
+    }
+
     static func subtitles(_ snapshot: TextSubtitleSnapshot) -> Self {
         .list(snapshot.regions.map { region in
             var placement: Self = .null
@@ -458,6 +517,19 @@ extension CoreValue {
             "subtitles": .subtitles(value.subtitles),
             "error": .failure(value.error),
         ]
+
+        if value.audioEqualizer != defaultEqualizer {
+            result["audioEqualizer"] = .audioEqualizer(value.audioEqualizer)
+        }
+
+        if value.audioEqualizerStatus != .disabled {
+            let status: String = switch value.audioEqualizerStatus {
+            case .limitedBySampleRate: "LIMITED_BY_SAMPLE_RATE"
+            case .external, .externalUnavailable: "UNAVAILABLE"
+            default: value.audioEqualizerStatus.rawValue.uppercased()
+            }
+            result["audioEqualizerStatus"] = .string(status)
+        }
 
         let dimensions = media.dimensions ?? .empty
 

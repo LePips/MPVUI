@@ -1,7 +1,10 @@
 package mpvui
 
-/** Ownership of Android audio focus and route-disconnection handling. */
-data class AudioConfiguration(val audioSession: AudioSession = AudioSession.AUTOMATIC) {
+/** Audio focus ownership and the initial equalizer for this session. */
+data class AudioConfiguration @JvmOverloads constructor(
+    val audioSession: AudioSession = AudioSession.AUTOMATIC,
+    val equalizer: AudioEqualizer = AudioEqualizer(),
+) {
     enum class AudioSession { AUTOMATIC, HOST_MANAGED }
 }
 

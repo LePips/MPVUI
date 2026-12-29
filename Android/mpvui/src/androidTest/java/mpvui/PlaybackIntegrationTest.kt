@@ -1932,6 +1932,7 @@ class PlaybackIntegrationTest {
         startTime: Double? = null,
         sourceUrl: String? = null,
         duringPlayback: ((MPVPlayer) -> Unit)? = null,
+        equalizer: AudioEqualizer = AudioEqualizer(),
         checkState: (PlaybackSnapshot) -> Unit,
     ): ByteArray {
         val context = instrumentation.targetContext
@@ -1947,7 +1948,7 @@ class PlaybackIntegrationTest {
                 "gapless-audio" to "no",
             )
             MPVPlayer(context, PlayerConfiguration(
-                audio = AudioConfiguration(AudioConfiguration.AudioSession.HOST_MANAGED),
+                audio = AudioConfiguration(AudioConfiguration.AudioSession.HOST_MANAGED, equalizer),
                 hardwareDecoding = HardwareDecoding.DISABLED,
                 additionalOptions = defaults + options,
             )).use { player ->
@@ -1975,6 +1976,59 @@ class PlaybackIntegrationTest {
         } finally {
             pcm.delete()
         }
+    }
+
+    @Test fun equalizerAppliesTheConfiguredCurveToDecodedPcm() {
+        val name = "audio-flac.flac"
+        val curve = AudioEqualizer(isEnabled = true, bands = listOf(AudioEqualizer.Band(220.0, 6.0, 30.0)),
+            preamp = -2.0, automaticHeadroom = false)
+        fun capture(value: AudioEqualizer) = capturePcmBytes(name, mapOf("audio-channels" to "stereo"), equalizer = value) {
+            assertEquals(value, it.audioEqualizer)
+        }
+        fun power(bytes: ByteArray, channel: Int): Double {
+            val samples = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            return (24_000 until 72_000).sumOf {
+                val sample = samples.get(2 * it + channel).toDouble()
+                sample * sample
+            }
+        }
+        val baseline = capture(curve.copy(isEnabled = false))
+        assertArrayEquals(baseline, capture(curve.reset()))
+        val adjusted = capture(curve)
+        val compensated = capture(curve.copy(automaticHeadroom = true))
+        for ((bytes, preamp) in listOf(adjusted to -2.0, compensated to -6.0)) {
+            assertEquals(baseline.size, bytes.size)
+            fun gain(channel: Int) = 10 * kotlin.math.log10(power(bytes, channel) / power(baseline, channel))
+            assertEquals("220 Hz", preamp + 6.0, gain(0), .05)
+            assertEquals("330 Hz", preamp, gain(1), .05)
+        }
+    }
+
+    @Test fun equalizerEditsSurviveSeekingAndNewAudioOutputs() = session { player, _ ->
+        val curve = AudioEqualizer(isEnabled = true, bands = listOf(AudioEqualizer.Band(330.0, -3.5, 2.0)),
+            gainRange = -25.0..8.0, automaticHeadroom = false)
+        player.setAudioEqualizer(curve)
+        player.load(fixture("audio-flac.flac"))
+        await("equalizer applies on load", details = { player.state.value }) {
+            player.state.value.let { it.audioEqualizer == curve && it.audioEqualizerStatus == AudioEqualizer.Status.ACTIVE && it.position > .1 }
+        }
+        val generation = player.loadGeneration
+        repeat(64) { player.setAudioEqualizer(curve.copy(preamp = -it / 8.0)) }
+        val edited = curve.copy(preamp = -63 / 8.0)
+        await("latest edit is published during playback", details = { player.state.value }) {
+            player.state.value.let { it.audioEqualizer == edited && it.audioEqualizerStatus == AudioEqualizer.Status.ACTIVE }
+        }
+        player.seekTo(1.5)
+        await("equalized playback resumes after seeking") { player.state.value.position >= 1.6 }
+        assertEquals(generation, player.loadGeneration)
+        player.load(fixture("audio-eac3-5.1.mka"))
+        await("curve survives replacing the decoder", details = { player.state.value }) {
+            player.state.value.let { it.audioTracks.firstOrNull()?.codec == "eac3" && it.audioEqualizer == edited &&
+                it.audioEqualizerStatus == AudioEqualizer.Status.ACTIVE && it.position > .1 }
+        }
+        player.setAudioEqualizer(edited.copy(isEnabled = false))
+        await("disabled bypass") { player.state.value.audioEqualizerStatus == AudioEqualizer.Status.DISABLED }
+        assertNull(player.state.value.error)
     }
 
     @Test fun stereoAudioContainersPreserveBothChannels() {

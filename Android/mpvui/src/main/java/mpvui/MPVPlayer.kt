@@ -24,7 +24,10 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
     private var surfaceOwner: Any? = null
     private var nextQuery = 1L
     private val queries = mutableMapOf<Long, CancellableContinuation<List<TimedTextSubtitleSnapshot>>>()
-    private val mutableState = MutableStateFlow(PlaybackSnapshot())
+    private val mutableState = MutableStateFlow(PlaybackSnapshot(
+        audioEqualizer = configuration.audio.equalizer,
+        audioEqualizerStatus = configuration.audio.equalizer.initialStatus,
+    ))
     private val mutableLogs = MutableSharedFlow<LogMessage>(extraBufferCapacity = 100)
     private val audioFocus = AudioFocusController(this.context, this, configuration.audio.audioSession == AudioConfiguration.AudioSession.AUTOMATIC)
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
@@ -70,7 +73,9 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
                 }, "MPVUI delivery").apply { isDaemon = true; start() }
             } catch (error: Throwable) {
                 if (error !is Exception && error !is LinkageError) throw error
-                mutableState.value = PlaybackSnapshot(state = PlaybackState.FAILED,
+                mutableState.value = mutableState.value.copy(state = PlaybackState.FAILED,
+                    audioEqualizerStatus = if (configuration.audio.equalizer.requiresProcessing) AudioEqualizer.Status.UNAVAILABLE
+                        else configuration.audio.equalizer.initialStatus,
                     error = PlayerError.InitializationFailed("Create shared session", -1, error.javaClass.simpleName))
             }
         }
@@ -154,6 +159,11 @@ class MPVPlayer(context: Context, val configuration: PlayerConfiguration = Playe
     fun loadExternalSubtitle(uri: Uri, role: SubtitleRole? = SubtitleRole.PRIMARY) = send(19, flags = if (role == null) 0 else 1,
         track = TrackIdentifier(TrackType.SUBTITLE, -1), role = role?.ordinal ?: -1, strings = arrayOf(uri.toString()))
     fun clearLastError() = send(20)
+    /** Applies a curve before or during playback. Observe [state] for accepted values and processing status. */
+    fun setAudioEqualizer(equalizer: AudioEqualizer) {
+        val value = equalizer.copy(bands = equalizer.bands.toList())
+        execute { NativeBridge.setAudioEqualizer(handle, CoreWire.encode(value.coreFields())) }
+    }
     fun setAudioDelay(seconds: Double) = setProperty("audio-delay", seconds.toString())
     fun setSubtitleDelay(seconds: Double, role: SubtitleRole = SubtitleRole.PRIMARY) = setProperty("${role.prefix}sub-delay", seconds.toString())
     fun setSubtitlesVisible(visible: Boolean, role: SubtitleRole = SubtitleRole.PRIMARY) = setProperty("${role.prefix}sub-visibility", if (visible) "yes" else "no")

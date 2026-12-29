@@ -197,6 +197,17 @@ public func coreSessionSend(
     }
 }
 
+/// Copies equalizer settings into the shared playback session before returning.
+@_cdecl("mpvcore_session_set_audio_equalizer")
+public func coreSessionSetAudioEqualizer(_ handle: UnsafeMutableRawPointer?, _ settings: MPVCoreString) -> Int32 {
+    guard let session = session(handle), let equalizer = copiedRecord(settings)?.audioEqualizer else {
+        return MPV_ERROR_INVALID_PARAMETER.rawValue
+    }
+
+    session.setAudioEqualizer(equalizer)
+    return 0
+}
+
 /// Copies the latest complete domain state into an owned ABI record.
 @_cdecl("mpvcore_session_snapshot")
 public func coreSessionSnapshot(_ handle: UnsafeMutableRawPointer?) -> MPVCoreBuffer {

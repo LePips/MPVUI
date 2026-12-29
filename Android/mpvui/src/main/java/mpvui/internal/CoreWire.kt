@@ -115,6 +115,22 @@ internal object CoreWire {
             buffer = bufferStatus(r.value("buffer")),
             videoFeatureCapabilities = featureCapabilities(r.value("videoFeatureCapabilities")),
             videoFeatureRequestResult = featureRequestResult(r.value("videoFeatureRequestResult")),
+            audioEqualizer = audioEqualizer(r.value("audioEqualizer")),
+            audioEqualizerStatus = r.enumeration<AudioEqualizer.Status>("audioEqualizerStatus") ?: AudioEqualizer.Status.DISABLED,
+        )
+    }
+    private fun audioEqualizer(value: Any?): AudioEqualizer {
+        if (value == null) return AudioEqualizer()
+        val r = Record(value)
+        val bands = r.list("bands")
+        require(bands.size % 3 == 0)
+        fun scalar(i: Int) = (bands[i] as Number).toDouble()
+        return AudioEqualizer(
+            isEnabled = requireNotNull(r.flag("isEnabled")),
+            bands = List(bands.size / 3) { i -> AudioEqualizer.Band(scalar(i * 3), scalar(i * 3 + 1), scalar(i * 3 + 2)) },
+            gainRange = requireNotNull(r.number("minimumGain")).toDouble()..requireNotNull(r.number("maximumGain")).toDouble(),
+            preamp = requireNotNull(r.number("preamp")).toDouble(),
+            automaticHeadroom = requireNotNull(r.flag("automaticHeadroom")),
         )
     }
     private fun featureCapabilities(value: Any?): VideoFeatureCapabilities {

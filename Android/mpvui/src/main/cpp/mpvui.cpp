@@ -377,6 +377,11 @@ JNI_METHOD(jlongArray, send)(JNIEnv *env, jobject, jlong handle, jint kind, jint
     env->SetLongArrayRegion(array, 0, 2, identity);
     return array;
 }
+JNI_METHOD(void, setAudioEqualizer)(JNIEnv *env, jobject, jlong h, jbyteArray settings) {
+    auto record = bytes(env, settings);
+    if (!env->ExceptionCheck() && mpvcore_session_set_audio_equalizer(player(h)->session, borrowed(record)) < 0)
+        error(env, "Shared core rejected equalizer settings");
+}
 JNI_METHOD(jboolean, waitForEvents)(JNIEnv *, jobject, jlong h) {
     auto queue = player(h)->queue;
     std::unique_lock<std::mutex> lock(queue->mutex);
