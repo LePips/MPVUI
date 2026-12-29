@@ -1,5 +1,6 @@
 #include "mpvui_hls.h"
 
+#include <VideoToolbox/VTDecompressionSession.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -7,13 +8,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
+#include <libavutil/bprint.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/dovi_meta.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -24,17 +29,26 @@
 typedef struct Track {
     AVStream *input, *output;
     AVCodecContext *decoder, *encoder;
+    AVBSFContext *adts;
+    AVFrame *mapped;
     AVFilterGraph *graph;
     AVFilterContext *source, *sink;
     int copy, hdr;
     int64_t next_dts;
 } Track;
 
+typedef struct DVHEParameterSets {
+    int offset[3]; /* VPS, SPS and PPS payload offsets within a sample or hvcC. */
+    uint16_t size[3];
+} DVHEParameterSets;
+
 struct mpvui_hls {
     char *url, *playlist;
     AVDictionary *options;
     AVFormatContext *input, *output;
     Track video, audio;
+    DVHEParameterSets dvhe;
+    int force_video_transcode, force_audio_transcode;
     AVPacket *first;
     double requested_start, origin, input_start, playback;
     int video_index, audio_index, header_written, probed, prepared;
@@ -78,7 +92,17 @@ mpvui_hls *mpvui_hls_create(const char *source, const char *playlist, double sta
     return s;
 }
 
-int mpvui_hls_set_option(mpvui_hls *s, const char *key, const char *value) { return av_dict_set(&s->options, key, value, 0); }
+int mpvui_hls_set_option(mpvui_hls *s, const char *key, const char *value) {
+    if (!strcmp(key, "mpvui-force-video-transcode")) {
+        s->force_video_transcode = value && !strcmp(value, "1");
+        return 0;
+    }
+    if (!strcmp(key, "mpvui-force-audio-transcode")) {
+        s->force_audio_transcode = value && !strcmp(value, "1");
+        return 0;
+    }
+    return av_dict_set(&s->options, key, value, 0);
+}
 
 static int select_track(mpvui_hls *s, int index, enum AVMediaType type, Track *track) {
     if (index == -2)
@@ -103,7 +127,163 @@ static const AVDOVIDecoderConfigurationRecord *dovi(AVCodecParameters *p) {
     return data && data->size >= sizeof(AVDOVIDecoderConfigurationRecord) ? (const AVDOVIDecoderConfigurationRecord *)data->data : NULL;
 }
 
-static int copy_video(AVStream *stream) {
+/* A single-layer dvhe sample uses length-prefixed NAL units. Keep all non-parameter
+ * units, including both SEI types and the original Dolby Vision RPU, in sample order. */
+static int dvhe_sample(const AVPacket *packet, DVHEParameterSets *sets) {
+    if (!packet->data || packet->size <= 0 || (packet->flags & AV_PKT_FLAG_CORRUPT))
+        return AVERROR_INVALIDDATA;
+    for (int i = 0; i < packet->side_data_elems; i++) {
+        enum AVPacketSideDataType type = packet->side_data[i].type;
+        if (type == AV_PKT_DATA_NEW_EXTRADATA || type == AV_PKT_DATA_PARAM_CHANGE || type == AV_PKT_DATA_DOVI_CONF)
+            return AVERROR_INPUT_CHANGED;
+        if (type == AV_PKT_DATA_ENCRYPTION_INFO)
+            return AVERROR_INVALIDDATA;
+    }
+
+    *sets = (DVHEParameterSets){0};
+    int last = -1, picture = 0, rpu = 0;
+    for (int pos = 0; pos < packet->size;) {
+        if (packet->size - pos < 6)
+            return AVERROR_INVALIDDATA;
+        uint32_t size = AV_RB32(packet->data + pos);
+        pos += 4;
+        const uint8_t *nal = packet->data + pos;
+        if (size < 3 || size > (uint32_t)(packet->size - pos) || (nal[0] & 0x81) || (nal[1] & 0xf8) || !(nal[1] & 7))
+            return AVERROR_INVALIDDATA;
+        int type = nal[0] >> 1;
+        if (type >= 32 && type <= 34) {
+            /* Support one ordered set of each type. Multiple IDs or replacements
+             * need a different sample description and cannot be silently stripped. */
+            int index = type - 32;
+            if (picture || index <= last || size > UINT16_MAX)
+                return AVERROR_INVALIDDATA;
+            sets->offset[index] = pos;
+            sets->size[index] = size;
+            last = index;
+        } else if (type < 32) {
+            picture = 1;
+        } else if (type == 62) {
+            rpu = 1;
+        }
+        pos += size;
+    }
+    return picture && rpu ? 0 : AVERROR_INVALIDDATA;
+}
+
+/* Retain the original hvcC, including any static HDR SEI arrays. Only a single
+ * VPS, SPS and PPS can be compared unambiguously without parsing parameter IDs. */
+static int dvhe_config(const AVCodecParameters *p, DVHEParameterSets *sets) {
+    const uint8_t *h = p->extradata;
+    int pos = 23;
+    for (int array = 0; array < h[22]; array++) {
+        if (p->extradata_size - pos < 3)
+            return 0;
+        int type = h[pos] & 63;
+        int count = AV_RB16(h + pos + 1);
+        pos += 3;
+        if (!count || ((type < 32 || type > 34) && type != 39 && type != 40))
+            return 0;
+        for (int i = 0; i < count; i++) {
+            if (p->extradata_size - pos < 2)
+                return 0;
+            int size = AV_RB16(h + pos);
+            pos += 2;
+            if (size < 3 || size > p->extradata_size - pos || h[pos] != (type << 1) || !h[pos + 1] || h[pos + 1] > 7)
+                return 0;
+            if (type <= 34) {
+                int index = type - 32;
+                if (sets->size[index])
+                    return 0;
+                sets->offset[index] = pos;
+                sets->size[index] = size;
+            }
+            pos += size;
+        }
+    }
+    return pos == p->extradata_size && sets->size[0] && sets->size[1] && sets->size[2];
+}
+
+static int dvhe_matches(const AVCodecParameters *p, const DVHEParameterSets *config, const AVPacket *packet,
+                        const DVHEParameterSets *sample) {
+    for (int i = 0; i < 3; i++) {
+        int size = sample->size[i];
+        if (size && (size != config->size[i] || config->offset[i] > p->extradata_size - size ||
+                     memcmp(packet->data + sample->offset[i], p->extradata + config->offset[i], size)))
+            return 0;
+    }
+    return 1;
+}
+
+static int dvhe_can_normalize(const AVCodecParameters *p, const AVPacket *first, int allow_empty, DVHEParameterSets *sets) {
+    const uint8_t *h = p->extradata;
+    DVHEParameterSets sample, config = {0};
+    if (!h || p->extradata_size < 23 || h[0] != 1 || (h[21] & 3) != 3 || (h[1] & 31) != AV_PROFILE_HEVC_MAIN_10 || h[12] != p->level ||
+        (h[16] & 3) != 1 || (h[17] & 7) != 2 || (h[18] & 7) != 2 || p->format != AV_PIX_FMT_YUV420P10 || dvhe_sample(first, &sample) < 0)
+        return 0;
+    if (allow_empty && p->extradata_size == 23 && !h[22]) {
+        if (!sample.size[0] || !sample.size[1] || !sample.size[2])
+            return 0;
+        *sets = sample;
+        return 1;
+    }
+    if (!dvhe_config(p, &config) || !dvhe_matches(p, &config, first, &sample))
+        return 0;
+    *sets = config;
+    return 1;
+}
+
+/* Change only the copied output parameters. Each of the three lengths is bounded
+ * to 16 bits, so the whole record fits in 23 + 3 * (5 + UINT16_MAX) bytes. */
+static int dvhe_write_config(AVCodecParameters *out, const AVPacket *first, DVHEParameterSets *sets) {
+    int size = 23 + 3 * 5 + sets->size[0] + sets->size[1] + sets->size[2];
+    uint8_t *h = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!h)
+        return AVERROR(ENOMEM);
+    memcpy(h, out->extradata, 23);
+    h[22] = 3;
+    int pos = 23;
+    for (int i = 0; i < 3; i++) {
+        h[pos] = 0x80 | (32 + i); /* array_completeness and NAL_unit_type */
+        AV_WB16(h + pos + 1, 1);
+        AV_WB16(h + pos + 3, sets->size[i]);
+        memcpy(h + pos + 5, first->data + sets->offset[i], sets->size[i]);
+        sets->offset[i] = pos + 5;
+        pos += 5 + sets->size[i];
+    }
+    av_freep(&out->extradata);
+    out->extradata = h;
+    out->extradata_size = size;
+    return 0;
+}
+
+/* A published init segment cannot describe a later parameter-set change.
+ * Validate each repeat before modifying the packet. Most packets need no writes. */
+static int dvhe_strip_sets(AVPacket *packet, const AVCodecParameters *out, const DVHEParameterSets *config) {
+    DVHEParameterSets sets;
+    int ret = dvhe_sample(packet, &sets);
+    if (ret < 0 || (!sets.size[0] && !sets.size[1] && !sets.size[2]))
+        return ret;
+    if (!dvhe_matches(out, config, packet, &sets))
+        return AVERROR_INPUT_CHANGED;
+    if ((ret = av_packet_make_writable(packet)) < 0)
+        return ret;
+    int src = 0, dst = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!sets.size[i])
+            continue;
+        int keep = sets.offset[i] - 4 - src;
+        if (keep && dst != src)
+            memmove(packet->data + dst, packet->data + src, keep);
+        dst += keep;
+        src = sets.offset[i] + sets.size[i];
+    }
+    memmove(packet->data + dst, packet->data + src, packet->size - src);
+    av_shrink_packet(packet, packet->size - (src - dst));
+    return 0;
+}
+
+static int copy_video(mpvui_hls *s) {
+    AVStream *stream = s->video.input;
     AVCodecParameters *p = stream->codecpar;
     AVRational rate = stream->avg_frame_rate.num ? stream->avg_frame_rate : stream->r_frame_rate;
     const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(p->format);
@@ -120,18 +300,71 @@ static int copy_video(AVStream *stream) {
         (p->profile != AV_PROFILE_HEVC_MAIN && p->profile != AV_PROFILE_HEVC_MAIN_10))
         return 0;
     const AVDOVIDecoderConfigurationRecord *dv = dovi(p);
-    return !dv || (!dv->el_present_flag && dv->bl_present_flag && dv->dv_level <= 7 && dv->dv_md_compression == AV_DOVI_COMPRESSION_NONE &&
-                   (dv->dv_profile == 5 ||
-                    (dv->dv_profile == 8 && (dv->dv_bl_signal_compatibility_id == 1 || dv->dv_bl_signal_compatibility_id == 4))));
+    if (!dv)
+        return 1;
+    if (!dv->dv_level || dv->dv_level > 9 || dv->el_present_flag || !dv->bl_present_flag || !dv->rpu_present_flag ||
+        dv->dv_md_compression != AV_DOVI_COMPRESSION_NONE)
+        return 0;
+    if (dv->dv_profile == 5) {
+        if (dv->dv_bl_signal_compatibility_id)
+            return 0;
+        /* The MP4 muxer already converts Annex B samples and filters their parameter sets. */
+        if (p->extradata_size >= 6 && (AV_RB24(p->extradata) == 1 || AV_RB32(p->extradata) == 1))
+            return dv->dv_level <= 7;
+        return dvhe_can_normalize(p, s->first, 1, &s->dvhe);
+    }
+    if (dv->dv_profile != 8 || (dv->dv_bl_signal_compatibility_id != 1 && dv->dv_bl_signal_compatibility_id != 4))
+        return 0;
+    if (dv->dv_level <= 7)
+        return 1;
+    /* Higher-level Profile 8 streams must also be playable as their advertised HDR base layer. */
+    enum AVColorTransferCharacteristic transfer = dv->dv_bl_signal_compatibility_id == 1 ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_ARIB_STD_B67;
+    return p->color_trc == transfer && p->color_primaries == AVCOL_PRI_BT2020 && p->color_space == AVCOL_SPC_BT2020_NCL &&
+           dvhe_can_normalize(p, s->first, 0, &s->dvhe);
 }
 
-static int copy_audio(AVCodecParameters *p) {
-    if (p->ch_layout.nb_channels < 1 || p->ch_layout.nb_channels > 8 || p->sample_rate < 8000 || p->sample_rate > 48000)
+static int copy_audio(mpvui_hls *s) {
+    const AVCodecParameters *p = s->audio.input->codecpar;
+    int channels = p->ch_layout.nb_channels;
+    if (channels < 1 || channels > 8 || p->sample_rate < 8000 || p->sample_rate > 96000)
+        return 0;
+    /* The fMP4 muxer requires a bare STREAMINFO or a complete alac atom.
+     * Don't advertise a lossless track whose configuration disagrees with its samples. */
+    const uint8_t *data = p->extradata;
+    if (p->codec_id == AV_CODEC_ID_FLAC) {
+        if (!data || p->extradata_size != 34)
+            return 0;
+        uint32_t format = AV_RB32(data + 10);
+        int depth = 1 + ((format >> 4) & 31);
+        return (format >> 12) == (unsigned)p->sample_rate && 1 + (int)((format >> 9) & 7) == channels && (depth == 16 || depth == 24);
+    }
+    if (p->codec_id == AV_CODEC_ID_ALAC)
+        return data && p->extradata_size == 36 && AV_RB32(data) == 36 && !memcmp(data + 4, "alac", 4) &&
+               (data[17] == 16 || data[17] == 24) && data[21] == channels && AV_RB32(data + 32) == (unsigned)p->sample_rate;
+    if (p->sample_rate > 48000)
         return 0;
     switch (p->codec_id) {
-    case AV_CODEC_ID_AAC:
-        return p->extradata_size > 0 &&
-               (p->profile == AV_PROFILE_AAC_LOW || p->profile == AV_PROFILE_AAC_HE || p->profile == AV_PROFILE_AAC_HE_V2);
+    case AV_CODEC_ID_AAC: {
+        int ps = p->profile == AV_PROFILE_AAC_HE_V2;
+        if (p->profile != AV_PROFILE_AAC_LOW && p->profile != AV_PROFILE_AAC_HE && !ps)
+            return 0;
+        if (p->extradata_size > 0)
+            return 1;
+        if ((p->codec_tag != 0x0f && strcmp(s->input->iformat->name, "aac")) || !av_bsf_get_by_name("aac_adtstoasc"))
+            return 0;
+        if (p->profile == AV_PROFILE_AAC_LOW)
+            return 1;
+        // For HE-AAC, verify the ADTS core before promising explicit SBR/PS in the fMP4 configuration.
+        if (s->first->stream_index != s->audio.input->index || s->first->size < 7)
+            return 0;
+        const uint8_t *header = s->first->data;
+        int core_channels = (header[2] & 1) << 2 | header[3] >> 6;
+        int frequency_index = (header[2] >> 2) & 15;
+        static const int core_rates[] = {24000, 22050, 16000, 12000, 11025, 8000};
+        return (AV_RB16(header) & 0xfff6) == 0xfff0 && header[2] >> 6 == 1 && frequency_index >= 6 && frequency_index <= 11 &&
+               p->sample_rate == 2 * core_rates[frequency_index - 6] &&
+               (ps ? core_channels == 1 && channels == 2 : core_channels == channels);
+    }
     case AV_CODEC_ID_AC3:
     case AV_CODEC_ID_EAC3:
         return 1;
@@ -160,6 +393,26 @@ static int create_track(mpvui_hls *s, Track *t) {
             return ret;
         t->output->codecpar->codec_tag =
             video ? (p->codec_id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : MKTAG('a', 'v', 'c', '1')) : 0;
+        if (p->codec_id == AV_CODEC_ID_AAC && !p->extradata_size) {
+            // The HLS muxer disables automatic filters for its inner MP4 writer.
+            if ((ret = av_bsf_alloc(av_bsf_get_by_name("aac_adtstoasc"), &t->adts)) < 0 ||
+                (ret = avcodec_parameters_copy(t->adts->par_in, p)) < 0)
+                return ret;
+            t->adts->time_base_in = t->input->time_base;
+            if ((ret = av_bsf_init(t->adts)) < 0)
+                return ret;
+        }
+        if (video && s->dvhe.size[0]) {
+            AVCodecParameters *out = t->output->codecpar;
+            if (out->extradata_size == 23 && (ret = dvhe_write_config(out, s->first, &s->dvhe)) < 0)
+                return ret;
+            if (dovi(p)->dv_profile == 5) {
+                out->codec_tag = MKTAG('d', 'v', 'h', '1');
+                out->color_primaries = AVCOL_PRI_UNSPECIFIED;
+                out->color_trc = AVCOL_TRC_UNSPECIFIED;
+                out->color_space = AVCOL_SPC_UNSPECIFIED;
+            }
+        }
         // Matroska tracks may have no bitrate, but the HLS variant needs an estimate.
         // Swift replaces this estimate using the completed startup segments.
         if (t->output->codecpar->bit_rate <= 0)
@@ -178,6 +431,16 @@ static int create_track(mpvui_hls *s, Track *t) {
         return ret;
     t->decoder->pkt_timebase = t->input->time_base;
     t->decoder->thread_count = 2;
+    // FFmpeg retries software if the hardware session cannot start. Keep Dolby Vision
+    // processing in libplacebo so it receives the original samples and per-frame metadata.
+    if (p->codec_id == AV_CODEC_ID_HEVC && (p->format == AV_PIX_FMT_YUV420P || p->format == AV_PIX_FMT_YUV420P10) &&
+        (p->field_order == AV_FIELD_PROGRESSIVE || p->field_order == AV_FIELD_UNKNOWN) &&
+        VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) &&
+        av_hwdevice_ctx_create(&t->decoder->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) >= 0) {
+        t->mapped = av_frame_alloc();
+        if (!t->mapped)
+            return AVERROR(ENOMEM);
+    }
     if ((ret = avcodec_open2(t->decoder, decoder, NULL)) < 0)
         return ret;
     AVCodecContext *e = t->encoder;
@@ -322,6 +585,12 @@ static void codec_strings(mpvui_hls *s, mpvui_hls_info *info) {
                 size_t length = strlen(info->video_codec);
                 snprintf(info->video_codec + length, sizeof(info->video_codec) - length, ".%02X", h[i]);
             }
+        } else {
+            // Annex B tracks also need the selected audio codec in the master playlist.
+            AVBPrint codec;
+            av_bprint_init_for_buffer(&codec, info->video_codec, sizeof(info->video_codec));
+            if (av_mime_codec_str(p, s->video.output->avg_frame_rate, &codec) < 0 || !av_bprint_is_complete(&codec))
+                info->video_codec[0] = 0;
         }
     }
     if (s->audio.output) {
@@ -331,6 +600,8 @@ static void codec_strings(mpvui_hls *s, mpvui_hls_info *info) {
                      p->profile == AV_PROFILE_AAC_HE      ? 5
                      : p->profile == AV_PROFILE_AAC_HE_V2 ? 29
                                                           : 2);
+        else if (p->codec_id == AV_CODEC_ID_FLAC || p->codec_id == AV_CODEC_ID_ALAC)
+            av_strlcpy(info->audio_codec, p->codec_id == AV_CODEC_ID_FLAC ? "fLaC" : "alac", sizeof(info->audio_codec));
         else
             snprintf(info->audio_codec, sizeof(info->audio_codec), "%s", p->codec_id == AV_CODEC_ID_AC3 ? "ac-3" : "ec-3");
         info->audio_channels = p->ch_layout.nb_channels;
@@ -361,11 +632,11 @@ static int probe_source(mpvui_hls *s) {
     probe_video_signal(s);
     if (s->video.input) {
         AVCodecParameters *p = s->video.input->codecpar;
-        s->video.copy = copy_video(s->video.input);
+        s->video.copy = !s->force_video_transcode && copy_video(s);
         s->video.hdr = p->color_trc == AVCOL_TRC_SMPTE2084 || p->color_trc == AVCOL_TRC_ARIB_STD_B67 || dovi(p);
     }
     if (s->audio.input)
-        s->audio.copy = copy_audio(s->audio.input->codecpar);
+        s->audio.copy = !s->force_audio_transcode && copy_audio(s);
     s->probed = 1;
     return 0;
 }
@@ -401,7 +672,8 @@ int mpvui_hls_prepare(mpvui_hls *s, mpvui_hls_info *info) {
     av_dict_set(&options, "hls_flags", "delete_segments+independent_segments+temp_file", 0);
     av_dict_set(&options, "hls_segment_type", "fmp4", 0);
     av_dict_set(&options, "hls_fmp4_init_filename", "init.mp4", 0);
-    av_dict_set(&options, "hls_segment_options", "strict=-1", 0);
+    int profile5 = s->video.output && s->video.output->codecpar->codec_tag == MKTAG('d', 'v', 'h', '1');
+    av_dict_set(&options, "hls_segment_options", profile5 ? "strict=-1:movflags=+write_colr" : "strict=-1", 0);
     av_dict_set(&options, "master_pl_name", "master.m3u8", 0);
     ret = avformat_write_header(s->output, &options);
     av_dict_free(&options);
@@ -439,16 +711,28 @@ static int create_filters(Track *t, AVFrame *frame) {
     char args[512], description[1024];
     if (video) {
         AVRational sar = frame->sample_aspect_ratio.num ? frame->sample_aspect_ratio : (AVRational){1, 1};
-        snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d", frame->width, frame->height,
-                 frame->format, t->input->time_base.num, t->input->time_base.den, sar.num, sar.den);
-        const char *deinterlace = t->input->codecpar->field_order != AV_FIELD_PROGRESSIVE ? "bwdif=mode=send_frame:deint=interlaced," : "";
+        snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d:colorspace=%d:range=%d", frame->width,
+                 frame->height, frame->format, t->input->time_base.num, t->input->time_base.den, sar.num, sar.den, frame->colorspace,
+                 frame->color_range);
+        // bwdif requires planar input. Avoid converting progressive VideoToolbox frames
+        // to planar 4K just to pass through it when the container omits field order.
+        enum AVFieldOrder order = t->input->codecpar->field_order;
+        if (order == AV_FIELD_UNKNOWN && t->decoder->pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX && !(frame->flags & AV_FRAME_FLAG_INTERLACED))
+            order = AV_FIELD_PROGRESSIVE;
+        const char *deinterlace = order != AV_FIELD_PROGRESSIVE ? "bwdif=mode=send_frame:deint=interlaced," : "";
+        // Drop surplus frames before scaling and HDR tone mapping. For slower
+        // sources, duplicate the cheaper output frames after conversion instead.
+        AVRational rate = t->input->avg_frame_rate;
+        int reduce = rate.num > 0 && rate.den > 0 && av_cmp_q(rate, t->encoder->framerate) > 0;
+        const char *before = reduce ? "fps=30," : "";
+        const char *after = reduce ? "" : ",fps=30";
         if (t->hdr)
             snprintf(description, sizeof(description),
-                     "%slibplacebo=w=%d:h=%d:format=yuv420p:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,fps=30",
-                     deinterlace, t->encoder->width, t->encoder->height);
+                     "%s%slibplacebo=w=%d:h=%d:format=yuv420p:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv%s",
+                     deinterlace, before, t->encoder->width, t->encoder->height, after);
         else
-            snprintf(description, sizeof(description), "%sscale=%d:%d,format=yuv420p,fps=30", deinterlace, t->encoder->width,
-                     t->encoder->height);
+            snprintf(description, sizeof(description), "%s%sscale=%d:%d,format=yuv420p%s", deinterlace, before, t->encoder->width,
+                     t->encoder->height, after);
     } else {
         char layout[128], output_layout[128];
         av_channel_layout_describe(&frame->ch_layout, layout, sizeof(layout));
@@ -542,7 +826,13 @@ static int transcode(mpvui_hls *s, Track *t, AVPacket *packet) {
             break;
         }
         frame->pts -= llrint(s->origin / av_q2d(t->input->time_base));
-        if (frame->pts >= 0)
+        if (frame->pts >= 0 && frame->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+            // The read-only map retains the pixel buffer and frame metadata through filtering.
+            ret = av_hwframe_map(t->mapped, frame, AV_HWFRAME_MAP_READ);
+            if (ret >= 0)
+                ret = filter(s, t, t->mapped);
+            av_frame_unref(t->mapped);
+        } else if (frame->pts >= 0)
             ret = filter(s, t, frame);
         av_frame_unref(frame);
         if (ret < 0)
@@ -560,6 +850,11 @@ static int process(mpvui_hls *s, AVPacket *packet) {
         return 0;
     if (!t->copy)
         return transcode(s, t, packet);
+    if (t == &s->video && s->dvhe.size[0]) {
+        int ret = dvhe_strip_sets(packet, t->output->codecpar, &s->dvhe);
+        if (ret < 0)
+            return ret == AVERROR_INVALIDDATA ? AVERROR_INPUT_CHANGED : ret;
+    }
     if (packet->pts == AV_NOPTS_VALUE)
         return AVERROR_INVALIDDATA;
     if (packet->dts == AV_NOPTS_VALUE) {
@@ -580,6 +875,12 @@ static int process(mpvui_hls *s, AVPacket *packet) {
     /* Keep negative video decode timestamps for reordered frames. Skip audio before the shared time origin. */
     if (t == &s->audio && packet->pts < 0)
         return 0;
+    if (t->adts) {
+        // This one-to-one filter attaches AudioSpecificConfig to the first retained packet.
+        int ret = av_bsf_send_packet(t->adts, packet);
+        if (ret < 0 || (ret = av_bsf_receive_packet(t->adts, packet)) < 0)
+            return ret;
+    }
     av_packet_rescale_ts(packet, t->input->time_base, t->output->time_base);
     packet->stream_index = t->output->index;
     packet->pos = -1;
@@ -637,6 +938,8 @@ int mpvui_hls_run(mpvui_hls *s) {
         }
         pthread_mutex_unlock(&s->gate);
     }
+    if (ret == AVERROR_INPUT_CHANGED && s->dvhe.size[0])
+        return failure(s, ret, "Dolby Vision configuration changed");
     return ret < 0 ? failure(s, ret, "Package HLS media") : 0;
 }
 
@@ -666,7 +969,9 @@ void mpvui_hls_cancel(mpvui_hls *s) {
 const char *mpvui_hls_error(mpvui_hls *s) { return s->error; }
 
 static void destroy_track(Track *t) {
+    av_bsf_free(&t->adts);
     avfilter_graph_free(&t->graph);
+    av_frame_free(&t->mapped);
     avcodec_free_context(&t->decoder);
     avcodec_free_context(&t->encoder);
 }

@@ -1,4 +1,4 @@
-Subject: [PATCH] Recover native Dolby Vision configuration from validated in-band RPUs
+Subject: [PATCH] Recover in-band Dolby Vision and signal complete dvh1 parameter sets
 
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
 --- a/libavcodec/videotoolbox.c
@@ -153,3 +153,26 @@ diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
  
      void *logctx;
  } VTContext;
+
+diff --git a/libavformat/movenc.c b/libavformat/movenc.c
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -1643,6 +1643,6 @@ static int mov_write_hvcc_tag(AVFormatContext *s, AVIOContext *pb, MOVTrack *track)
+     avio_wb32(pb, 0);
+     ffio_wfourcc(pb, "hvcC");
+-    if (track->tag == MKTAG('h','v','c','1'))
++    if (track->tag == MKTAG('h','v','c','1') || track->tag == MKTAG('d','v','h','1'))
+         ff_isom_write_hvcc(pb, track->extradata[track->last_stsd_index],
+                            track->extradata_size[track->last_stsd_index], 1, s);
+     else
+diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
+--- a/libavformat/hlsenc.c
++++ b/libavformat/hlsenc.c
+@@ -2350,6 +2350,7 @@
+             }
+             avpriv_set_pts_info(outer_st, inner_st->pts_wrap_bits, inner_st->time_base.num, inner_st->time_base.den);
+             if (outer_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
++                outer_st->codecpar->codec_tag != MKTAG('d','v','h','1') &&
+                 outer_st->codecpar->codec_tag != MKTAG('h','v','c','1')) {
+                 av_log(s, AV_LOG_WARNING, "Stream HEVC is not hvc1, you should use tag:v hvc1 to set it.\n");
+             }

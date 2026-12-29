@@ -270,9 +270,13 @@ static void ao_request_pcm_recovery(struct ao *ao) { ao->reloads++; }
 #undef dispatch_resume
 #undef dispatch_time
 
-static void setup(struct ao *ao, struct priv *p, double lookahead, double latency, int samplerate) {
+static void setup_route(struct ao *ao, struct priv *p, double lookahead, double latency, int samplerate, bool airplay) {
     now = MP_TIME_MS_TO_NS(10000);
-    *p = (struct priv){.opt_max_lookahead = lookahead, .pcm_buffered_start = !TEST_MOBILE};
+    *p = (struct priv){.opt_max_lookahead = lookahead, .pcm_buffered_start = !TEST_MOBILE || airplay};
+    if (airplay) {
+        p->pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        assert(p->pcm_history);
+    }
     *ao = (struct ao){.priv = p, .samplerate = samplerate, .sstride = 8, .def_buffer = 0.2, .available = INT_MAX};
     TestAudioSession.sharedInstance.outputLatency = latency;
     p->queue = dispatch_queue_create("pcm-regression", DISPATCH_QUEUE_SERIAL);
@@ -292,6 +296,10 @@ static void setup(struct ao *ao, struct priv *p, double lookahead, double latenc
     };
     assert(CMAudioFormatDescriptionCreate(NULL, &asbd, 0, NULL, 0, NULL, NULL, &p->format_description) == noErr);
     assert(pcm_init_feeding(ao));
+}
+
+static void setup(struct ao *ao, struct priv *p, double lookahead, double latency, int samplerate) {
+    setup_route(ao, p, lookahead, latency, samplerate, false);
 }
 
 static void teardown(struct ao *ao) {
@@ -401,11 +409,7 @@ static void test_pcm_video_clock_observations(void) {
     for (int wireless = 0; wireless <= 1; wireless++) {
         struct ao a;
         struct priv p;
-        setup(&a, &p, 2, 0.08, 48000);
-        if (wireless) {
-            p.pcm_buffered_start = true;
-            p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-        }
+        setup_route(&a, &p, 2, 0.08, 48000, wireless);
         atomic_store(&a.pcm_timed_video, true);
         pcm_start(&a);
         assert(atomic_load(&a.initial_pcm_video_sync) == (TEST_TV && !wireless));
@@ -451,6 +455,45 @@ static void test_route_budget(void) {
     assert(!pcm_init_feeding(&a) && !p.feed_timer);
     fail_timer_creation = false;
     assert(pcm_init_feeding(&a));
+    teardown(&a);
+}
+
+static void test_airplay_history_budget(void) {
+    struct ao a;
+    struct priv p;
+    setup_route(&a, &p, PCM_DEFAULT_LOOKAHEAD, 2, 48000, true);
+    // A renderer can keep requesting data before its wireless clock moves.
+    // Offer a full minute so renderer readiness alone would retain 300 buffers.
+    a.available = 60 * a.samplerate;
+    pcm_start(&a);
+    pump(&a);
+    int seconds = TEST_MOBILE ? 4 : 10;
+    int samples = seconds * a.samplerate;
+    CFIndex buffers = CFArrayGetCount(p.pcm_history);
+    if (a.read_samples != samples)
+        fprintf(stderr, "AirPlay retained %ld buffers (%lld frames) with a parked clock\n", (long)buffers, (long long)a.read_samples);
+    assert(a.read_samples == samples && buffers == samples / p.pcm_chunk_samples);
+    tick(&a, MP_TIME_MS_TO_NS(1000), kCMTimeZero);
+    assert(a.read_samples == samples && CFArrayGetCount(p.pcm_history) == buffers);
+    // Refill only the retired part of the history after the clock starts.
+    tick(&a, MP_TIME_MS_TO_NS(1000), CMTimeMake(1, 1));
+    assert(a.read_samples == samples + a.samplerate && CFArrayGetCount(p.pcm_history) == buffers);
+    assert(!a.reloads && !ao_pcm_waiting(&a));
+    teardown(&a);
+
+    // An explicit zero must still leave room for wireless route latency.
+    setup_route(&a, &p, 0, 3, 48000, true);
+    assert(p.pcm_lookahead_ns == MP_TIME_MS_TO_NS(TEST_MOBILE ? 5000 : 10000));
+    // Bounding retained samples must not extend the original stall deadline.
+    pcm_start(&a);
+    pump(&a);
+    tick(&a, PCM_STALL_NS - 1, kCMTimeZero);
+    assert(!a.reloads && p.feed_enabled);
+    tick(&a, 1, kCMTimeZero);
+    assert(a.reloads == 1 && !p.feed_enabled);
+    teardown(&a);
+    setup_route(&a, &p, 6, 2, 48000, true);
+    assert(p.pcm_lookahead_ns == MP_TIME_MS_TO_NS(6000));
     teardown(&a);
 }
 
@@ -746,9 +789,7 @@ static void test_restart_preserves_feeding_budget(void) {
 static void test_restart_preserves_wireless_tail(void) {
     struct ao a;
     struct priv p;
-    setup(&a, &p, 2, 0, 48000);
-    p.pcm_buffered_start = true;
-    p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    setup_route(&a, &p, 2, 0, 48000, true);
     pcm_start(&a);
     pump(&a);
     int64_t submitted = a.read_samples, end = p.end_time_av;
@@ -785,9 +826,7 @@ static void test_invalid_clock_and_remaining_capacity(void) {
 static void test_buffered_clock_recovers_after_invalid_readings(void) {
     struct ao a;
     struct priv p;
-    setup(&a, &p, 2, 0, 48000);
-    p.pcm_buffered_start = true;
-    p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    setup_route(&a, &p, 2, 0, 48000, true);
     pcm_start(&a);
     pump(&a);
     assert(p.end_time_av == MP_TIME_MS_TO_NS(2000) && !p.pcm_observed_position);
@@ -807,9 +846,7 @@ static void test_buffered_clock_recovers_after_invalid_readings(void) {
 static void test_buffered_clock_catches_up_after_freeze(void) {
     struct ao a;
     struct priv p;
-    setup(&a, &p, 2, 0, 48000);
-    p.pcm_buffered_start = true;
-    p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    setup_route(&a, &p, 2, 0, 48000, true);
     pcm_start(&a);
     pump(&a);
     for (int ms = 50; ms <= 350; ms += 50)
@@ -975,9 +1012,7 @@ static void test_ready_renderer_without_callback(void) {
 static void test_slow_wireless_pause_replays_only_unheard_frames(void) {
     struct ao a;
     struct priv p;
-    setup(&a, &p, 2, 2, 48000);
-    p.pcm_buffered_start = true;
-    p.pcm_history = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    setup_route(&a, &p, 2, 2, 48000, true);
     p.renderer.verifySignal = YES;
     pcm_start(&a);
     assert(ao_pcm_waiting(&a));
@@ -1161,6 +1196,7 @@ static void test_pause_excludes_stall_timeout(void) {
 int main(void) {
     void (*const checks[])(void) = {
         test_route_budget,
+        test_airplay_history_budget,
         test_hdmi_pcm_clock,
         test_hdmi_video_preroll,
         test_pcm_video_clock_observations,

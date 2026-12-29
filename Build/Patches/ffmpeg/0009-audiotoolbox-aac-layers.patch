@@ -1,17 +1,7 @@
 diff --git a/libavcodec/audiotoolboxdec.c b/libavcodec/audiotoolboxdec.c
 --- a/libavcodec/audiotoolboxdec.c
 +++ b/libavcodec/audiotoolboxdec.c
-@@ -29,7 +29,9 @@
- #include "bytestream.h"
- #include "codec_internal.h"
- #include "decode.h"
-+#include "mpeg4audio.h"
- #include "mpegaudiodecheader.h"
-+#include "put_bits.h"
- #include "libavutil/avassert.h"
- #include "libavutil/channel_layout.h"
- #include "libavutil/mem.h"
-@@ -304,6 +306,46 @@
+@@ -304,6 +304,46 @@
      return 0;
  }
  
@@ -58,7 +48,7 @@ diff --git a/libavcodec/audiotoolboxdec.c b/libavcodec/audiotoolboxdec.c
  static int ffat_is_g711(enum AVCodecID codec)
  {
      return codec == AV_CODEC_ID_PCM_ALAW || codec == AV_CODEC_ID_PCM_MULAW;
-@@ -333,13 +375,11 @@
+@@ -333,13 +373,11 @@
      avctx->sample_fmt = sample_fmt;
  
      if (ffat_usable_extradata(avctx)) {
@@ -73,7 +63,7 @@ diff --git a/libavcodec/audiotoolboxdec.c b/libavcodec/audiotoolboxdec.c
          if (cookie != at->extradata)
              av_free(cookie);
          if (status != 0) {
-@@ -434,6 +474,10 @@
+@@ -434,6 +472,10 @@
          memcpy(at->extradata, avctx->extradata, avctx->extradata_size);
      }
  
@@ -84,71 +74,71 @@ diff --git a/libavcodec/audiotoolboxdec.c b/libavcodec/audiotoolboxdec.c
      if ((avctx->ch_layout.nb_channels && avctx->sample_rate) || ffat_usable_extradata(avctx))
          return ffat_create_decoder(avctx, NULL);
      else
-@@ -542,6 +586,52 @@
-     return pkt->size;
- }
- 
-+static int ffat_aac_set_config(AVCodecContext *avctx, const uint8_t *config, size_t size)
-+{
-+    ATDecodeContext *at = avctx->priv_data;
-+    uint8_t extended[7];
-+    unsigned core_index, output_index;
-+
-+    // aac_adtstoasc supplies the ADTS header's core configuration.
-+    // If stream probing detected SBR, retain its output rate and PS signal.
-+    if (size == 2 && config[0] >> 3 == AOT_AAC_LC &&
-+        (avctx->profile == AV_PROFILE_AAC_HE || avctx->profile == AV_PROFILE_AAC_HE_V2)) {
-+        core_index = (AV_RB16(config) >> 7) & 15;
-+        for (output_index = 0; output_index < 13; output_index++) {
-+            if (ff_mpeg4audio_sample_rates[output_index] == avctx->sample_rate)
-+                break;
-+        }
-+
-+        if (core_index < 13 && output_index < 13 &&
-+            2 * ff_mpeg4audio_sample_rates[core_index] == avctx->sample_rate) {
-+            PutBitContext bits;
-+
-+            init_put_bits(&bits, extended, sizeof(extended));
-+            put_bits(&bits, 16, AV_RB16(config));
-+            put_bits(&bits, 11, 0x2B7); // SBR sync extension
-+            put_bits(&bits, 5, AOT_SBR);
-+            put_bits(&bits, 1, 1);
-+            put_bits(&bits, 4, output_index);
-+            if (avctx->profile == AV_PROFILE_AAC_HE_V2) {
-+                put_bits(&bits, 11, 0x548); // PS sync extension
-+                put_bits(&bits, 1, 1);
-+            }
-+            flush_put_bits(&bits);
-+            size = put_bytes_output(&bits);
-+            config = extended;
-+        }
-+    }
-+
-+    if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
-+        return AVERROR_INVALIDDATA;
-+    at->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
-+    if (!at->extradata)
-+        return AVERROR(ENOMEM);
-+    at->extradata_size = size;
-+    memcpy(at->extradata, config, size);
-+    return 0;
-+}
-+
- static int ffat_decode(AVCodecContext *avctx, AVFrame *frame,
-                        int *got_frame_ptr, AVPacket *avpkt)
- {
-@@ -558,11 +648,9 @@
+@@ -558,6 +600,8 @@
              side_data = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA,
                                                  &side_data_size);
              if (side_data_size) {
--                at->extradata = av_mallocz(side_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
--                if (!at->extradata)
--                    return AVERROR(ENOMEM);
--                at->extradata_size = side_data_size;
--                memcpy(at->extradata, side_data, side_data_size);
-+                int err = ffat_aac_set_config(avctx, side_data, side_data_size);
-+                if (err < 0)
-+                    return err;
-             }
++                if (side_data_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
++                    return AVERROR_INVALIDDATA;
+                 at->extradata = av_mallocz(side_data_size + AV_INPUT_BUFFER_PADDING_SIZE);
+                 if (!at->extradata)
+                     return AVERROR(ENOMEM);
+diff --git a/libavcodec/bsf/aac_adtstoasc.c b/libavcodec/bsf/aac_adtstoasc.c
+--- a/libavcodec/bsf/aac_adtstoasc.c
++++ b/libavcodec/bsf/aac_adtstoasc.c
+@@ -73,6 +73,9 @@
+     pkt->data += AV_AAC_ADTS_HEADER_SIZE + 2 * !hdr.crc_absent;
+ 
+     if (!ctx->first_frame_done) {
++        const AVCodecParameters *par = bsfc->par_in;
++        int ps = par->profile == AV_PROFILE_AAC_HE_V2;
++        int extension_size = 0, output_index = 0;
+         int            pce_size = 0;
+         uint8_t        pce_data[MAX_PCE_SIZE];
+         uint8_t       *extradata;
+@@ -95,20 +98,43 @@
+             pkt->data += get_bits_count(&gb)/8;
          }
-     }
+ 
++        // ADTS describes only the AAC core. Keep the probed SBR and PS
++        // layers in the configuration used by both AudioToolbox and fMP4.
++        if (hdr.object_type == AOT_AAC_LC && hdr.chan_config &&
++            (ps || par->profile == AV_PROFILE_AAC_HE) &&
++            par->sample_rate == 2 * (int)hdr.sample_rate) {
++            for (; output_index < 13; output_index++) {
++                if (ff_mpeg4audio_sample_rates[output_index] == par->sample_rate) {
++                    extension_size = ps ? 5 : 3;
++                    break;
++                }
++            }
++        }
++
+         extradata = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA,
+-                                            2 + pce_size);
++                                            2 + pce_size + extension_size);
+         if (!extradata) {
+             ret = AVERROR(ENOMEM);
+             goto fail;
+         }
+ 
+-        init_put_bits(&pb, extradata, 2 + pce_size);
++        init_put_bits(&pb, extradata, 2 + pce_size + extension_size);
+         put_bits(&pb, 5, hdr.object_type);
+         put_bits(&pb, 4, hdr.sampling_index);
+         put_bits(&pb, 4, hdr.chan_config);
+         put_bits(&pb, 1, 0); //frame length - 1024 samples
+         put_bits(&pb, 1, 0); //does not depend on core coder
+         put_bits(&pb, 1, 0); //is not extension
++        if (extension_size) {
++            put_bits(&pb, 11, 0x2B7); // SBR sync extension
++            put_bits(&pb, 5, AOT_SBR);
++            put_bits(&pb, 1, 1);
++            put_bits(&pb, 4, output_index);
++            if (ps) {
++                put_bits(&pb, 11, 0x548); // PS sync extension
++                put_bits(&pb, 1, 1);
++            }
++        }
+         flush_put_bits(&pb);
+         if (pce_size) {
+             memcpy(extradata + 2, pce_data, pce_size);

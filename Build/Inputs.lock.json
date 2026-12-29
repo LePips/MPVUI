@@ -1316,7 +1316,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "ea4c051bdfe80c0f05e494520855f3e220c01d2ba2a68e6a8e841659ff1ad3e3"
+          "sha256": "c3864766349ff93c002f89e76a3ab391d6c066c1a6b6225dc35d938aaf936eec"
         },
         {
           "id": "0033-tvos-hdmi-output-latency",
@@ -1547,7 +1547,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "bc76709c109c0de0e9721753732e69b1989159c453c8ca028ae0000b21ef3e5a"
+          "sha256": "037b621a28d34680547a08ab88f6dceb063a9c109e1e4ebf57cb35fa5efd9992"
         },
         {
           "id": "0007-audiotoolbox-g711-packet-sizing",
@@ -1572,7 +1572,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "693701549e56edd4f40f2b6a9e436f992ca7de0b1a9d7df14ce1bf7b404f4f29"
+          "sha256": "b9f13610af40405cc30bf4c4e9294c9ac77b8f602dd0d486ac58dfe4a1c06819"
         },
         {
           "id": "0010-aiff-g726-codeword-alignment",

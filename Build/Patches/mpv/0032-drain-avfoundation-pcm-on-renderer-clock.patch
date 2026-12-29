@@ -82,7 +82,7 @@ index 3c26a5e..ad4c631 100644
  void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
                                 double clock_rate, bool playing);
 diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
-index 163e609..12b490f 100644
+index 163e609..3c6ee95 100644
 --- a/audio/out/ao_avfoundation.m
 +++ b/audio/out/ao_avfoundation.m
 @@ -38,6 +38,9 @@
@@ -118,7 +118,14 @@ index 163e609..12b490f 100644
      double opt_max_lookahead;
  };
  
-@@ -169,7 +181,9 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+@@ -164,12 +176,14 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ 
+ #define AVP_TICK_NS         MP_TIME_MS_TO_NS(50)
+ 
+-// Mobile routes need preroll beyond their output latency. Keep macOS's
+-// explicit opt-in bound and allow zero to select renderer-only backpressure.
++// Local routes can use renderer-only backpressure at zero lookahead.
++// AirPlay also retains the unplayed buffers for pause recovery.
  #define PCM_DEFAULT_LOOKAHEAD (TARGET_OS_IPHONE ? 2.0 : 0.0)
  #define PCM_ROUTE_RESERVE_S 2.0
  #define PCM_RETRY_NS MP_TIME_MS_TO_NS(10)
@@ -197,7 +204,7 @@ index 163e609..12b490f 100644
          }
      };
      if (dispatch_get_specific(&avfoundation_queue_key) == p)
-@@ -843,9 +882,86 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+@@ -843,11 +882,90 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
          dispatch_sync(p->queue, block);
  }
  
@@ -264,7 +271,9 @@ index 163e609..12b490f 100644
 +    bool failed = p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed;
 +    bool awaiting_renderer = remaining > 0 || (p->pcm_requesting && !p->pcm_source_eof);
 +    ao_set_pcm_waiting(ao, p->pcm_waiting_for_start || (awaiting_renderer && parked >= PCM_WAIT_NS));
-+    if (failed || parked >= p->pcm_lookahead_ns + PCM_STALL_NS) {
++    // The AirPlay history ceiling alone must not delay stall recovery.
++    int64_t preroll = p->opt_max_lookahead > 0 ? p->pcm_lookahead_ns : 0;
++    if (failed || parked >= preroll + PCM_STALL_NS) {
 +        // Preserve the last observed audible position for the core's refresh seek.
 +        MP_WARN(ao, "PCM renderer %s; reopening audio output\n", failed ? "failed" : "stalled");
 +        ao_update_streaming_clock(ao, remaining, 0, true);
@@ -282,11 +291,20 @@ index 163e609..12b490f 100644
      struct priv *p = ao->priv;
 +    p->end_time_av = -1;
  
-     if (p->opt_max_lookahead > 0) {
+-    if (p->opt_max_lookahead > 0) {
++    if (p->opt_max_lookahead > 0 || p->pcm_history) {
          double lookahead = MPMAX(p->opt_max_lookahead, ao->def_buffer);
-@@ -858,10 +974,20 @@ static bool pcm_init_feeding(struct ao *ao)
+ #if TARGET_OS_IPHONE
+         // This is a queue capacity, not a timestamp offset. The synchronizer
+@@ -857,11 +975,26 @@ static bool pcm_init_feeding(struct ao *ao)
+             latency = 0;
          lookahead = MPMAX(lookahead,
              MPCLAMP(latency, 0, 10) + PCM_ROUTE_RESERVE_S);
++#else
++        // With no explicit bound, allow the full lookahead option range
++        // for wireless preroll without retaining an entire stalled stream.
++        if (!p->opt_max_lookahead)
++            lookahead = 10.0;
  #endif
 -        p->pcm_lookahead_ns = (int64_t)(lookahead * 1e9);
 +        int64_t frame_ns = (1000000000LL + ao->samplerate - 1) / ao->samplerate;
@@ -306,7 +324,7 @@ index 163e609..12b490f 100644
      p->feed_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                             p->queue);
      if (!p->feed_timer) {
-@@ -870,8 +996,7 @@ static bool pcm_init_feeding(struct ao *ao)
+@@ -870,8 +1003,7 @@ static bool pcm_init_feeding(struct ao *ao)
      }
      dispatch_source_set_event_handler(p->feed_timer, ^{
          pcm_cancel_pending_feed(p);
@@ -316,7 +334,7 @@ index 163e609..12b490f 100644
      });
      pcm_cancel_pending_feed(p);
      // Keep resumed for its lifetime. Releasing a suspended source traps.
-@@ -882,14 +1007,18 @@ static bool pcm_init_feeding(struct ao *ao)
+@@ -882,14 +1014,18 @@ static bool pcm_init_feeding(struct ao *ao)
  static void pcm_uninit_feeding(struct ao *ao)
  {
      struct priv *p = ao->priv;
@@ -343,7 +361,7 @@ index 163e609..12b490f 100644
  }
  
  // All pacing state is confined to p->queue. Limit the next read as well as
-@@ -897,9 +1026,8 @@ static void pcm_uninit_feeding(struct ao *ao)
+@@ -897,9 +1033,8 @@ static void pcm_uninit_feeding(struct ao *ao)
  static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
  {
      struct priv *p = ao->priv;
@@ -354,7 +372,7 @@ index 163e609..12b490f 100644
  
      int64_t now = mp_time_ns();
      int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
-@@ -913,7 +1041,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+@@ -913,7 +1048,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
      int64_t lead = MPMAX(0, p->end_time_av - media_time_ns);
      int64_t available = MPMIN(p->pcm_credit_ns,
                                MPMAX(0, p->pcm_lookahead_ns - lead));
@@ -363,7 +381,7 @@ index 163e609..12b490f 100644
  }
  
  static void feed(struct ao *ao)
-@@ -924,15 +1052,20 @@ static void feed(struct ao *ao)
+@@ -924,15 +1059,20 @@ static void feed(struct ao *ao)
  
      if (!p->feed_enabled)
          return;
@@ -388,7 +406,7 @@ index 163e609..12b490f 100644
          return;
      }
  
-@@ -942,22 +1075,32 @@ static void feed(struct ao *ao)
+@@ -942,22 +1082,32 @@ static void feed(struct ao *ao)
  
      int buffer_size = request_sample_count * sstride;
      void *data[] = {CFAllocatorAllocate(NULL, buffer_size, 0)};
@@ -432,7 +450,7 @@ index 163e609..12b490f 100644
      }
  
      if ((err = CMBlockBufferCreateWithMemoryBlock(
-@@ -1000,9 +1143,17 @@ static void feed(struct ao *ao)
+@@ -1000,9 +1150,17 @@ static void feed(struct ao *ao)
      }
  
      [p->renderer enqueueSampleBuffer:sample_buffer];
@@ -450,7 +468,7 @@ index 163e609..12b490f 100644
      if (p->pcm_lookahead_ns)
          p->pcm_credit_ns = MPMAX(0, p->pcm_credit_ns - time_delta);
  
-@@ -1010,7 +1161,7 @@ static void feed(struct ao *ao)
+@@ -1010,7 +1168,7 @@ static void feed(struct ao *ao)
  
  error:
      pcm_set_feeding(ao, false);
@@ -459,7 +477,7 @@ index 163e609..12b490f 100644
  finish:
      if (data[0]) CFAllocatorDeallocate(NULL, data[0]);
      if (block_buffer) CFRelease(block_buffer);
-@@ -1021,9 +1172,22 @@ static void pcm_start(struct ao *ao)
+@@ -1021,9 +1179,22 @@ static void pcm_start(struct ao *ao)
  {
      struct priv *p = ao->priv;
      void (^block)(void) = ^{
@@ -483,7 +501,7 @@ index 163e609..12b490f 100644
          pcm_set_feeding(ao, true);
      };
      if (dispatch_get_specific(&avfoundation_queue_key) == p)
-@@ -1036,16 +1200,93 @@ static void pcm_stop(struct ao *ao)
+@@ -1036,16 +1207,93 @@ static void pcm_stop(struct ao *ao)
  {
      struct priv *p = ao->priv;
      pcm_set_feeding(ao, false);
@@ -580,7 +598,7 @@ index 163e609..12b490f 100644
      };
      if (dispatch_get_specific(&avfoundation_queue_key) == p)
          block();
-@@ -1311,12 +1552,45 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+@@ -1311,12 +1559,45 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
  }
  @end
  
@@ -626,7 +644,7 @@ index 163e609..12b490f 100644
      if (spdif && !p->opt_accept_compressed) {
          MP_VERBOSE(ao, "compressed audio disabled; trying next audio output\n");
          return CONTROL_ERROR;
-@@ -1337,8 +1611,16 @@ static int init(struct ao *ao)
+@@ -1337,8 +1618,16 @@ static int init(struct ao *ao)
      if (p->opt_manage_session) {
          AVAudioSession *session = AVAudioSession.sharedInstance;
          NSError *error = nil;
@@ -645,7 +663,7 @@ index 163e609..12b490f 100644
              ![session setSupportsMultichannelContent:YES error:&error] ||
              ![session setActive:YES error:&error]) {
              MP_ERR(ao, "audio session setup failed: %s\n", error.localizedDescription.UTF8String);
-@@ -1457,6 +1739,22 @@ static int init(struct ao *ao)
+@@ -1457,6 +1746,22 @@ static int init(struct ao *ao)
          goto error;
      }
  
@@ -668,7 +686,7 @@ index 163e609..12b490f 100644
      if (!pcm_init_feeding(ao))
          goto error;
  
-@@ -1467,11 +1765,10 @@ static int init(struct ao *ao)
+@@ -1467,11 +1772,10 @@ static int init(struct ao *ao)
      }
  
      [p->synchronizer addRenderer:p->renderer];
