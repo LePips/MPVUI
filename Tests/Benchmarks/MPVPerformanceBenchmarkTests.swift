@@ -41,6 +41,9 @@ struct MPVPerformanceBenchmarkTests {
         if settings.suites.contains("seek") {
             workloads += try await MPVSeekPerformanceWorkloads.measure(repetitions: settings.repetitions)
         }
+        if settings.suites.contains("equalizer") {
+            workloads += try await equalizerWorkloads(repetitions: settings.repetitions)
+        }
         if settings.suites.contains("audio") {
             workloads += try await MPVAudioPerformanceWorkloads.measure(repetitions: settings.repetitions)
         }
@@ -210,6 +213,165 @@ struct MPVPerformanceBenchmarkTests {
             measurement.observations.append(["repetition": repetition, "acceptedRequests": accepted])
         }
 
+        return measurement.json
+    }
+
+    // Alternate order to reduce cache and warmup bias. Each pair uses the same decoder,
+    // audio sink and diagnostics. The meter is only needed by the separate live update probe.
+    private func equalizerWorkloads(repetitions: Int) async throws -> [[String: Any]] {
+        var results: [[String: Any]] = []
+        for name in ["audio-flac.flac", "audio-aac-stereo-video.mkv"] {
+            let media = try TestPaths.testMedia(name)
+            let video = name.hasSuffix(".mkv")
+            let identity = try sha256(media)
+            let bands = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].enumerated().map {
+                MPVAudioEqualizer.Band(frequency: $0.element, gain: $0.offset.isMultiple(of: 2) ? 3 : -3)
+            }
+            var pair = [false, true].map { enabled in
+                BenchmarkMeasurement(
+                    id: "equalizer_\(video ? "video" : "audio")_\(enabled ? "enabled" : "bypass")",
+                    parameters: [
+                        "fixtureSHA256": identity,
+                        "audioOutput": "null",
+                        "enabled": enabled,
+                        "decoder": "software",
+                        "bands": bands.count,
+                        "warmupSeconds": 0.5,
+                        "sampleSeconds": 2
+                    ]
+                )
+            }
+            for repetition in 1 ... repetitions {
+                for index in repetition.isMultiple(of: 2) ? [1, 0] : [0, 1] {
+                    let enabled = index == 1
+                    let fixture = PlaybackFixture(configuration: .init(
+                        additionalOptions: ["ao": "null"],
+                        audio: .init(equalizer: .init(isEnabled: enabled, bands: bands)),
+                        hardwareDecoding: .disabled
+                    ))
+                    defer { fixture.close() }
+                    let player = fixture.player
+                    player.setDiagnosticsEnabled(true)
+                    var initial = malloc_statistics_t()
+                    malloc_zone_statistics(nil, &initial)
+                    player.load(media)
+                    try await eventually("benchmark audio advances") {
+                        if let error = player.lastError {
+                            throw error
+                        }
+                        return player.position >= .milliseconds(500) && player.state == .playing
+                    }
+                    try #require(player.audioEqualizerStatus == (enabled ? .active : .disabled))
+                    try #require(player.hasVideoFrame == video)
+                    let restart = try #require(player.playbackDiagnostics.startLatencySeconds)
+                    let firstAudio = try #require(player.playbackDiagnostics.firstAudioClockAdvanceSeconds)
+                    var peakRSS = 0.0
+                    var peakDrift: Double?
+                    let position = player.position
+                    let start = ProcessTiming()
+                    for _ in 0 ..< 20 {
+                        try await Task.sleep(for: .milliseconds(100))
+                        peakRSS = try max(peakRSS, #require(residentMemoryBytes()))
+                        if let drift = player.playbackDiagnostics.audioVideoDriftSeconds {
+                            peakDrift = max(peakDrift ?? 0, abs(drift))
+                        }
+                    }
+                    let elapsed = start.elapsed()
+                    var heap = malloc_statistics_t()
+                    malloc_zone_statistics(nil, &heap)
+                    let progress = (player.position - position).seconds
+                    try #require(player.lastError == nil && player.state == .playing && progress >= elapsed.wallSeconds * 0.85)
+                    pair[index].add("restartSeconds", value: restart, unit: "seconds", direction: "lower")
+                    pair[index].add("firstAudioSeconds", value: firstAudio, unit: "seconds", direction: "lower")
+                    pair[index].add("sampledPeakRSS", value: peakRSS, unit: "bytes", direction: "lower")
+                    pair[index].add(
+                        "cpuSecondsPerWallSecond",
+                        value: elapsed.cpuSeconds / elapsed.wallSeconds,
+                        unit: "cpu-seconds/wall-second",
+                        direction: "lower"
+                    )
+                    // These are net live allocations across all malloc zones, not cumulative allocation traffic.
+                    pair[index].add(
+                        "liveHeapByteDelta",
+                        value: Double(heap.size_in_use - initial.size_in_use),
+                        unit: "bytes",
+                        direction: "lower"
+                    )
+                    pair[index].add(
+                        "liveAllocationDelta",
+                        value: Double(heap.blocks_in_use) - Double(initial.blocks_in_use),
+                        unit: "blocks",
+                        direction: "lower"
+                    )
+                    if video {
+                        let drift = try #require(peakDrift)
+                        pair[index].add("peakReportedAVDrift", value: drift, unit: "seconds", direction: "lower")
+                    }
+                    pair[index].observations.append([
+                        "repetition": repetition,
+                        "progressSeconds": progress,
+                        "wallSeconds": elapsed.wallSeconds
+                    ])
+                }
+            }
+            results += pair.map(\.json)
+        }
+        try await results.append(equalizerAdjustmentWorkload(repetitions: repetitions))
+        return results
+    }
+
+    private func equalizerAdjustmentWorkload(repetitions: Int) async throws -> [String: Any] {
+        let media = try TestPaths.testMedia("audio-flac.flac")
+        var measurement = try BenchmarkMeasurement(
+            id: "equalizer_rapid_updates",
+            parameters: [
+                "fixtureSHA256": sha256(media),
+                "audioOutput": "null",
+                "bufferSeconds": 0.05,
+                "deviceBufferSeconds": 0.025,
+                "updates": 120,
+                "meterPollMilliseconds": 2
+            ]
+        )
+        for _ in 0 ..< repetitions {
+            var eq = MPVAudioEqualizer(isEnabled: true, bands: [.init(frequency: 220, gain: -1)], automaticHeadroom: false)
+            var applied: UInt64?
+            var updates = 0
+            let session = MPVSession(configuration: .init(
+                additionalOptions: ["ao": "null", "audio-buffer": "0.05", "ao-null-buffer": "0.025"],
+                audio: .init(isLevelMeteringEnabled: true, equalizer: eq)
+            )) { event in
+                guard case let .audioEqualizer(value, .active) = event.update, value.preamp < 0 else { return }
+
+                updates += 1
+                if value.preamp == -12 {
+                    applied = DispatchTime.now().uptimeNanoseconds
+                }
+            }
+            defer { session.shutdownSynchronously() }
+            session.load(media, playAutomatically: true, startTime: nil, generation: 1)
+            try await eventually("native meter sees the source tones") { await (session.audioLevel() ?? 0) > 0.03 }
+            let timing = ProcessTiming()
+            for step in 1 ... 120 {
+                eq.bands[0].gain = -Double(step) / 10
+                eq.preamp = -Double(step) / 10
+                session.setAudioEqualizer(eq)
+            }
+            let submitted = timing.elapsed()
+            // Report command acceptance separately from queued audio and the playback-clock RMS meter window.
+            try await eventually("the filtered output reaches the playback clock", pollInterval: .milliseconds(2)) {
+                guard applied != nil, let rms = await session.audioLevel() else { return false }
+
+                return rms > 0 && rms < 0.006
+            }
+            let response = timing.elapsed()
+            let accepted = try #require(applied)
+            measurement.add("submitSeconds", value: submitted.wallSeconds, unit: "seconds", direction: "lower")
+            measurement.add("applySeconds", value: Double(accepted - timing.wall) / 1e9, unit: "seconds", direction: "lower")
+            measurement.add("responseSeconds", value: response.wallSeconds, unit: "seconds", direction: "lower")
+            measurement.add("responseCPUSeconds", value: response.cpuSeconds, unit: "cpu-seconds", direction: "lower")
+            measurement.add("appliedUpdates", value: Double(updates), unit: "count", direction: "lower")
+        }
         return measurement.json
     }
 
@@ -1223,7 +1385,8 @@ private struct BenchmarkSettings {
             "cache",
             "http",
             "seek",
-            "audio"
+            "audio",
+            "equalizer"
         ]))
 
         try #require(
@@ -1336,8 +1499,8 @@ private struct ProcessElapsed {
 
 private struct ProcessTiming {
 
+    let wall = DispatchTime.now().uptimeNanoseconds
     private let cpu = clock()
-    private let wall = DispatchTime.now().uptimeNanoseconds
 
     var wallSeconds: Double {
         Double(DispatchTime.now().uptimeNanoseconds - wall) / 1e9

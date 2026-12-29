@@ -22,7 +22,7 @@ from validation import EVIDENCE_ENV, failure_excerpt, publish_evidence
 from comparison import compare_reports, render_markdown
 
 ROOT = Path(__file__).resolve().parents[2]
-SWIFT_SUITES = ("micro", "playback", "transport", "stopped", "cache", "http", "seek", "audio")
+SWIFT_SUITES = ("micro", "playback", "transport", "stopped", "cache", "http", "seek", "audio", "equalizer")
 SUITES = (*SWIFT_SUITES, "subtitle", "size")
 
 
@@ -51,7 +51,7 @@ def validate_capture_options(args, suites):
 
 
 def display_session_identity(suites):
-    if not {"playback", "transport", "stopped"}.intersection(suites):
+    if not {"playback", "transport", "stopped", "equalizer"}.intersection(suites):
         return {}
     unavailable = "Cannot verify whether the macOS console is unlocked."
     try:
@@ -99,7 +99,7 @@ def prepare_media(root, suites, args, logs, env):
                 logs / "prepare-media.log",
                 env=env,
             )
-    for group, consumers in [("audio", {"audio"}), ("video", {"seek", "transport"}), ("color", {"stopped"})]:
+    for group, consumers in [("audio", {"audio", "equalizer"}), ("video", {"seek", "transport"}), ("color", {"stopped"})]:
         if consumers.intersection(suites):
             run_step(
                 [sys.executable, str(root / "Build/Tests/prepare_test_media.py"), "--group", group],
@@ -119,6 +119,9 @@ def media_identity(root, suites, media):
         )
     if "audio" in suites:
         files["audio/eac3-5.1"] = root / ".build/test-media/audio-eac3-5.1.mka"
+    if "equalizer" in suites:
+        for name in ("audio-flac.flac", "audio-aac-stereo-video.mkv"):
+            files[f"equalizer/{name}"] = root / ".build/test-media" / name
     if "stopped" in suites:
         files["stopped/hdr10"] = root / ".build/test-media/color-hdr10.mkv"
     for path in files.values():
@@ -212,7 +215,7 @@ def environment_identity(root, developer, xcode_build, suites, media_inputs=None
             raise ValueError("Missing Tests/Benchmarks Swift workloads in this checkout.")
         protocol_files += swift_protocol
         protocol_files += sorted((root / "Tests/Support").glob("*.swift"))
-    groups = {"playback": "baseline", "stopped": "color", "seek": "video", "transport": "video", "audio": "audio"}
+    groups = {"playback": "baseline", "stopped": "color", "seek": "video", "transport": "video", "audio": "audio", "equalizer": "audio"}
     if set(suites).intersection(groups):
         protocol_files.append(root / "Build/Tests/prepare_test_media.py")
         protocol_files += [root / f"Build/Tests/generate_{group}.py" for suite, group in groups.items() if suite in suites]
