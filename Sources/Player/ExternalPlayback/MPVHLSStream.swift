@@ -12,7 +12,11 @@ final class MPVHLSStream {
     private(set) var startTime: Duration
     private(set) var packagingInfo: MPVMediaPackager.Info?
     private(set) var preparationPlan: MPVExternalPlaybackPlan?
-    private(set) var failure: String?
+    private(set) var failure: String? {
+        didSet { onFailure?() }
+    }
+
+    var onFailure: (() -> Void)?
     private var requiresForeground = false
     private var packager: MPVMediaPackager?
     private var transcoder: MPVMediaTranscoder?
@@ -62,6 +66,26 @@ final class MPVHLSStream {
         }
     }
 
+    // RFC 8216 §4.1 measures contiguous segments over half to one and a half target durations.
+    // A short tail can have more container overhead than audio and cannot stand alone as the peak.
+    static func peakBitRate(_ segments: [(duration: Double, bits: Double)], targetDuration: Double) -> Double {
+        var peak = 0.0
+        for start in segments.indices {
+            var duration = 0.0
+            var bits = 0.0
+            for segment in segments[start...] {
+                duration += segment.duration
+                guard duration <= targetDuration * 1.5 else { break }
+
+                bits += segment.bits
+                if duration >= targetDuration * 0.5 {
+                    peak = max(peak, bits / duration)
+                }
+            }
+        }
+        return peak
+    }
+
     func start(source: URL, options: [String: String], toneMapHDR: Bool = false, advertisedHost: String? = nil) async throws -> URL {
         try await start(
             source: source,
@@ -97,6 +121,7 @@ final class MPVHLSStream {
 
         observeApplicationState()
         let playlist = directory.appendingPathComponent(usesRenderer ? "stream.m3u8" : "media.m3u8")
+        let (checks, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
         if usesRenderer {
             let transcoder = MPVMediaTranscoder()
@@ -104,6 +129,7 @@ final class MPVHLSStream {
             let updates = transcoder.updates
 
             updatesTask = Task { [weak self] in
+                defer { signal.yield() }
                 for await update in updates {
                     guard let self, !self.isStopped else { return }
 
@@ -135,6 +161,7 @@ final class MPVHLSStream {
             let updates = packager.updates
 
             updatesTask = Task { [weak self] in
+                defer { signal.yield() }
                 for await update in updates {
                     guard let self, !self.isStopped else { return }
 
@@ -163,8 +190,22 @@ final class MPVHLSStream {
         var deadline = ContinuousClock.now + .seconds(60)
         var previousCheck = ContinuousClock.now
 
-        while !isStopped {
+        // Long conversions can publish enough segments before the producer finishes.
+        // Short streams and failures wake the reader immediately when updates end.
+        let polling = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(100))
+                signal.yield()
+            }
+        }
+        defer {
+            polling.cancel()
+            signal.finish()
+        }
+
+        for await _ in checks {
             try Task.checkCancellation()
+            guard !isStopped else { throw CancellationError() }
 
             let now = ContinuousClock.now
 
@@ -203,15 +244,13 @@ final class MPVHLSStream {
             guard ContinuousClock.now < deadline else {
                 throw MPVHTTPMediaServer.ServerError("Media packaging did not produce playable segments within 60 seconds.")
             }
-
-            try await Task.sleep(for: .milliseconds(100))
         }
 
         throw CancellationError()
     }
 
     func updatePlaybackPosition(_ position: Duration) {
-        guard !isStopped, !isFinished else { return }
+        guard !isStopped, !isFinished, playbackPosition != position.seconds else { return }
 
         playbackPosition = position.seconds
         packager?.updatePlaybackPosition(position)
@@ -261,8 +300,8 @@ final class MPVHLSStream {
 
         if info.hasAudio {
             let audio = """
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DE\
-            FAULT=YES,AUTOSELECT=YES,CHANNELS=\"\(info.audioChannels)\"\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",\
+            DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"\(info.audioChannels)\"\
             \n
             """
             text = text.replacingOccurrences(of: "#EXT-X-STREAM-INF:", with: audio + "#EXT-X-STREAM-INF:AUDIO=\"audio\",")
@@ -289,33 +328,47 @@ final class MPVHLSStream {
         }
 
         // Copied tracks can have missing or underestimated bitrates.
-        // Calculate the advertised bandwidth from the completed startup segments.
+        // Weight by time because copied tracks can have uneven keyframe intervals.
         var duration = 0.0
-        var peak = 1.0
+        var totalDuration = 0.0
+        var totalBits = 0.0
+        var targetDuration = 0.0
+        var segments: [(duration: Double, bits: Double)] = []
 
         for line in media.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("#EXTINF:") {
+            if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                targetDuration = Double(line.dropFirst("#EXT-X-TARGETDURATION:".count)) ?? 0
+            } else if line.hasPrefix("#EXTINF:") {
                 duration = Double(line.dropFirst(8).prefix { $0 != "," }) ?? 0
             } else if line.hasSuffix(".m4s"),
                       duration > 0,
                       let size = try FileManager.default
                           .attributesOfItem(atPath: directory.appendingPathComponent(String(line)).path)[.size] as? Int
             {
-                peak = max(peak, Double(size) * 8 / duration)
+                let bits = Double(size) * 8
+                totalBits += bits
+                totalDuration += duration
+                segments.append((duration, bits))
             }
         }
 
-        guard let bandwidth = Int(exactly: ceil(peak * 1.1)) else {
+        // Keep headroom only when the rest of the stream has yet to be packaged.
+        let headroom = media.contains("#EXT-X-ENDLIST") ? 1.0 : 1.1
+        let peak = Self.peakBitRate(segments, targetDuration: targetDuration)
+        guard totalDuration > 0, totalBits > 0,
+              let bandwidth = Int(exactly: ceil(max(peak, totalBits / totalDuration) * headroom)),
+              let average = Int(exactly: ceil(totalBits / totalDuration))
+        else {
             throw MPVHTTPMediaServer.ServerError("Invalid HLS segment bandwidth.")
         }
 
+        text = text.replacingOccurrences(of: #",AVERAGE-BANDWIDTH=[0-9]+"#, with: "", options: .regularExpression)
         text = text.replacingOccurrences(
             of: #"(?<!-)BANDWIDTH=[0-9]+"#,
-            with: "BANDWIDTH=\(bandwidth)",
+            with: "BANDWIDTH=\(bandwidth),AVERAGE-BANDWIDTH=\(average)",
             options: .regularExpression
         )
 
-        text = text.replacingOccurrences(of: #",AVERAGE-BANDWIDTH=[0-9]+"#, with: "", options: .regularExpression)
         try text.write(to: directory.appendingPathComponent("stream.m3u8"), atomically: true, encoding: .utf8)
     }
 

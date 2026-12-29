@@ -428,6 +428,19 @@ struct MPVSessionContractTests {
     }
 
     @Test
+    func `inactive audio delay and disabled cookies allow native packaging`() {
+        for disabled in ["no", "-2"] {
+            let options = MPVMediaPackagingOptions(mpv: ["aid": disabled, "audio-delay": "0.25"])
+            #expect(!options.requiresRenderer)
+        }
+        #expect(!MPVMediaPackagingOptions(mpv: ["cookies": "no"]).requiresRenderer)
+        #expect(!MPVMediaPackagingOptions(mpv: ["cookies": "no", "cookies-file": "/unused"]).requiresRenderer)
+        #expect(MPVMediaPackagingOptions(mpv: ["cookies-file": "/configured"]).requiresRenderer)
+        #expect(MPVMediaPackagingOptions(mpv: ["cookies": "no", "http-header-fields": "Cookie: a=b"]).requiresRenderer)
+        #expect(MPVMediaPackagingOptions(mpv: ["cookies": "no", "demuxer-lavf-o": "probesize=4096"]).requiresRenderer)
+    }
+
+    @Test
     func `display metadata keeps fractional refresh rates and rejects invalid measurements`() {
         #expect(MPVDisplayCapabilities(refreshRate: 60000.0 / 1001).refreshRate == 60000.0 / 1001)
 

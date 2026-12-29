@@ -36,12 +36,16 @@ extension AppleAirPlayButton: View {
                 if model.player.externalPlayback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired {
                     Button("Allow for This Session") {
                         let playback = model.player.externalPlayback
+                        let generation = model.player.generation
                         Task {
+                            guard model.player.generation == generation, ExampleAudioSession.hasAirPlayRoute,
+                                  !playback.isPrepared, !playback.isPreparing else { return }
+
                             playback.allowsUnencryptedLocalStreaming = true
                             try? await playback.start()
                         }
                     }
-                    Button("Cancel", role: .cancel) {}
+                    Button("Cancel", role: .cancel) { model.player.pause() }
                 } else {
                     Button("OK") { model.player.externalPlayback.clearLastError() }
                 }
@@ -80,10 +84,11 @@ extension AppleAirPlaySurface: View {
         let playback = model.player.externalPlayback
 
         return VStack(spacing: 8) {
-            Text(playback.isPreparing ? "Preparing AirPlay…" : playback.isActive ? "AirPlay" : "Connecting to AirPlay…")
+            Text(playback.isPreparing ? "Preparing AirPlay…" : "AirPlay")
                 .font(.title2.weight(.semibold))
 
-            Text(playback.isActive ? "This media is playing on your AirPlay device." : "Playback will begin on your selected device.")
+            Text(playback.isPreparing ? "Preparing media for your selected device." :
+                model.player.isPaused ? "Playback is paused." : "Use the controls below to manage playback.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -98,7 +103,7 @@ extension AppleAirPlaySurface: View {
     }
 
     private func symbol(size: CGFloat) -> some View {
-        Image(systemName: "airplay.video")
+        Image(systemName: model.player.externalPlayback.isAudioOnly ? "airplay.audio" : "airplay.video")
             .font(.system(size: size, weight: .light))
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)

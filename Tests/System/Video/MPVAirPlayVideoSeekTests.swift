@@ -25,14 +25,27 @@ struct MPVAirPlayVideoSeekTests {
         defer { layer.removeFromSuperlayer() }
 
         external.allowsUnencryptedLocalStreaming = remux
+        let began = ContinuousClock.now
         try await external.start()
+        let prepared = ContinuousClock.now
         #expect(external.preparationPlan?.method == (remux ? .remuxing : .directPlayback))
+        let initialTime = external.systemPlayer.currentTime().seconds
         player.play()
         try await eventually("video plays on the chosen AirPlay receiver", timeout: .seconds(90)) {
             try #require(external.lastError == nil)
-            return external.systemPlayer.isExternalPlaybackActive && player.state == .playing
+            return external.systemPlayer.isExternalPlaybackActive && player.state == .playing &&
+                external.systemPlayer.currentTime().seconds >= initialTime + 0.1
         }
+        let advancing = ContinuousClock.now
         player.pause()
+        print(
+            "AirPlay video",
+            remux ? "remuxed HLS" : "direct MP4",
+            "preparation",
+            began.duration(to: prepared),
+            "play to receiver clock advance",
+            prepared.duration(to: advancing)
+        )
 
         // For remuxed media this precedes the first HLS window and rebuilds it.
         let exact = try await player.seekAndWait(to: .seconds(2), timeout: .seconds(30))

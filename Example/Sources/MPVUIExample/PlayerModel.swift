@@ -51,10 +51,10 @@ final class PlayerModel {
     var showsVideoSurface: Bool {
         let tracks = player.mediaInformation.tracks
 
-        // Keep the surface while a new item discovers its tracks. Removing it
-        // here would start audio first and reattach video partway through startup.
-        if tracks.isEmpty, player.state == .loading {
-            return true
+        // An empty track list during load or route reconfiguration is inconclusive.
+        // Removing the surface can prevent the video output from attaching again.
+        if tracks.isEmpty {
+            return hasMedia
         }
 
         return tracks.contains { $0.type == .video }

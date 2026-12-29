@@ -115,15 +115,23 @@ struct MPVHTTPMediaServerTests {
         #expect(invalidHead.contains("Content-Range: bytes */10\r\n"))
         #expect(invalidHead.contains("Content-Length: 0\r\n"))
 
-        let playlist = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nstream0.ts\n"
-        let url = directory.appendingPathComponent("stream.m3u8")
-        try Data(playlist.utf8).write(to: url)
-        let start = "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n"
-        #expect(request("/session/stream.m3u8").contains(start))
-        #expect(request("/session/stream.m3u8", method: "HEAD").contains("Content-Length: \(playlist.utf8.count + start.utf8.count)\r\n"))
-        #expect(request("/session/stream.m3u8", range: "bytes=-11").hasSuffix("stream0.ts\n"))
-        try Data(playlist.replacingOccurrences(of: "SEQUENCE:0", with: "SEQUENCE:1").utf8).write(to: url)
-        #expect(!request("/session/stream.m3u8").contains(start))
+        for (name, segment) in [("stream.m3u8", "stream0.ts"), ("media.m3u8", "media0.m4s")] {
+            let playlist = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\n\(segment)\n"
+            let url = directory.appendingPathComponent(name)
+            try Data(playlist.utf8).write(to: url)
+            let start = "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n"
+            #expect(request("/session/\(name)").contains(start))
+            #expect(request("/session/\(name)", method: "HEAD").contains("Content-Length: \(playlist.utf8.count + start.utf8.count)\r\n"))
+            #expect(request("/session/\(name)", range: "bytes=-11").hasSuffix("\(segment)\n"))
+            try Data((playlist + "#EXT-X-ENDLIST\n").utf8).write(to: url)
+            #expect(!request("/session/\(name)").contains(start))
+            try Data(playlist.replacingOccurrences(of: "SEQUENCE:0", with: "SEQUENCE:1").utf8).write(to: url)
+            #expect(!request("/session/\(name)").contains(start))
+        }
+
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\nmedia.m3u8\n"
+        try Data(master.utf8).write(to: directory.appendingPathComponent("stream.m3u8"))
+        #expect(request("/session/stream.m3u8").hasSuffix(master))
 
         for path in [
             "/wrong/stream0.ts",

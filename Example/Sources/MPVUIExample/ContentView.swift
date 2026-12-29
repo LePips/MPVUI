@@ -61,6 +61,15 @@ struct PlayerScreen: View {
     }
     #endif
 
+    #if !os(Android)
+    private var keepsPlayerAttached: Bool {
+        #if os(iOS)
+        model.hasMedia
+        #else
+        model.showsVideoSurface
+        #endif
+    }
+    #endif
     var body: some View {
         ZStack {
             Color.black
@@ -70,7 +79,9 @@ struct PlayerScreen: View {
                 .ignoresSafeArea()
                 .accessibilityIdentifier("exampleVideoPlayer")
             #else
-            if model.showsVideoSurface {
+            // Keep the iOS sample-buffer output and AVPlayerLayer attached across
+            // audio-only items, cover art, and changes to the system route.
+            if keepsPlayerAttached {
                 MPVVideoPlayer(player: model.player)
                     .videoOverlay {
                         if let textSubtitles {

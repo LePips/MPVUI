@@ -112,14 +112,17 @@ package struct MPVHLSAdaptation {
 
 extension MPVSession {
 
+    // An automatically chosen rendition can have a concrete mpv track ID. Only
+    // explicit selections pin the receiver, regardless of local cache adaptation.
+    var allowsAutomaticHLSVideo: Bool {
+        latestSnapshot.mediaInformation.container == "hls" && requestedVideoSelection == "auto"
+            && fileLocalPlaybackPolicyOverrides.isDisjoint(with: ["vid", "video"])
+            && playbackPolicyOverride(for: "hls-bitrate") == nil
+    }
+
     func updateHLSRendition(state: MPVPlaybackState, newCacheStall: Bool) {
-        guard configuration.cache.adaptsHLSBitrate,
-              latestSnapshot.mediaInformation.container == "hls",
-              isFileLoaded, hasPlaybackStarted, renderTarget != nil,
-              requestedVideoSelection == "auto",
-              fileLocalPlaybackPolicyOverrides.isDisjoint(with: ["vid", "video"]),
-              playbackPolicyOverride(for: "hls-bitrate") == nil
-        else { return }
+        guard configuration.cache.adaptsHLSBitrate, isFileLoaded, hasPlaybackStarted,
+              renderTarget != nil, allowsAutomaticHLSVideo else { return }
 
         let tracks = latestSnapshot.mediaInformation.tracks
         let audioSelection = desiredProperties["aid"] ?? configuration.additionalOptions["aid"] ?? configuration.additionalOptions["audio"]

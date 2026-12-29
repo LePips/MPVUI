@@ -66,6 +66,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
     if platform not in ("iOS", "tvOS"):
         raise ValueError("Test platform must be iOS or tvOS")
     television = platform == "tvOS"
+    airplay_video = not television and os.environ.get("MPVUI_RUN_AIRPLAY_VIDEO_TESTS") == "1"
     simulator_sdk, device_sdk = ("appletvsimulator", "appletvos") if television else ("iphonesimulator", "iphoneos")
     signing = {
         f"CODE_SIGNING_ALLOWED[sdk={simulator_sdk}*]": "NO",
@@ -93,6 +94,7 @@ def project_spec(repository: Path, output: Path, team: str | None, platform: str
                     "properties": {
                         "CADisableMinimumFrameDurationOnPhone": True,
                         **({"UIBackgroundModes": ["audio"]} if not television else {}),
+                        **({"AVInitialRouteSharingPolicy": "LongFormVideo"} if airplay_video else {}),
                         "NSLocalNetworkUsageDescription": "Connect to a local media server for playback regression tests.",
                         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
                     },

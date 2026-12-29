@@ -21,6 +21,18 @@ final class MPVMediaPackager: @unchecked Sendable {
         let dolbyVisionProfile: Int
         let dolbyVisionLevel: Int
 
+        var hasCopiedDolbyVision: Bool {
+            videoCopied && (dolbyVisionProfile == 5 || dolbyVisionProfile == 8)
+        }
+
+        var isHighLevelDolbyVisionRemux: Bool {
+            hasCopiedDolbyVision && (8 ... 9).contains(dolbyVisionLevel)
+        }
+
+        var isLosslessAudioRemux: Bool {
+            audioCopied && (audioCodec == "fLaC" || audioCodec == "alac")
+        }
+
         var preparationPlan: MPVExternalPlaybackPlan {
             .init(
                 hasVideo: hasVideo,

@@ -40,10 +40,10 @@ extension MPVVideoPlayer: View {
             .id(ObjectIdentifier(player))
             #if os(iOS)
             .overlay {
-                if player.externalPlayback.isPreparing || player.externalPlayback.isPrepared {
-                    MPVExternalPlaybackSurface(player: player)
-                        .allowsHitTesting(false)
-                }
+                // Keep the same video layer attached while the picker changes routes or replaces an item.
+                MPVExternalPlaybackSurface(player: player)
+                    .opacity(player.externalPlayback.isAudioOnly ? 0 : 1)
+                    .allowsHitTesting(false)
             }
             #endif
     }

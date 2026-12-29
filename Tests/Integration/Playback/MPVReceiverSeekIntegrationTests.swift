@@ -53,8 +53,8 @@ private final class DelayedReceiverPlayer: AVPlayer, @unchecked Sendable {
         didChangeValue(forKey: "externalPlaybackActive")
     }
 
-    func stallSeeks() {
-        receiver.withLock { $0.acceptsSeeks = false }
+    func stallSeeks(_ stalled: Bool = true) {
+        receiver.withLock { $0.acceptsSeeks = !stalled }
     }
 
     func landWithoutAcknowledging(at seconds: Double) {
@@ -297,6 +297,142 @@ struct MPVReceiverSeekIntegrationTests {
         #expect(external.allowsUnencryptedLocalStreaming)
         #expect(abs(result.position.seconds - 2) < 0.2)
         #expect(external.isPrepared && player.isPaused)
+    }
+
+    @Test
+    func `lossless audio rejection preserves a pending seek when retrying with AAC`() async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        let receiver = DelayedReceiverPlayer()
+        receiver.allowsExternalPlayback = false
+        let playback = player.externalPlayback(using: { receiver })
+        try player.load(TestPaths.testMedia("audio-multitrack.m4a"), playAutomatically: false)
+        try await eventually("both audio tracks are available") { player.state == .paused && player.audioTracks.count == 2 }
+        playback.allowsUnencryptedLocalStreaming = true
+        try await playback.start()
+        try #require(playback.preparationPlan?.method == .remuxing)
+        let original = try #require(receiver.currentItem)
+        receiver.setRouteActive(true)
+        receiver.stallSeeks()
+        let seek = Task { try await player.seekAndWait(to: .seconds(2), timeout: .seconds(20)) }
+        defer { seek.cancel() }
+        try await eventually("the original audio item holds the seek") { receiver.pendingCount == 1 }
+        receiver.stallSeeks(false)
+
+        let rejection = NSError(domain: AVFoundationErrorDomain, code: AVError.Code.formatUnsupported.rawValue)
+        NotificationCenter.default.post(
+            name: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: original,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: rejection]
+        )
+        try await eventually("the receiver gets the AAC replacement") {
+            receiver.currentItem !== original && receiver.pendingCount == 2
+        }
+        receiver.rejectOldestSeek()
+        let result = try await seek.value
+        #expect(playback.preparationPlan?.method == .audioTranscoding)
+        #expect(playback.lastError == nil && player.isPaused)
+        #expect(abs(result.position.seconds - 2) < 0.2)
+    }
+
+    @Test
+    func `a selected AirPlay route keeps the initial seek and play intent while video reconnects`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let receiver = DelayedReceiverPlayer()
+        let external = player.externalPlayback(using: { receiver })
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"), at: .seconds(4))
+        receiver.setRouteActive(true)
+        receiver.stallSeeks()
+        external.updateAirPlayRoute(isSelected: true)
+        try await eventually("the selected route holds the initial seek") {
+            external.isPreparing && external.isActive && receiver.pendingCount == 1
+        }
+        let item = try #require(receiver.currentItem)
+        player.play()
+        receiver.setRouteActive(false)
+        try await eventually("external video becomes inactive") { !external.isActive }
+        try #require(external.isPreparing && external.controlsPlayback && receiver.currentItem === item)
+        #expect(!player.isPaused)
+
+        external.updateAirPlayRoute(isSelected: true, retry: true)
+        receiver.setRouteActive(true)
+        try await eventually("the same receiver regains video") { external.isActive }
+        receiver.landWithoutAcknowledging(at: 4)
+        try await eventually("the original seek lands and the receiver starts playing") {
+            external.isPrepared && player.state == .playing && player.position > .seconds(4)
+        }
+        receiver.rejectOldestSeek()
+        let position = player.position
+        try await eventually("a late rejection does not interrupt playback") { player.position > position }
+        #expect(receiver.currentItem === item && external.isActive && external.lastError == nil)
+
+        player.pause()
+        receiver.setRouteActive(false)
+        try await eventually("the audio route keeps the paused item") {
+            !external.isActive && external.isPrepared && player.state == .paused
+        }
+        #expect(receiver.currentItem === item && receiver.rate == 0)
+        external.updateAirPlayRoute(isSelected: false)
+        #expect(!external.controlsPlayback && receiver.currentItem == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func `a finished direct item replays on the selected audio route`(toggle: Bool) async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        let receiver = DelayedReceiverPlayer()
+        let external = player.externalPlayback(using: { receiver })
+        try player.load(TestPaths.testMedia("audio-pcm-short.wav"), playAutomatically: false)
+        try await eventually("short audio is ready") { player.state == .paused && external.isAudioOnly }
+        player.setMuted(true)
+        external.updateAirPlayRoute(isSelected: true)
+        try await eventually("the audio route prepares the direct item") { external.isPrepared && external.preparationPlan == .direct }
+        let item = try #require(receiver.currentItem)
+        player.play()
+        try await eventually("the receiver finishes playing") { player.state == .ended && player.isPaused }
+        let end = receiver.currentTime().seconds
+        try #require(end > 0 && external.controlsPlayback)
+
+        if toggle {
+            player.togglePlayback()
+        } else {
+            player.play()
+        }
+        try await eventually("the receiver clock advances again from the start") {
+            let time = receiver.currentTime().seconds
+            return player.state == .playing && player.position > .zero && player.position.seconds < end && time > 0 && time < end
+        }
+        #expect(receiver.currentItem === item && external.isPrepared && external.lastError == nil)
+    }
+
+    @Test
+    func `receiver loss during the initial seek promptly restores paused local playback`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let receiver = DelayedReceiverPlayer()
+        let external = player.externalPlayback(using: { receiver })
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"), at: .seconds(4))
+        receiver.setRouteActive(true)
+        receiver.stallSeeks()
+        let start = Task { try await external.start() }
+        defer { start.cancel() }
+        try await eventually("the active receiver holds the initial seek") {
+            external.isPreparing && external.isActive && receiver.pendingCount == 1
+        }
+
+        receiver.setRouteActive(false)
+        try await eventually("receiver loss cancels preparation without an acknowledgement", timeout: .seconds(2)) {
+            !external.controlsPlayback && receiver.currentItem == nil
+        }
+        await #expect(throws: CancellationError.self) { try await start.value }
+        receiver.rejectOldestSeek()
+        try await eventually("the original position is ready locally") {
+            player.isPlaybackReady && player.state == .paused && abs(player.position.seconds - 4) < 0.2
+        }
+        #expect(!external.isActive && external.lastError == nil)
     }
 
     @Test

@@ -17,9 +17,24 @@ struct PlayerChrome: View {
 
     private var showsAirPlaySurface: Bool {
         #if os(iOS)
-        model.player.externalPlayback.isPreparing || model.player.externalPlayback.isPrepared
+        let playback = model.player.externalPlayback
+        // Keep cover art on the phone when audio is routed, and keep the movie
+        // visible until AVPlayer confirms external video playback.
+        if playback.isAudioOnly && model.showsVideoSurface {
+            return false
+        }
+        return playback.isPreparing || playback.isActive || (playback.isPrepared && playback.isAudioOnly)
         #else
-        false
+        return false
+        #endif
+    }
+
+    private var showsWaveform: Bool {
+        #if os(iOS)
+        let playback = model.player.externalPlayback
+        return showControls && !playback.isPreparing && !playback.isPrepared
+        #else
+        return showControls
         #endif
     }
 
@@ -141,7 +156,7 @@ struct PlayerChrome: View {
                 }
                 .playerControlsVisible(showControls)
 
-                PlaybackTimeline(model: model, showsWaveform: showControls && !showsAirPlaySurface)
+                PlaybackTimeline(model: model, showsWaveform: showsWaveform)
                     .playerControlsVisible(showControls)
             }
             .padding(.horizontal, 24)

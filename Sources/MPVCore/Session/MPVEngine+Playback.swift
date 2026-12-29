@@ -225,6 +225,17 @@ package extension MPVSession {
         }
     }
 
+    /// Reopens a stopped or finished item for track discovery without starting local audio.
+    func replayPausedForHandoff() {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed, !self.isLoading, self.sourceURL != nil else { return }
+
+            self.shouldAutoPlay = false
+            self.isPaused = true
+            self.replayCurrentSource()
+        }
+    }
+
     /// Waits for mpv to pause before another player takes over audio playback.
     func pauseAndWait() async {
         await withCheckedContinuation { continuation in
@@ -243,6 +254,11 @@ package extension MPVSession {
             self.drainEvents()
             self.currentGeneration = generation
             self.isWaitingForDisplayPreparation = false
+            // Replay the current tracks even if they changed while the receiver
+            // owned playback and the UI ignored the local player's snapshots.
+            if self.isFileLoaded {
+                self.refreshMediaInformation()
+            }
 
             if self.requestSeek(.absolute(position), precision: .exact) {
                 self.lastPosition = position

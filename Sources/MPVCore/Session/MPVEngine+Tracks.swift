@@ -187,6 +187,7 @@ package extension MPVSession {
                     options["http-header-fields"] = pending.isEmpty ? nil : pending
                 }
                 var packaging = MPVMediaPackagingOptions(mpv: options, httpHeaders: headers)
+                packaging.allowsAutomaticHLSVideo = allowsAutomaticHLSVideo
 
                 let tracks = getNode("track-list")?.arrayValue ?? []
 

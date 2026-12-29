@@ -2,19 +2,25 @@ import AVFoundation
 import Foundation
 import MPVCore
 import Observation
+#if os(iOS)
+import AVRouting
+import UIKit
+#endif
 
 /// Manages AirPlay playback through ``MPVPlayer/externalPlayback``.
 ///
 /// Add ``MPVRoutePicker`` to your custom controls to prepare media after a destination is selected.
 /// Keep ``MPVVideoPlayer`` attached for system video output. Use ``MPVPlayer`` to control
-/// play, pause, seek, volume, mute, and playback rate. Call ``stop()`` to return to mpv
+/// play, pause, seek, chapter navigation, volume, mute, and playback rate. Call ``stop()`` to return to mpv
 /// at the current position.
 ///
 /// Compatible sources play directly. Other sources are packaged into HLS on this device
-/// as playback advances. Compatible H.264, HEVC, AAC, AC-3, and E-AC-3 tracks are copied,
-/// preserving HDR and surround sound when supported by the receiver. Each incompatible
-/// track is converted independently to H.264 SDR video up to 1080p30 or AAC audio with up
-/// to eight channels. Visible subtitles and mpv-specific input or timing options require
+/// as playback advances. Compatible H.264, HEVC, AAC, AC-3, E-AC-3, FLAC, and ALAC tracks
+/// are copied, preserving HDR and surround sound when supported by the receiver.
+/// If the system rejects copied FLAC or ALAC audio or Dolby Vision Profile 5 or 8 video
+/// at Level 8 or 9, playback can retry once per rejected track. Each incompatible track
+/// is converted independently to H.264 SDR video up to 1080p30 or AAC audio with up to
+/// eight channels. Visible subtitles and mpv-specific input or timing options require
 /// rendering through mpv, which produces H.264 video and stereo AAC audio.
 ///
 /// Packaging requires explicit permission through ``allowsUnencryptedLocalStreaming``,
@@ -24,7 +30,8 @@ import Observation
 /// iOS is inactive. Copying HDR tracks can continue in the background.
 ///
 /// Select embedded tracks before starting external playback. External track files are unsupported.
-/// Direct playback uses AVKit's track selection. Return to local playback to change mpv tracks.
+/// Direct playback lets AVKit choose HLS quality when no video rendition is pinned.
+/// Return to local playback to change mpv tracks.
 /// Use ``makePreparationPlan(using:)`` to inspect the required work before starting playback.
 /// ``preparationPlan`` reports the processing selected by the current preparation.
 ///
@@ -71,7 +78,8 @@ public final class MPVExternalPlaybackController {
     public private(set) var isPreparing = false
     /// Whether the system player is ready to play, even if no AirPlay destination is selected.
     public private(set) var isPrepared = false
-    /// Whether AVFoundation reports active external video playback.
+    /// Whether AVFoundation reports active external playback. An audio-only item can
+    /// activate this flag, and a speaker-only route can play audio while it remains false.
     public private(set) var isActive = false
     /// The current preparation's processing plan, or `nil` before it is resolved or after stopping.
     public private(set) var preparationPlan: MPVExternalPlaybackPlan?
@@ -81,10 +89,18 @@ public final class MPVExternalPlaybackController {
     @ObservationIgnored
     @MPVMainActorResource
     private(set) var systemPlayer: AVPlayer
+    // A route can precede the first track list, or outlive several successive sources.
+    @ObservationIgnored
+    private(set) var pendingRoutePlayback: Bool?
     @ObservationIgnored
     private weak var player: MPVPlayer?
     @ObservationIgnored
     private var stream: MPVHLSStream?
+    @ObservationIgnored
+    private var forcedTranscodes: Set<MPVTrackType> = []
+    @ObservationIgnored
+    @MPVMainActorResource
+    private var failureObserver: NSObjectProtocol?
     @ObservationIgnored
     private var preparation: Task<Void, Error>?
     @ObservationIgnored
@@ -117,8 +133,10 @@ public final class MPVExternalPlaybackController {
     @ObservationIgnored
     private var airPlayRouteSelected = false
     @ObservationIgnored
+    private var routeRetry: (play: Bool, needsPermission: Bool)?
+    @ObservationIgnored
     @MPVMainActorResource
-    private var routeObserver: NSObjectProtocol?
+    private var routeObservers: [NSObjectProtocol] = []
 
     /// Whether the resolved preparation plan encodes tracks on this device.
     /// This is false while the plan is unknown and for direct playback or remuxing.
@@ -126,16 +144,17 @@ public final class MPVExternalPlaybackController {
         preparationPlan?.isTranscoding ?? false
     }
 
-    var controlsPlayback: Bool {
-        isPreparing || isPrepared
-    }
-
-    // An album cover can be the selected video track in a music session.
-    var isAudioOnly: Bool {
+    /// Whether the source has selected audio without a selected moving video track.
+    /// Album artwork counts as a still image. This describes the source, independent of the route.
+    public var isAudioOnly: Bool {
         guard let tracks = player?.mediaInformation.tracks else { return false }
 
         return tracks.contains { $0.type == .audio && $0.isSelected }
             && !tracks.contains { $0.type == .video && $0.isSelected && !$0.isStillImage }
+    }
+
+    var controlsPlayback: Bool {
+        isPreparing || isPrepared
     }
 
     private var currentSourcePosition: Duration? {
@@ -147,6 +166,9 @@ public final class MPVExternalPlaybackController {
         self.player = player
         _systemPlayer = MPVMainActorResource(wrappedValue: systemPlayer)
         systemPlayer.allowsExternalPlayback = true
+        #if os(iOS)
+        systemPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        #endif
         systemPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 
@@ -156,13 +178,15 @@ public final class MPVExternalPlaybackController {
         monitoring?.cancel()
         pendingSeek?.timeout?.cancel()
         pendingSeek?.continuation.resume(throwing: CancellationError())
-        performMainActorCleanup { [_routeObserver, _systemPlayer, stream, securityScopedURL] in
-            if let observer = _routeObserver.wrappedValue {
+        performMainActorCleanup { [_routeObservers, _failureObserver, _systemPlayer, stream, securityScopedURL] in
+            _routeObservers.wrappedValue.forEach { NotificationCenter.default.removeObserver($0) }
+            if let observer = _failureObserver.wrappedValue {
                 NotificationCenter.default.removeObserver(observer)
             }
             _systemPlayer.wrappedValue.pause()
             _systemPlayer.wrappedValue.replaceCurrentItem(with: nil)
-            _routeObserver.release()
+            _routeObservers.release()
+            _failureObserver.release()
             _systemPlayer.release()
             if let stream {
                 Task { await stream.stop() }
@@ -172,12 +196,18 @@ public final class MPVExternalPlaybackController {
     }
 
     // A direct item lets AVKit choose the streams again. Package the original
-    // when that could restore a disabled track or change the audio language.
+    // when that could restore a disabled track or change the selected video or audio.
     static func requiresTrackPackaging(_ tracks: [MPVMediaTrack], options: MPVMediaPackagingOptions) -> Bool {
         var hasAudio = false
+        var hasVideo = false
         for track in tracks where !track.isExternal {
-            if track.type == .video, !track.isStillImage, options.videoIndex == -2 {
-                return true
+            if track.type == .video, !track.isStillImage {
+                // AVPlayer can keep adapting a master playlist unless the
+                // caller has pinned a video track or rendition.
+                if options.videoIndex == -2 || (hasVideo && !options.allowsAutomaticHLSVideo) {
+                    return true
+                }
+                hasVideo = true
             }
             if track.type == .audio {
                 if options.audioIndex == -2 || hasAudio {
@@ -187,6 +217,48 @@ public final class MPVExternalPlaybackController {
             }
         }
         return false
+    }
+
+    // A different encode cannot repair a network failure or a lost route.
+    static func remuxFallback(_ info: MPVMediaPackager.Info?, failure: String?, error: NSError?) -> MPVTrackType? {
+        guard let info else { return nil }
+
+        if let failure {
+            // Even a lower-level dvhe stream can change its in-band parameter sets.
+            return info.hasCopiedDolbyVision && failure.hasPrefix("Dolby Vision configuration changed") ? .video : nil
+        }
+
+        var video = info.isHighLevelDolbyVisionRemux
+        var audio = info.isLosslessAudioRemux
+        var cause = error
+        var incompatible = false
+        while let current = cause {
+            guard current.domain != NSURLErrorDomain, current.domain != NSPOSIXErrorDomain else { return nil }
+
+            if let type = current.userInfo[AVErrorMediaTypeKey] as? String {
+                video = video && type == AVMediaType.video.rawValue
+                audio = audio && type == AVMediaType.audio.rawValue
+            }
+
+            if current.domain == AVFoundationErrorDomain {
+                switch AVError.Code(rawValue: current.code) {
+                case .noCompatibleAlternatesForExternalDisplay, .externalPlaybackNotSupportedForAsset, .formatUnsupported,
+                     .incompatibleAsset, .decoderNotFound, .decodeFailed, .undecodableMediaData, .fileFormatNotRecognized,
+                     .fileFailedToParse, .failedToParse:
+                    incompatible = true
+                case .unknown, .noLongerPlayable:
+                    break
+                default:
+                    return nil
+                }
+            }
+            cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        // When both tracks are candidates, only a track-specific failure can
+        // identify which one needs conversion.
+        guard incompatible, video != audio else { return nil }
+
+        return video ? .video : .audio
     }
 
     /// Clears the most recent media preparation or external playback error.
@@ -260,7 +332,8 @@ public final class MPVExternalPlaybackController {
     /// The optional URL provides compatible media with the same timeline, such as HLS from a server.
     /// mpv's HTTP options apply to on-device packaging and are not forwarded to the receiver.
     /// For authenticated media, provide a URL the receiver can access directly.
-    /// Cancellation or failure restores local playback. The user selects the playback destination.
+    /// Cancellation or failure returns control to mpv. If a selected AirPlay route fails,
+    /// playback stays paused until the user retries or chooses a different destination.
     public func start(using url: URL? = nil) async throws {
         try Task.checkCancellation()
         let (player, source) = try loadedMedia(using: url)
@@ -273,17 +346,23 @@ public final class MPVExternalPlaybackController {
         do {
             try validateSource(source)
         } catch {
+            if let playing = pendingRoutePlayback {
+                pendingRoutePlayback = nil
+                player.pause()
+                routeRetry = (playing, false)
+            }
             lastError = error
             throw error
         }
 
         let allowLocalStreaming = allowsUnencryptedLocalStreaming
+        let shouldPlay = pendingRoutePlayback ?? routeRetry?.play ?? !player.isPlaybackPausedForPictureInPicture
         invalidate(restore: true)
         allowsUnencryptedLocalStreaming = allowLocalStreaming
         overrideURL = url
         sourceDuration = player.duration
         sourceIsSeekable = player.isSeekable
-        desiredPaused = player.isPlaybackPausedForPictureInPicture
+        desiredPaused = !shouldPlay
         lastError = nil
         isPreparing = true
 
@@ -306,19 +385,14 @@ public final class MPVExternalPlaybackController {
         } catch {
             guard requestID == id else { throw CancellationError() }
 
-            let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
-            let failure = (error as? MPVPlayerError) ?? .externalPlaybackFailed(description)
-
-            if !(error is CancellationError) {
-                lastError = failure
-            }
-
-            invalidate(restore: true)
-
             if error is CancellationError {
+                invalidate(restore: true)
                 throw error
             }
 
+            let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? MPVDiagnosticPrivacy.redact(error.localizedDescription)
+            let failure = (error as? MPVPlayerError) ?? .externalPlaybackFailed(description)
+            failPlayback(failure)
             throw failure
         }
     }
@@ -331,21 +405,24 @@ public final class MPVExternalPlaybackController {
 
     #if os(iOS)
     func observeAirPlayRoutes() {
-        guard routeObserver == nil else { return }
+        guard routeObservers.isEmpty else { return }
 
-        routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?
-                    .updateAirPlayRoute(isSelected: AVAudioSession.sharedInstance()
-                        .currentRoute
-                        .outputs
-                        .contains { $0.portType == .airPlay })
+        routeObservers = [AVAudioSession.routeChangeNotification, UIApplication.didBecomeActiveNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshAirPlayRoute() }
             }
         }
+        refreshAirPlayRoute()
+    }
+
+    func refreshAirPlayRoute(retry: Bool = false) {
+        let session = AVAudioSession.sharedInstance()
+        // A video destination chosen in the picker can have an independent route
+        // without an AirPlay port on the shared audio route.
+        updateAirPlayRoute(
+            isSelected: session.routeSharingPolicy == .independent || session.currentRoute.outputs.contains { $0.portType == .airPlay },
+            retry: retry
+        )
     }
 
     func prepareForRouteSelection() {
@@ -359,6 +436,39 @@ public final class MPVExternalPlaybackController {
     }
     #endif
 
+    // Load the local decoder paused for track discovery. Only the selected route
+    // should start playing a new source, even when preparation takes time.
+    func willLoadMedia(autoplay: Bool) -> Bool {
+        invalidate(restore: false)
+        lastError = nil
+        if airPlayRouteSelected {
+            pendingRoutePlayback = autoplay
+        }
+        return airPlayRouteSelected
+    }
+
+    func deferPlaybackToRoute(_ playing: Bool) -> Bool {
+        guard airPlayRouteSelected, let player else { return false }
+
+        if pendingRoutePlayback == nil, let retry = routeRetry {
+            routeRetry?.play = playing
+            if playing {
+                if retry.needsPermission && !allowsUnencryptedLocalStreaming {
+                    lastError = Self.localStreamingPermissionRequired
+                } else {
+                    updateAirPlayRoute(isSelected: true, retry: true)
+                }
+            }
+            return true
+        }
+        guard pendingRoutePlayback != nil || (playing && player.state.isTerminal && player.mediaInformation.sourceURL != nil) else {
+            return false
+        }
+
+        pendingRoutePlayback = playing
+        return true
+    }
+
     // Both route changes and picker dismissal can report the same selection.
     // Handle them together so each selection starts at most one preparation task.
     func updateAirPlayRoute(isSelected: Bool, retry: Bool = false) {
@@ -367,28 +477,32 @@ public final class MPVExternalPlaybackController {
         airPlayRouteSelected = isSelected
 
         guard isSelected else {
-            if changed {
-                // Once the destination is gone, AVPlayer's clock can already
-                // describe the local item's origin rather than the receiver.
+            // Audio and video routing notifications can arrive in either order.
+            if changed, !isActive {
                 returnToLocalPlayback()
             }
 
             return
         }
-        guard changed || retry,
-              !controlsPlayback,
-              routePreparation == nil,
-              let player, player.mediaInformation.sourceURL != nil,
-              !player.mediaInformation.tracks.isEmpty
-        else {
-            return
-        }
+        guard changed || retry, !controlsPlayback, pendingRoutePlayback == nil, routePreparation == nil,
+              let player, !player.state.isTerminal, player.mediaInformation.sourceURL != nil else { return }
+
+        pendingRoutePlayback = routeRetry?.play ?? !player.isPlaybackPausedForPictureInPicture
+        prepareSelectedRouteIfReady()
+    }
+
+    func prepareSelectedRouteIfReady() {
+        guard pendingRoutePlayback != nil, airPlayRouteSelected, !controlsPlayback, routePreparation == nil,
+              let player, player.isPlaybackReady, !player.state.isTerminal,
+              !player.mediaInformation.tracks.isEmpty else { return }
 
         routePreparation = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
 
             // Once started, the regular preparation task owns cancellation.
             self.routePreparation = nil
+            guard let player = self.player, player.isPlaybackReady, !player.state.isTerminal else { return }
+
             do {
                 try await self.start()
             } catch {
@@ -407,33 +521,26 @@ public final class MPVExternalPlaybackController {
 
         routePreparation?.cancel()
         routePreparation = nil
+        pendingRoutePlayback = nil
+        if routeRetry != nil, lastError == Self.localStreamingPermissionRequired {
+            lastError = nil
+        }
+        routeRetry = nil
         requestID = UUID()
         systemSeeks = MPVReceiverSeeks()
         preparation?.cancel()
         preparation = nil
         monitoring?.cancel()
         monitoring = nil
-        videoActivityObservation?.invalidate()
-        videoActivityObservation = nil
         isPreparing = false
         isPrepared = false
-        isActive = false
-        systemPlayer.pause()
-        systemPlayer.replaceCurrentItem(with: nil)
-
-        if let stream {
-            Task {
-                await stream.stop()
-            }
-        }
-
-        stream = nil
+        releaseItem()
         if !preservingSeek {
+            forcedTranscodes.removeAll()
             allowsUnencryptedLocalStreaming = false
         }
         securityScopedURL?.stopAccessingSecurityScopedResource()
         securityScopedURL = nil
-        preparationPlan = nil
         requestedPosition = nil
 
         if let handbackPosition {
@@ -456,6 +563,11 @@ public final class MPVExternalPlaybackController {
 
         guard isPrepared, requestedPosition == nil else { return }
 
+        if playing, player?.state == .ended {
+            seek(.absolute(.zero))
+            return
+        }
+
         if playing {
             systemPlayer.playImmediately(atRate: Float(player?.playbackRate ?? 1))
         } else {
@@ -470,10 +582,17 @@ public final class MPVExternalPlaybackController {
 
         systemPlayer.volume = Float(player.volume / 100)
         systemPlayer.isMuted = player.isMuted
+    }
 
-        if isPrepared, !desiredPaused, requestedPosition == nil {
-            systemPlayer.rate = Float(player.playbackRate)
-        }
+    func updatePlaybackRate() {
+        // The receiver may already have paused between clock samples. Setting
+        // a nonzero rate would resume it without a play command.
+        guard let player, controlsPlayback else { return }
+
+        systemPlayer.defaultRate = Float(player.playbackRate)
+        guard isPrepared, requestedPosition == nil, systemPlayer.timeControlStatus != .paused else { return }
+
+        systemPlayer.rate = Float(player.playbackRate)
     }
 
     func seekAndWait(_ position: MPVSeekPosition, precision: MPVSeekPrecision, timeout: Duration) async throws -> MPVSeekResult {
@@ -533,18 +652,107 @@ public final class MPVExternalPlaybackController {
     }
 
     func updateExternalVideoActivity(isActive active: Bool) {
-        guard isPrepared, isActive != active else { return }
+        guard controlsPlayback, isActive != active else { return }
 
         isActive = active
-        if !active {
+        if !active, !airPlayRouteSelected {
             returnToLocalPlayback()
         }
     }
 
-    private func returnToLocalPlayback() {
-        guard controlsPlayback || routePreparation != nil else { return }
+    private func releaseItem() {
+        videoActivityObservation?.invalidate()
+        videoActivityObservation = nil
+        if let failureObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
+            self.failureObserver = nil
+        }
+        isActive = false
+        systemPlayer.pause()
+        #if os(iOS)
+        if #available(iOS 26, *), systemPlayer.currentItem != nil {
+            let arbiter = AVRoutingPlaybackArbiter.shared()
+            if arbiter.preferredParticipantForExternalPlayback === systemPlayer {
+                arbiter.preferredParticipantForExternalPlayback = nil
+            }
+        }
+        #endif
+        systemPlayer.replaceCurrentItem(with: nil)
+        if let stream {
+            Task { await stream.stop() }
+        }
+        stream = nil
+        preparationPlan = nil
+    }
 
+    private func observeVideoActivity(for item: AVPlayerItem, request id: UUID) {
+        // A receiver can leave while the initial seek is awaiting a reply.
+        // Observe after replacement so the previous item's teardown is ignored.
+        let itemID = ObjectIdentifier(item)
+        videoActivityObservation = systemPlayer.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] _, change in
+            guard let active = change.newValue else { return }
+
+            Task { @MainActor [weak self] in
+                guard let self, self.requestID == id, let current = self.systemPlayer.currentItem,
+                      ObjectIdentifier(current) == itemID else { return }
+                guard active == self.systemPlayer.isExternalPlaybackActive else { return }
+
+                self.updateExternalVideoActivity(isActive: active)
+            }
+        }
+    }
+
+    // A receiver can reject the format after the item becomes ready without
+    // changing its status to failed. Never act on a retired item's notification.
+    private func observePlaybackFailure(for item: AVPlayerItem, request id: UUID) {
+        let itemID = ObjectIdentifier(item)
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            Task { @MainActor [weak self] in
+                guard let self, self.requestID == id, let current = self.systemPlayer.currentItem,
+                      ObjectIdentifier(current) == itemID else { return }
+
+                self.refresh(failedToPlayToEnd: true, playbackError: error)
+            }
+        }
+    }
+
+    private func beginRemuxFallback(error: NSError?) -> Bool {
+        guard allowsUnencryptedLocalStreaming, let stream,
+              let track = Self.remuxFallback(stream.packagingInfo, failure: stream.failure, error: error) else { return false }
+
+        // Retry each track once and keep that decision across HLS window rebuilds.
+        return forcedTranscodes.insert(track).inserted
+    }
+
+    private func failPlayback(_ failure: MPVPlayerError) {
+        // A failed receiver must not start local audio behind the error or permission prompt.
+        let play = !desiredPaused
+        if airPlayRouteSelected {
+            desiredPaused = true
+        }
+        finishSeek(throwing: failure)
         invalidate(restore: true)
+        if airPlayRouteSelected {
+            routeRetry = (play, failure == Self.localStreamingPermissionRequired)
+        }
+        lastError = failure
+    }
+
+    private func returnToLocalPlayback() {
+        if controlsPlayback {
+            invalidate(restore: true)
+        } else if pendingRoutePlayback != nil || routeRetry != nil {
+            let resume = pendingRoutePlayback == true
+            invalidate(restore: false)
+            if resume {
+                player?.play()
+            }
+        }
     }
 
     private func resolve(_ position: MPVSeekPosition, precision: MPVSeekPrecision, player: MPVPlayer) -> SeekTarget {
@@ -659,11 +867,20 @@ public final class MPVExternalPlaybackController {
     private func completeSystemSeek(_ id: UUID, finished: Bool) {
         guard isPrepared, systemSeeks.complete(id, finished: finished), requestedPosition != nil else { return }
 
+        // A format failure can interrupt a seek. Keep its target through any fallback.
+        if stream?.failure != nil || systemPlayer.currentItem?.status == .failed {
+            refresh()
+            return
+        }
+
+        let request = requestID
         requestedPosition = nil
         if !finished {
             lastError = .externalPlaybackFailed("The system player could not complete the seek.")
         }
         setPlaying(!desiredPaused)
+        guard requestID == request else { return }
+
         finishSeek(throwing: finished ? nil : lastError)
     }
 
@@ -746,9 +963,7 @@ public final class MPVExternalPlaybackController {
 
                 let description = (error as? MPVHTTPMediaServer.ServerError)?.message ?? MPVDiagnosticPrivacy
                     .redact(error.localizedDescription)
-                self.lastError = (error as? MPVPlayerError) ?? .externalPlaybackFailed(description)
-                self.finishSeek(throwing: self.lastError)
-                self.invalidate(restore: true)
+                self.failPlayback((error as? MPVPlayerError) ?? .externalPlaybackFailed(description))
             }
         }
     }
@@ -767,7 +982,7 @@ public final class MPVExternalPlaybackController {
             observation.submit(seek)
             while ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(200))
-                guard systemPlayer.currentItem === item, item.status != .failed else { return }
+                guard systemPlayer.currentItem === item, item.status != .failed, stream?.failure == nil else { return }
 
                 if observation.observesLanding(at: pausedReceiverTime(for: item)) {
                     completion.yield(true)
@@ -789,6 +1004,52 @@ public final class MPVExternalPlaybackController {
         }
 
         return finished
+    }
+
+    private func checkPreparationFailure(_ item: AVPlayerItem) throws {
+        if let failure = stream?.failure {
+            throw MPVHTTPMediaServer.ServerError(failure)
+        }
+        if item.status == .failed {
+            throw MPVPlayerError.externalPlaybackFailed(item.error
+                .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "The system player cannot open this media.")
+        }
+    }
+
+    private func waitForReadyItem(_ item: AVPlayerItem, request id: UUID) async throws -> Double {
+        // An HLS item can become playable before its first seekable range arrives.
+        // Observe both properties before reading them so neither transition can be missed.
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let status = item.observe(\.status, options: [.initial]) { _, _ in signal.yield() }
+        let pendingStream = stream
+        let ranges = pendingStream == nil ? nil : item.observe(\.seekableTimeRanges) { _, _ in signal.yield() }
+        pendingStream?.onFailure = { signal.yield() }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(60))
+            signal.finish()
+        }
+        defer {
+            status.invalidate()
+            ranges?.invalidate()
+            pendingStream?.onFailure = nil
+            timeout.cancel()
+            signal.finish()
+        }
+
+        for await _ in changes {
+            try validate(id)
+            try checkPreparationFailure(item)
+            guard item.status == .readyToPlay else { continue }
+            guard stream != nil else { return 0 }
+
+            if let origin = item.seekableTimeRanges.first?.timeRangeValue.start.seconds, origin.isFinite {
+                return origin
+            }
+        }
+        try validate(id)
+        throw MPVPlayerError.externalPlaybackFailed(
+            item.status == .readyToPlay ? "The HLS timeline is unavailable." : "System playback preparation timed out."
+        )
     }
 
     private func prepare(at destination: SeekTarget, request id: UUID) async throws {
@@ -825,17 +1086,62 @@ public final class MPVExternalPlaybackController {
         }
 
         let asset = AVURLAsset(url: candidate)
-        let direct = try await canPlayDirectly(asset, options: options, isAlternate: overrideURL != nil)
+        let direct = forcedTranscodes.isEmpty ? try await canPlayDirectly(asset, options: options, isAlternate: overrideURL != nil) : false
 
         try validate(id)
 
+        while true {
+            do {
+                try await prepareItem(at: destination, source: originalURL, asset: direct ? asset : nil, options: options, request: id)
+                break
+            } catch {
+                try validate(id)
+                guard !(error is CancellationError), beginRemuxFallback(error: systemPlayer.currentItem?.error as NSError?) else {
+                    throw error
+                }
+
+                // Keep the caller's task, security scope, pending seek and playback intent.
+                releaseItem()
+            }
+        }
+
+        try validate(id)
+        isPreparing = false
+        isPrepared = true
+        requestedPosition = nil
+        setPlaying(!desiredPaused)
+        try validate(id)
+        finishSeek()
+
+        monitoring = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.observeSystemSeek()
+                self?.refresh()
+
+                do {
+                    try await Task.sleep(for: .milliseconds(200))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func prepareItem(
+        at destination: SeekTarget,
+        source: URL,
+        asset: AVURLAsset?,
+        options: MPVMediaPackagingOptions,
+        request id: UUID
+    ) async throws {
+        let position = destination.time
         let item: AVPlayerItem
 
-        if direct {
+        if let asset {
             preparationPlan = .direct
             item = AVPlayerItem(asset: asset)
-            timelineOrigin = 0
         } else {
+            guard let player else { throw CancellationError() }
             guard allowsUnencryptedLocalStreaming else {
                 throw Self.localStreamingPermissionRequired
             }
@@ -843,8 +1149,12 @@ public final class MPVExternalPlaybackController {
             let stream = try MPVHLSStream(startTime: position)
             self.stream = stream
 
+            var options = options
+            for track in forcedTranscodes {
+                options.input["mpvui-force-\(track.rawValue)-transcode"] = "1"
+            }
             let url = try await stream.start(
-                source: originalURL,
+                source: source,
                 packaging: options,
                 toneMapHDR: player.mediaInformation.hdr.isHDRContent || player.dolbyVisionStatus.sourceProfile != nil,
                 onPreparation: { [weak self] plan in
@@ -861,49 +1171,24 @@ public final class MPVExternalPlaybackController {
         }
 
         item.preferredForwardBufferDuration = 6
+        #if os(iOS)
+        // The local audio renderer can also own a player. Give the selected
+        // movie priority on AirPlay without overriding another host preference.
+        if #available(iOS 26, *), airPlayRouteSelected, !isAudioOnly {
+            let arbiter = AVRoutingPlaybackArbiter.shared()
+            if arbiter.preferredParticipantForExternalPlayback == nil {
+                arbiter.preferredParticipantForExternalPlayback = systemPlayer
+            }
+        }
+        #endif
         systemPlayer.replaceCurrentItem(with: item)
+        observeVideoActivity(for: item, request: id)
         updateAudio()
+        updatePlaybackRate()
 
-        let deadline = ContinuousClock.now + .seconds(60)
-
-        while item.status == .unknown {
-            try validate(id)
-
-            guard ContinuousClock.now < deadline
-            else {
-                throw MPVPlayerError.externalPlaybackFailed("System playback preparation timed out.")
-            }
-
-            try await Task.sleep(for: .milliseconds(50))
-        }
-
+        let origin = try await waitForReadyItem(item, request: id)
         try validate(id)
-
-        guard item.status == .readyToPlay else {
-            throw MPVPlayerError
-                .externalPlaybackFailed(item.error
-                    .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "The system player cannot open this media.")
-        }
-
-        if stream != nil {
-            // The player can become ready before the HLS timeline is available.
-            // Wait for its start time because MPEG-TS timestamps may not begin at zero.
-            while true {
-                try validate(id)
-
-                guard item.status != .failed, ContinuousClock.now < deadline else {
-                    throw MPVPlayerError
-                        .externalPlaybackFailed(item.error
-                            .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "The HLS timeline is unavailable.")
-                }
-
-                if let origin = item.seekableTimeRanges.first?.timeRangeValue.start.seconds, origin.isFinite {
-                    timelineOrigin = origin
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-        }
+        timelineOrigin = origin
 
         let target = stream.map { timelineOrigin + max(0, position.seconds - $0.startTime.seconds) } ?? position.seconds
 
@@ -922,6 +1207,7 @@ public final class MPVExternalPlaybackController {
                 )
                 let completed = await seekForPreparation(seek, on: item, until: seekDeadline)
                 try validate(id)
+                try checkPreparationFailure(item)
                 guard completed else { break }
 
                 // A newly opened HLS item can acknowledge its first seek at the live edge.
@@ -941,50 +1227,23 @@ public final class MPVExternalPlaybackController {
             }
         }
 
-        try validate(id)
-        isPreparing = false
-        isPrepared = true
-        requestedPosition = nil
-        // A receiver may connect and leave between periodic time samples, even
-        // while a paused seek is awaiting completion. Observe only this item.
-        videoActivityObservation = systemPlayer.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] _, change in
-            guard let active = change.newValue else { return }
-
-            Task { @MainActor [weak self] in
-                guard let self, self.requestID == id else { return }
-
-                if active || !self.systemPlayer.isExternalPlaybackActive {
-                    self.updateExternalVideoActivity(isActive: active)
-                }
-            }
-        }
-        setPlaying(!desiredPaused)
-        finishSeek()
-
-        monitoring = Task { [weak self] in
-            while !Task.isCancelled {
-                self?.observeSystemSeek()
-                self?.refresh()
-
-                do {
-                    try await Task.sleep(for: .milliseconds(200))
-                } catch {
-                    return
-                }
-            }
-        }
+        try checkPreparationFailure(item)
+        observePlaybackFailure(for: item, request: id)
     }
 
-    private func refresh() {
+    private func refresh(failedToPlayToEnd: Bool = false, playbackError: NSError? = nil) {
         // Detect a receiver disconnect before reading the reset clock or rate.
         updateExternalVideoActivity(isActive: systemPlayer.isExternalPlaybackActive)
         guard isPrepared, let player, let item = systemPlayer.currentItem else { return }
 
-        if item.status == .failed || stream?.failure != nil {
-            lastError = .externalPlaybackFailed(stream?.failure ?? item.error
-                .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "External playback failed.")
-            finishSeek(throwing: lastError)
-            invalidate(restore: true)
+        if item.status == .failed || stream?.failure != nil || failedToPlayToEnd {
+            let error = playbackError ?? item.error as NSError?
+            if beginRemuxFallback(error: error) {
+                restart(at: .init(time: requestedPosition ?? player.position))
+                return
+            }
+            failPlayback(.externalPlaybackFailed(stream?.failure ?? error
+                    .map { MPVDiagnosticPrivacy.redact($0.localizedDescription) } ?? "External playback failed."))
             return
         }
 

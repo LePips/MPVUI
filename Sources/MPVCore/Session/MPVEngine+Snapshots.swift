@@ -433,8 +433,9 @@ package extension MPVSession {
             reusing: latestSnapshot.mediaInformation.tracks
         )
 
-        // Keep discovered tracks while a pending load waits for a surface.
-        if isLoading, tracks.isEmpty {
+        // A route change can temporarily make the native track list unavailable.
+        // Keep the last known selection until mpv reports the new tracks.
+        if tracks.isEmpty, isLoading || (isFileLoaded && !latestSnapshot.mediaInformation.tracks.isEmpty) {
             return
         }
 

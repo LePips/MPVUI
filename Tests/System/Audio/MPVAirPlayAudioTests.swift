@@ -186,6 +186,10 @@ struct MPVAirPlayAudioTests {
         defer { fixture.close() }
         let player = fixture.player
         var initialRoute: String?
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        var initialPolicy: AVAudioSession.RouteSharingPolicy?
+        #endif
         for file in ["audio-flac.flac", "audio-dts-multitrack.mkv", "audio-alac.m4a"] {
             let route = try await openPaused(TestPaths.testMedia(file), on: player)
             if let initialRoute {
@@ -194,11 +198,16 @@ struct MPVAirPlayAudioTests {
                 initialRoute = route
             }
             #if os(iOS)
-            let session = AVAudioSession.sharedInstance()
-            let movie = file == "audio-dts-multitrack.mkv"
-            #expect(session.category == .playback)
-            #expect(session.mode == (movie ? .moviePlayback : .default))
-            #expect(session.routeSharingPolicy == .longFormAudio)
+            if let initialPolicy {
+                #expect(session.routeSharingPolicy == initialPolicy)
+            } else {
+                initialPolicy = session.routeSharingPolicy
+            }
+            if session.routeSharingPolicy != .independent {
+                let movie = file == "audio-dts-multitrack.mkv"
+                #expect(session.category == .playback)
+                #expect(session.mode == (movie ? .moviePlayback : .default))
+            }
             #endif
             player.play()
             try await eventually("the selected route plays \(file)") {
@@ -215,6 +224,7 @@ struct MPVAirPlayAudioTests {
         defer { fixture.close() }
         let player = fixture.player
         let route = try await openPaused(TestPaths.testMedia("audio-flac.flac"), on: player)
+        let policy = AVAudioSession.sharedInstance().routeSharingPolicy
         _ = try await openPaused(TestPaths.baselineMedia, on: player)
         try checkRoute(route)
 
@@ -229,7 +239,7 @@ struct MPVAirPlayAudioTests {
             return external.isPrepared
         }
         #expect(external.preparationPlan?.method == .directPlayback)
-        #expect(AVAudioSession.sharedInstance().routeSharingPolicy == .longFormAudio)
+        #expect(AVAudioSession.sharedInstance().routeSharingPolicy == policy)
         player.play()
         try await eventually("direct movie playback advances on the HomePod") {
             try self.checkRoute(route)

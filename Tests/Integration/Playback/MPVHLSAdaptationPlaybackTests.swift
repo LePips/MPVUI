@@ -118,6 +118,8 @@ struct MPVHLSAdaptationPlaybackTests {
             #expect(engine.snapshot.error != nil)
         }
         let adapts = policy == "automatic" || policy == "reattach"
+        let packaging = await engine.externalPlaybackOptions()
+        #expect(packaging.allowsAutomaticHLSVideo == !["manual", "native", "localVideo"].contains(policy))
         let expected: Int64 = adapts ? 150_000 : 500_000
         try await eventually("selected rendition presents video with audio still advancing") {
             engine.queue.sync {

@@ -387,13 +387,14 @@ public final class MPVPlayer {
 
     /// Plays a media source. The start time defaults to the prepared position, then the player configuration.
     public func load(_ source: MPVMediaSource, playAutomatically: Bool? = nil, startTime: Duration? = nil) {
-        storedExternalPlayback?.invalidate(restore: false)
+        let autoplay = playAutomatically ?? configuration.automaticallyPlays
+        let waitForRoute = storedExternalPlayback?.willLoadMedia(autoplay: autoplay) == true
         cancelAutoplayDisplayPreparation()
 
         let source = prefetchCandidates.resolve(source, startTime: startTime?.clampPositiveOrZero ?? configuration.startTime)
         let normalizedStartTime = startTime?.clampPositiveOrZero ?? source.startTime
 
-        isPaused = !(playAutomatically ?? configuration.automaticallyPlays)
+        isPaused = !autoplay
 
         let effectiveStartTime = normalizedStartTime ?? configuration.startTime ?? .zero
 
@@ -427,7 +428,7 @@ public final class MPVPlayer {
         #endif
         engine?.load(
             source,
-            playAutomatically: playAutomatically,
+            playAutomatically: waitForRoute ? false : playAutomatically,
             startTime: normalizedStartTime,
             generation: playbackGeneration,
             waitForDisplayMatching: waitForDisplayMatching
@@ -462,31 +463,25 @@ public final class MPVPlayer {
 
     /// Starts or resumes playback.
     public func play() {
-        if isUsingExternalPlayback {
-            storedExternalPlayback?.setPlaying(true)
+        if handleExternalPlaybackRequest(true) {
             return
         }
-
         engine?.play()
     }
 
     /// Pauses playback.
     public func pause() {
-        if isUsingExternalPlayback {
-            storedExternalPlayback?.setPlaying(false)
+        if handleExternalPlaybackRequest(false) {
             return
         }
-
         engine?.pause()
     }
 
     /// Toggles between playing and paused.
     public func togglePlayback() {
-        if isUsingExternalPlayback {
-            storedExternalPlayback?.setPlaying(isPaused)
+        if handleExternalPlaybackRequest(isPaused) {
             return
         }
-
         engine?.togglePlayback()
     }
 
@@ -601,6 +596,7 @@ public final class MPVPlayer {
         let normalized = MPVSessionConfiguration.normalizedVolume(newVolume)
         volume = normalized
         storedExternalPlayback?.updateAudio()
+        publishExternalAudio()
         engine?.setVolume(normalized)
     }
 
@@ -608,6 +604,7 @@ public final class MPVPlayer {
     public func setMuted(_ muted: Bool) {
         isMuted = muted
         storedExternalPlayback?.updateAudio()
+        publishExternalAudio()
         engine?.setMuted(muted)
     }
 
@@ -623,7 +620,8 @@ public final class MPVPlayer {
 
         let normalized = MPVSessionConfiguration.normalizedPlaybackRate(rate)
         playbackRate = normalized
-        storedExternalPlayback?.updateAudio()
+        storedExternalPlayback?.updatePlaybackRate()
+        publishExternalAudio()
         engine?.setPlaybackRate(normalized)
     }
 
@@ -853,12 +851,12 @@ public final class MPVPlayer {
 
     /// Seeks to the next chapter when one exists.
     public func seekToNextChapter() {
-        executeCommand("add", arguments: ["chapter", "1"])
+        seekToAdjacentChapter(1)
     }
 
     /// Seeks to the previous chapter when one exists.
     public func seekToPreviousChapter() {
-        executeCommand("add", arguments: ["chapter", "-1"])
+        seekToAdjacentChapter(-1)
     }
 
     /// Sets an mpv property not covered by the typed API.
@@ -913,6 +911,23 @@ public final class MPVPlayer {
         engine?.clearLastError()
     }
 
+    // mpv's clock stays paused during handoff. Use the original timeline,
+    // including when the current HLS window starts partway through a chapter.
+    func externalChapterIndex(at position: Duration) -> Int? {
+        let chapters = mediaInformation.chapters
+        var lower = 0
+        var upper = chapters.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if chapters[middle].startTime <= position {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return lower > 0 ? chapters[lower - 1].id : nil
+    }
+
     func externalPlayback(using makeSystemPlayer: () -> AVPlayer) -> MPVExternalPlaybackController {
         if let storedExternalPlayback {
             return storedExternalPlayback
@@ -922,6 +937,46 @@ public final class MPVPlayer {
         storedExternalPlayback = controller
 
         return controller
+    }
+
+    private func handleExternalPlaybackRequest(_ playing: Bool) -> Bool {
+        guard let playback = storedExternalPlayback else { return false }
+
+        if playback.controlsPlayback {
+            playback.setPlaying(playing)
+            return true
+        }
+        let replay = state.isTerminal && playback.pendingRoutePlayback == nil
+        guard playback.deferPlaybackToRoute(playing) else { return false }
+
+        isPaused = playback.pendingRoutePlayback != true
+        if replay, !isPaused {
+            engine?.replayPausedForHandoff()
+        }
+        return true
+    }
+
+    private func seekToAdjacentChapter(_ step: Int) {
+        guard isUsingExternalPlayback else {
+            executeCommand("add", arguments: ["chapter", String(step)])
+            return
+        }
+
+        let chapters = mediaInformation.chapters
+        let time = position
+        let target: MPVChapter?
+        if step > 0 {
+            target = chapters.first { $0.startTime > time }
+        } else {
+            guard let current = chapters.last(where: { $0.startTime <= time }) else { return }
+
+            target = chapters.last { $0.startTime < current.startTime }
+        }
+        guard let target else { return }
+
+        // Rounding to the nearest receiver tick can land just before a chapter.
+        let scale = Double(MPVReceiverSeeks.timescale)
+        seek(to: .seconds((target.startTime.seconds * scale).rounded(.up) / scale))
     }
 
     private func tracks(of type: MPVTrackType) -> [MPVMediaTrack] {
@@ -1110,17 +1165,41 @@ extension MPVPlayer {
     }
 
     func updateExternalPlayback(position: Duration, duration: Duration, seekable: Bool, paused: Bool, state: MPVPlaybackState) {
-        guard isUsingExternalPlayback else {
+        guard isUsingExternalPlayback else { return }
+
+        let ready = storedExternalPlayback?.isPrepared == true && state != .ended && state.error == nil
+        let chapter = externalChapterIndex(at: position)
+        let reportedDuration = duration > .zero ? duration : nil
+        // The receiver clock ticks even while paused. Reuse the current snapshot for
+        // position-only changes, keeping lifecycle, chapter and audio events ordered.
+        var snapshot = playbackEvents.snapshot
+        if snapshot.state == state, snapshot.isPaused == paused, snapshot.isPlaybackReady == ready,
+           snapshot.duration == duration, snapshot.isSeekable == seekable, snapshot.currentChapterIndex == chapter,
+           snapshot.mediaInformation.duration == reportedDuration, snapshot.buffer == .empty
+        {
+            guard snapshot.position != position else { return }
+
+            self.position = position
+            snapshot.position = position
+            playbackEvents.update(
+                snapshot,
+                after: .timing(position: position, duration: duration, isSeekable: seekable),
+                features: videoFeatureCapabilities
+            )
             return
         }
 
         self.position = position
         self.duration = duration
+        if mediaInformation.duration != reportedDuration {
+            mediaInformation.duration = reportedDuration
+        }
         isSeekable = seekable
         isPaused = paused
         self.state = state
+        currentChapterIndex = chapter
         bufferStatus = .empty
-        isPlaybackReady = storedExternalPlayback?.isPrepared == true && state != .ended && state.error == nil
+        isPlaybackReady = ready
         playbackEvents.update(makePlaybackSnapshot(), features: videoFeatureCapabilities)
     }
 
@@ -1393,6 +1472,16 @@ extension MPVPlayer {
         engine?.detachSynchronously(fromLayerAddress: layerAddress)
     }
 
+    private func publishExternalAudio() {
+        // Local engine emissions are suppressed during handoff. Preserve each
+        // operation even when multiple controls change between receiver samples.
+        guard isUsingExternalPlayback else { return }
+
+        var snapshot = playbackEvents.snapshot
+        snapshot.apply(.audio(volume: volume, isMuted: isMuted, playbackRate: playbackRate))
+        playbackEvents.update(snapshot, features: videoFeatureCapabilities)
+    }
+
     private func refreshVideoFeatureRequests(checkSubtitles: Bool, videoChanged: Bool = false) {
         if checkSubtitles, !requestedVideoFeatures.contains(.inlineSubtitles), mediaInformation.tracks.contains(where: {
             $0.type == .subtitle && $0.isSelected && subtitleUsesNativeComposition(codec: $0.codec)
@@ -1479,6 +1568,11 @@ extension MPVPlayer {
             var snapshot = playbackEvents.snapshot
             snapshot.apply(update)
             apply(update, snapshot: snapshot)
+        } else if let playing = storedExternalPlayback?.pendingRoutePlayback {
+            // The local decoder is paused for discovery regardless of the user's transport intent.
+            var snapshot = emission.snapshot
+            snapshot.isPaused = !playing
+            apply(update, snapshot: snapshot)
         } else {
             apply(update, snapshot: emission.snapshot)
         }
@@ -1489,9 +1583,9 @@ extension MPVPlayer {
         isPlaybackReady = snapshot.isPlaybackReady
 
         switch update {
-        case let .paused(paused):
-            refreshPictureInPicture = isPaused != paused
-            isPaused = paused
+        case .paused:
+            refreshPictureInPicture = isPaused != snapshot.isPaused
+            isPaused = snapshot.isPaused
 
         case let .state(newState):
             refreshPictureInPicture = state != newState
@@ -1587,6 +1681,8 @@ extension MPVPlayer {
 
         playbackEvents.update(snapshot, after: update, features: videoFeatureCapabilities)
         switch update {
+        case .playbackReady(true), .media:
+            storedExternalPlayback?.prepareSelectedRouteIfReady()
         case let .seekCompleted(result):
             playbackEvents.publish(.seekCompleted(result))
         case let .externalTrackLoaded(result):

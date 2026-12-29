@@ -27,6 +27,7 @@ struct MPVExternalPlaybackTests {
         "dolby-vision-p5-hls.mp4",
         "dolby-vision-p81-hls.mp4",
         "dolby-vision-p84.mp4",
+        "dolby-vision-p5.mp4",
         "dolby-vision-p81.mp4",
     ].filter { name in
         #if targetEnvironment(simulator)
@@ -111,9 +112,27 @@ struct MPVExternalPlaybackTests {
                 advertisedHost: "127.0.0.1"
             )
 
-            #expect(stream.packagingInfo?.videoCopied == (!name.hasPrefix("video-") && name != "dolby-vision-p81.mp4"))
-            #expect(stream.packagingInfo?.requiresForeground == (name == "dolby-vision-p81.mp4"))
+            let highRateDolbyVision = name == "dolby-vision-p5.mp4" || name == "dolby-vision-p81.mp4"
+            #expect(stream.packagingInfo?.videoCopied == (!name.hasPrefix("video-") && !highRateDolbyVision))
+            #expect(stream.packagingInfo?.requiresForeground == highRateDolbyVision)
             #expect(stream.preparationPlan == plan)
+
+            if highRateDolbyVision {
+                // The 120 fps fixtures must still deliver 30 fps SDR after frame reduction and tone mapping.
+                let file = try await downloadFirstFragment(from: url)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .video)
+                let track = try #require(tracks.first)
+                let (rate, descriptions) = try await track.load(.nominalFrameRate, .formatDescriptions)
+                let format = try #require(descriptions.first)
+                #expect(abs(rate - 30) < 0.1)
+                #expect(CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_H264)
+                let transfer = CMFormatDescriptionGetExtension(
+                    format,
+                    extensionKey: kCMFormatDescriptionExtension_TransferFunction
+                ) as? String
+                #expect(transfer == kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String)
+            }
 
             let native = AVPlayer(url: url)
             let layer = AVPlayerLayer(player: native)
@@ -242,6 +261,7 @@ struct MPVExternalPlaybackTests {
             #expect(player.externalPlayback.isPrepared && player.isPaused)
         }
 
+        #expect(player.currentChapterIndex == 0)
         player.setMuted(true)
         player.play()
         try await eventually("converted source advances", timeout: .seconds(15)) {
@@ -517,6 +537,61 @@ struct MPVExternalPlaybackTests {
         }
     }
 
+    @Test
+    func `external audio navigates fractional chapter boundaries and publishes the source chapter`() async throws {
+        let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
+        defer { player.stop() }
+        try player.load(TestPaths.testMedia("codecs-album.m4a"), playAutomatically: false)
+        try await eventually("album chapters are available") {
+            player.state == .paused && player.isSeekable && player.mediaInformation.chapters.count == 3
+        }
+        try await player.externalPlayback.start()
+        try await eventually("the system player can seek in the album") {
+            player.isSeekable && player.state == .paused && player.currentChapterIndex == 0
+        }
+        let chapters = player.mediaInformation.chapters
+        #expect(player.externalChapterIndex(at: chapters[1].startTime - .nanoseconds(1)) == 0)
+        #expect(player.externalChapterIndex(at: chapters[1].startTime) == 1)
+
+        let events = player.makeEventStream()
+        var changes: [Int?] = []
+        let observer = Task {
+            for await event in events {
+                if case let .chapterChanged(index) = event.change {
+                    changes.append(index)
+                }
+            }
+        }
+        defer { observer.cancel() }
+
+        func expectChapter(_ index: Int) async throws {
+            try await eventually("external playback reaches chapter \(index)") {
+                player.state == .paused && player.currentChapterIndex == index
+                    && abs((player.position - chapters[index].startTime).seconds) < 0.01
+            }
+        }
+
+        player.seekToPreviousChapter()
+        #expect(player.state == .paused && player.currentChapterIndex == 0)
+        player.seekToNextChapter()
+        try await expectChapter(1)
+        player.seekToNextChapter()
+        try await expectChapter(2)
+        player.seekToNextChapter()
+        #expect(player.state == .paused && player.currentChapterIndex == 2)
+        player.seekToPreviousChapter()
+        try await expectChapter(1)
+        try await eventually("chapter events follow navigation") { changes == [1, 2, 1] }
+        var replay = player.makeEventStream().makeAsyncIterator()
+        guard case let .snapshot(snapshot) = await replay.next()?.change else {
+            Issue.record("Missing external playback snapshot")
+            return
+        }
+
+        #expect(snapshot.currentChapterIndex == 1 && snapshot.isPaused)
+        #expect(player.lastError == nil)
+    }
+
     @Test(arguments: ["vid", "video"])
     func `audio only handoff preserves disabled video in an otherwise playable movie`(_ option: String) async throws {
         let player = MPVPlayer(configuration: .init(additionalOptions: [option: "no", "sid": "no", "ao": "null"]))
@@ -550,6 +625,7 @@ struct MPVExternalPlaybackTests {
         try await fixture.loadPaused(TestPaths.baselineMedia)
         try #require(player.audioTracks.contains { $0.isSelected })
         player.disableTrack(.subtitle)
+        player.setAudioDelay(.milliseconds(250))
         player.disableTrack(.audio)
         try await eventually("audio is disabled locally") { !player.audioTracks.contains { $0.isSelected } }
         let playback = player.externalPlayback
@@ -576,17 +652,18 @@ struct MPVExternalPlaybackTests {
         #expect(MPVExternalPlaybackController.requiresTrackPackaging(tracks, options: options))
     }
 
-    @Test
-    func `audio only handoff plays the selected track in a multilingual music file`() async throws {
+    @Test(arguments: [false, true])
+    func `audio only handoff plays the selected track in a multilingual music file`(alternate: Bool) async throws {
         let source = try TestPaths.testMedia("audio-multitrack.m4a")
         let player = MPVPlayer(configuration: .init(additionalOptions: ["ao": "null"]))
         defer { player.stop() }
         player.load(source, playAutomatically: false)
         try await eventually("the music file exposes both languages") { player.state == .paused && player.audioTracks.count == 2 }
-        let alternate = try #require(player.audioTracks.first { $0.codec == "aac" && !$0.isSelected })
-        player.selectTrack(alternate.id)
-        try await eventually("alternate audio selection is active") { player.audioTracks.first { $0.isSelected }?.id == alternate.id }
-        // The first (ALAC) track would require conversion. The selected mono AAC can be copied.
+        if alternate {
+            let track = try #require(player.audioTracks.first { $0.codec == "aac" && !$0.isSelected })
+            player.selectTrack(track.id)
+            try await eventually("alternate audio selection is active") { player.audioTracks.first { $0.isSelected }?.id == track.id }
+        }
         #expect(try await player.externalPlayback.makePreparationPlan().method == .remuxing)
         let options = await player.externalPlaybackOptions()
         let stream = try MPVHLSStream(startTime: .zero)
@@ -597,7 +674,9 @@ struct MPVExternalPlaybackTests {
             let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .audio)
             let track = try #require(tracks.first)
             let description = try #require(try await track.load(.formatDescriptions).first)
-            #expect(CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mChannelsPerFrame == 1)
+            let audio = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee)
+            #expect(audio.mFormatID == (alternate ? kAudioFormatMPEG4AAC : kAudioFormatAppleLossless))
+            #expect(audio.mChannelsPerFrame == (alternate ? 1 : 2))
             #expect(stream.packagingInfo?.audioCopied == true)
             await stream.stop()
         } catch {
@@ -606,21 +685,128 @@ struct MPVExternalPlaybackTests {
         }
     }
 
-    @Test
-    func `stopping the player cancels a queued route handoff`() async throws {
-        let fixture = PlaybackFixture()
+    @Test(arguments: [false, true])
+    func `a route selected before or during a load waits for the paused source`(beforeLoad: Bool) async throws {
+        let fixture = routeFixture()
         defer { fixture.close() }
-        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"))
         let player = fixture.player
         let playback = player.externalPlayback
-        playback.updateAirPlayRoute(isSelected: true)
-        player.stop()
+        if beforeLoad {
+            playback.updateAirPlayRoute(isSelected: true)
+        }
 
-        // A queued handoff still sees the same source and tracks retained for replay.
+        player.load(TestPaths.baselineMedia, playAutomatically: false, startTime: .seconds(2))
+        if !beforeLoad {
+            playback.updateAirPlayRoute(isSelected: true)
+        }
+        #expect(!playback.controlsPlayback)
+        try await expectDirectHandoff(player, source: TestPaths.baselineMedia, paused: true)
+        #expect(abs(player.position.seconds - 2) < 0.2)
+    }
+
+    @Test(arguments: [false, true])
+    func `a stopped source ignores queued and late route selections until replay`(lateSelection: Bool) async throws {
+        let fixture = routeFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused()
+        let player = fixture.player
+        let playback = player.externalPlayback
+        if !lateSelection {
+            playback.updateAirPlayRoute(isSelected: true)
+        }
+        player.stop()
+        if lateSelection {
+            playback.updateAirPlayRoute(isSelected: true)
+        }
+
+        // Stopping retains the source and tracks. Neither should trigger a handoff.
         try await Task.sleep(for: .milliseconds(200))
         #expect(player.state == .stopped)
         #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
         #expect(playback.lastError == nil)
+
+        player.play()
+        try await expectDirectHandoff(player, source: TestPaths.baselineMedia, paused: false)
+    }
+
+    @Test
+    func `duplicate route notifications and local readiness do not retry denied streaming`() async throws {
+        let fixture = routeFixture()
+        defer { fixture.close() }
+        try await fixture.loadPaused(TestPaths.multitrackMedia)
+        let player = fixture.player
+        let playback = player.externalPlayback
+        playback.updateAirPlayRoute(isSelected: true)
+        try await eventually("the permission request returns playback to mpv") {
+            playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired
+                && !playback.controlsPlayback && player.isPlaybackReady && player.isPaused
+        }
+
+        let generation = player.generation
+        playback.updateAirPlayRoute(isSelected: true)
+        _ = try await player.seekAndWait(to: .seconds(2))
+        playback.updateAirPlayRoute(isSelected: true)
+        // Another failed handoff would start another local playback generation.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(player.generation == generation)
+        #expect(!playback.controlsPlayback && playback.systemPlayer.currentItem == nil)
+        #expect(playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired)
+        playback.updateAirPlayRoute(isSelected: false)
+        #expect(playback.lastError == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func `streaming consent preserves the latest intent without starting local audio`(pauseBeforeAllowing: Bool) async throws {
+        let fixture = routeFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let playback = player.externalPlayback
+        playback.updateAirPlayRoute(isSelected: true)
+        player.load(TestPaths.multitrackMedia, playAutomatically: true)
+        try await eventually("only the receiver may autoplay after permission") {
+            playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired
+                && !playback.controlsPlayback && player.isPlaybackReady && player.isPaused
+        }
+
+        if pauseBeforeAllowing {
+            player.pause()
+        } else {
+            playback.clearLastError()
+            player.play()
+            #expect(playback.lastError == MPVExternalPlaybackController.localStreamingPermissionRequired)
+            #expect(player.isPaused && !playback.controlsPlayback)
+        }
+        playback.clearLastError()
+        playback.allowsUnencryptedLocalStreaming = true
+        try await playback.start()
+        try await eventually("the receiver honors the latest transport request") {
+            playback.isPrepared && player.state == (pauseBeforeAllowing ? .paused : .playing)
+        }
+        #expect(player.isPaused == pauseBeforeAllowing)
+    }
+
+    @Test
+    func `receiver failure pauses locally and Play retries the selected route`() async throws {
+        let fixture = routeFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let playback = player.externalPlayback
+        let movie = try TestPaths.testMedia("video-h264-long-gop.mp4")
+        playback.updateAirPlayRoute(isSelected: true)
+        player.load(movie, playAutomatically: true)
+        try await expectDirectHandoff(player, source: movie, paused: false)
+
+        let item = try #require(playback.systemPlayer.currentItem)
+        NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: item)
+        try await eventually("the failed receiver leaves local playback paused") {
+            playback.lastError != nil && !playback.controlsPlayback && player.isPlaybackReady && player.state == .paused
+        }
+        #expect(player.isPaused && playback.systemPlayer.currentItem == nil)
+
+        playback.clearLastError()
+        player.play()
+        try await expectDirectHandoff(player, source: movie, paused: false)
+        #expect(playback.systemPlayer.currentItem !== item)
     }
 
     @Test(arguments: [false, true])
@@ -649,21 +835,37 @@ struct MPVExternalPlaybackTests {
     }
 
     @Test
-    func `media replacement rejects a queued route handoff`() async throws {
-        let fixture = PlaybackFixture()
+    func `media replacement redirects a queued handoff to the new source`() async throws {
+        let fixture = routeFixture()
         defer { fixture.close() }
-        try await fixture.loadPaused(TestPaths.multitrackMedia)
+        try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mp4"))
 
-        let playback = fixture.player.externalPlayback
+        let player = fixture.player
+        player.externalPlayback.updateAirPlayRoute(isSelected: true)
+        player.load(TestPaths.baselineMedia, playAutomatically: true)
+        try await expectDirectHandoff(player, source: TestPaths.baselineMedia, paused: false)
+    }
+
+    @Test
+    func `one route follows album artwork to moving video and back`() async throws {
+        let fixture = routeFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        let playback = player.externalPlayback
+        let album = try TestPaths.testMedia("codecs-album.m4a")
+        player.load(album, playAutomatically: false)
+        try await eventually("the album is ready") { player.isPlaybackReady }
         playback.updateAirPlayRoute(isSelected: true)
-        try await fixture.loadPaused(TestPaths.baselineMedia)
-        fixture.player.disableTrack(.subtitle)
+        try await expectDirectHandoff(player, source: album, paused: true)
+        #expect(playback.isAudioOnly && player.videoTracks.contains { $0.isStillImage })
 
-        #expect(!playback.isPreparing && !playback.isPrepared)
-        #expect(playback.systemPlayer.currentItem == nil)
-        playback.updateAirPlayRoute(isSelected: true, retry: true)
-        try await eventually("a later route selection can prepare the new media", timeout: .seconds(30)) { playback.isPrepared }
-        playback.updateAirPlayRoute(isSelected: false)
+        player.load(TestPaths.baselineMedia, playAutomatically: true)
+        try await expectDirectHandoff(player, source: TestPaths.baselineMedia, paused: false)
+        #expect(!playback.isAudioOnly)
+
+        player.load(album, playAutomatically: false)
+        try await expectDirectHandoff(player, source: album, paused: true)
+        #expect(playback.isAudioOnly)
     }
 
     @Test
@@ -671,7 +873,11 @@ struct MPVExternalPlaybackTests {
         let stream = try MPVHLSStream(startTime: .zero)
 
         do {
-            let url = try await stream.start(source: TestPaths.multitrackMedia, options: ["sid": "no"], advertisedHost: "127.0.0.1")
+            let url = try await stream.start(
+                source: TestPaths.multitrackMedia,
+                options: ["sid": "no", "cookies": "no"],
+                advertisedHost: "127.0.0.1"
+            )
             let (data, response) = try await URLSession.shared.data(from: url)
 
             #expect((response as? HTTPURLResponse)?.statusCode == 200)
@@ -679,6 +885,7 @@ struct MPVExternalPlaybackTests {
             let playlist = String(decoding: data, as: UTF8.self)
 
             #expect(playlist.hasPrefix("#EXTM3U"))
+            #expect(playlist.components(separatedBy: "AVERAGE-BANDWIDTH=").count == 2)
             #expect(stream.packagingInfo?.videoCopied == true)
             #expect(stream.packagingInfo?.audioCopied == true)
             #expect(!stream.isTranscoding)
@@ -700,6 +907,85 @@ struct MPVExternalPlaybackTests {
             let asset = AVURLAsset(url: url)
 
             #expect(try await asset.load(.isPlayable))
+            await stream.stop()
+        } catch {
+            await stream.stop()
+            throw error
+        }
+    }
+
+    @Test(arguments: ["audio-alac.m4a", "audio-flac.flac"], [false, true])
+    func `lossless audio remuxes unless the receiver needs AAC`(_ name: String, forceAAC: Bool) async throws {
+        let source = try TestPaths.testMedia(name)
+        var options = MPVMediaPackagingOptions()
+        if forceAAC {
+            options.input["mpvui-force-audio-transcode"] = "1"
+        }
+        let plan = try await MPVMediaPackager().inspect(source: source, startTime: .zero, options: options)
+        #expect(plan.method == (forceAAC ? .audioTranscoding : .remuxing))
+
+        let stream = try MPVHLSStream(startTime: .zero)
+        do {
+            let url = try await stream.start(source: source, packaging: options, advertisedHost: "127.0.0.1")
+            #expect(stream.preparationPlan == plan)
+            #expect(stream.packagingInfo?.isLosslessAudioRemux == !forceAAC)
+
+            let flac = name.hasSuffix(".flac")
+            let codec = forceAAC ? "mp4a.40.2" : (flac ? "fLaC" : "alac")
+            let (master, _) = try await URLSession.shared.data(from: url)
+            #expect(String(decoding: master, as: UTF8.self).contains("CODECS=\"\(codec)\""))
+
+            let file = try await downloadFirstFragment(from: url)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .audio)
+            let track = try #require(tracks.first)
+            let description = try #require(try await track.load(.formatDescriptions).first)
+            let audio = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee)
+            let losslessFormat = flac ? kAudioFormatFLAC : kAudioFormatAppleLossless
+            #expect(audio.mFormatID == (forceAAC ? kAudioFormatMPEG4AAC : losslessFormat))
+            #expect(audio.mSampleRate == 48000 && audio.mChannelsPerFrame == 2)
+            #expect(try await AVURLAsset(url: url).load(.isPlayable))
+            await stream.stop()
+        } catch {
+            await stream.stop()
+            throw error
+        }
+    }
+
+    @Test(arguments: [
+        ("audio-adts.aac", "mp4a.40.2", Data([0x11, 0x90])),
+        ("codecs-he-aac.aac", "mp4a.40.5", Data([0x13, 0x10, 0x56, 0xE5, 0x98])),
+        ("codecs-he-aac-v2.aac", "mp4a.40.29", Data([0x13, 0x08, 0x56, 0xE5, 0x9D, 0x48, 0x80])),
+    ])
+    func `ADTS remux signals the AAC profile and preserves the compressed payload`(
+        _ name: String,
+        codec: String,
+        configuration: Data
+    ) async throws {
+        let source = try TestPaths.testMedia(name)
+        let stream = try MPVHLSStream(startTime: .zero)
+        do {
+            let url = try await stream.start(source: source, options: [:], advertisedHost: "127.0.0.1")
+            #expect(stream.preparationPlan?.method == .remuxing)
+            let (master, _) = try await URLSession.shared.data(from: url)
+            #expect(String(decoding: master, as: UTF8.self).contains("CODECS=\"\(codec)\""))
+
+            let file = try await downloadFirstFragment(from: url)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let bytes = try Data(contentsOf: file)
+            let descriptor = try #require(bytes.range(of: Data("esds".utf8)))
+            let payload = try #require(bytes.range(of: Data("mdat".utf8)))
+            try #require(descriptor.upperBound <= payload.lowerBound)
+            // HE-AAC uses the same SBR and parametric stereo sync extensions as the paired M4A fixtures.
+            #expect(bytes[descriptor.upperBound ..< payload.lowerBound].range(of: configuration) != nil)
+
+            // The fixtures have seven-byte ADTS headers. Compare the entire first AAC frame without that header.
+            let input = try Data(contentsOf: source)
+            try #require(input.count >= 7)
+            let length = (input[3 ... 5].reduce(0) { ($0 << 8) | Int($1) } >> 5) & 0x1FFF
+            try #require(length > 7 && length <= input.count)
+            #expect(bytes[payload.upperBound...].starts(with: input[7 ..< length]))
+            #expect(try await AVURLAsset(url: url).load(.isPlayable))
             await stream.stop()
         } catch {
             await stream.stop()
@@ -832,9 +1118,11 @@ struct MPVExternalPlaybackTests {
             let descriptions = try await track.load(.formatDescriptions)
 
             let format = try #require(descriptions.first)
-            #expect(CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC)
+            let profile5 = name.contains("p5")
+            let codec = profile5 ? kCMVideoCodecType_DolbyVisionHEVC : kCMVideoCodecType_HEVC
+            #expect(CMFormatDescriptionGetMediaSubType(format) == codec)
 
-            if !name.contains("p5") {
+            if !profile5 {
                 let transfer = CMFormatDescriptionGetExtension(
                     format,
                     extensionKey: kCMFormatDescriptionExtension_TransferFunction
@@ -853,8 +1141,9 @@ struct MPVExternalPlaybackTests {
             }
 
             if name.hasPrefix("dolby-") {
-                #expect(bytes.range(of: Data((name.contains("p5") ? "dvcC" : "dvvC").utf8)) != nil)
-                #expect(master.contains("dvh1."))
+                #expect(bytes.range(of: Data((profile5 ? "dvcC" : "dvvC").utf8)) != nil)
+                #expect(master.contains(profile5 ? "CODECS=\"dvh1.05." : "CODECS=\"hvc1."))
+                #expect(master.contains("SUPPLEMENTAL-CODECS=\"dvh1.08.") == !profile5)
             }
 
             await stream.stop()
@@ -960,6 +1249,73 @@ struct MPVExternalPlaybackTests {
 
         #expect(!player.externalPlayback.isPrepared)
         #expect(player.mediaInformation.sourceURL == TestPaths.baselineMedia)
+    }
+
+    @Test
+    func `audio controls honor a receiver pause before the next clock sample`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        player.setMuted(true)
+        try await fixture.loadPaused()
+        try await player.externalPlayback.start(using: TestPaths.baselineMedia)
+        let systemPlayer = player.externalPlayback.systemPlayer
+        player.play()
+        try await eventually("external player is running") { player.state == .playing }
+
+        // Deliver the remote pause and the local settings before monitoring runs.
+        systemPlayer.pause()
+        player.setVolume(28)
+        player.setMuted(true)
+        player.setPlaybackRate(1.25)
+        #expect(systemPlayer.rate == 0)
+        try await eventually("receiver pause is reflected locally") { player.isPaused && player.state == .paused }
+        systemPlayer.play()
+        #expect(systemPlayer.rate == 1.25)
+        player.setPlaybackRate(1.5)
+        #expect(systemPlayer.rate == 1.5)
+    }
+
+    @Test
+    func `receiver clock updates keep timing and event replay in sync`() async throws {
+        let fixture = PlaybackFixture()
+        defer { fixture.close() }
+        let player = fixture.player
+        player.setMuted(true)
+        try await fixture.loadPaused()
+        try await player.externalPlayback.start(using: TestPaths.baselineMedia)
+
+        let events = player.makeEventStream()
+        var volumes: [Double] = []
+        let observer = Task {
+            for await event in events {
+                if case let .audioChanged(volume, _, _) = event.change {
+                    volumes.append(volume)
+                }
+            }
+        }
+        defer { observer.cancel() }
+        var timing = player.makeTimingStream().makeAsyncIterator()
+        let duration = player.duration + .seconds(1)
+        for second in [1, 2, 2] {
+            player.updateExternalPlayback(position: .seconds(second), duration: duration, seekable: true, paused: true, state: .paused)
+        }
+        let latest = await timing.next()
+        #expect(latest?.position == .seconds(2))
+        #expect(latest?.duration == duration)
+        #expect(player.mediaInformation.duration == duration)
+        var replay = player.makeEventStream().makeAsyncIterator()
+        guard case let .snapshot(snapshot) = await replay.next()?.change else {
+            Issue.record("Missing external playback snapshot")
+            return
+        }
+
+        #expect(snapshot.position == .seconds(2))
+        #expect(snapshot.mediaInformation.duration == duration)
+        player.setVolume(17)
+        player.setVolume(17)
+        player.setVolume(29)
+        try await eventually("distinct volume changes arrive in order between clock samples") { volumes == [17, 29] }
     }
 
     @Test
@@ -1107,6 +1463,27 @@ struct MPVExternalPlaybackTests {
         #expect(try await player.externalPlayback.makePreparationPlan().method == .directPlayback)
         #expect(player.externalPlayback.lastError == nil && player.externalPlayback.preparationPlan == nil)
         #expect(player.isPaused)
+    }
+
+    private func routeFixture() -> PlaybackFixture {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null", "sid": "no"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        fixture.player.setMuted(true)
+        return fixture
+    }
+
+    private func expectDirectHandoff(_ player: MPVPlayer, source: URL, paused: Bool) async throws {
+        let playback = player.externalPlayback
+        try await eventually("system playback of \(source.lastPathComponent)") {
+            try #require(playback.lastError == nil)
+            return playback.isPrepared && player.state == (paused ? .paused : .playing)
+        }
+        #expect(playback.preparationPlan == .direct)
+        #expect((playback.systemPlayer.currentItem?.asset as? AVURLAsset)?.url == source)
+        #expect(player.isPaused == paused)
     }
 
     private func downloadFirstFragment(from url: URL) async throws -> URL {

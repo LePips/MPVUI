@@ -40,6 +40,7 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
 
     private static let headerDelimiter = Data("\r\n\r\n".utf8)
     private static let firstMediaSequence = Data("\n#EXT-X-MEDIA-SEQUENCE:0\n".utf8)
+    private static let endList = Data("\n#EXT-X-ENDLIST".utf8)
     private let directory: URL
     private let token = UUID().uuidString
     private let queue = DispatchQueue(label: "com.lepips.MPVUI.media-server", qos: .utility)
@@ -198,15 +199,16 @@ final class MPVHTTPMediaServer: @unchecked Sendable {
             return response("404 Not Found")
         }
 
-        // Only the renderer playlist can change length before it reaches the client.
+        // Both the renderer and the native packager can serve a growing media playlist.
         var playlist: Data?
-        if filename == "stream.m3u8", info.st_size > 0 {
+        if filename.hasSuffix(".m3u8"), info.st_size > 0 {
             guard var contents = try? file.read(upToCount: Int(info.st_size)), contents.count == info.st_size else {
                 return response("404 Not Found")
             }
 
-            // Start at the requested position while the unfinished playlist still looks live.
-            if let firstWindow = contents.range(of: firstMediaSequence) {
+            // A late receiver would otherwise fetch the live edge before seeking back.
+            // Completed playlists already start at the beginning.
+            if let firstWindow = contents.range(of: firstMediaSequence), contents.range(of: endList) == nil {
                 contents.insert(contentsOf: "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".utf8, at: firstWindow.upperBound)
             }
             playlist = contents
