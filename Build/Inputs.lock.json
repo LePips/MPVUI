@@ -2,20 +2,20 @@
   "android": {
     "archives": {
       "curl": {
-        "sha256": "d9b327997999045a24cda50f3983e69e51c516bd8be6ef9842fc7f99135e33bb",
-        "url": "https://curl.se/download/curl-8.21.0.tar.gz"
+        "sha256": "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4",
+        "url": "https://curl.se/download/curl-8.24.0.tar.gz"
       },
       "fontconfig": {
-        "sha256": "9ae01e1d53acdef56010c5451cd34aa41d325b2faccd8606448d8fa01b2496b3",
-        "url": "https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.18.3/fontconfig-2.18.3.tar.gz"
+        "sha256": "9fe4b6893c600cae1e2e27feea8afd14a273f68f1a50c17db376a9314aeb2369",
+        "url": "https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.19.0/fontconfig-2.19.0.tar.gz"
       },
       "fribidi": {
-        "sha256": "1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c",
-        "url": "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz"
+        "sha256": "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
+        "url": "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz"
       },
       "harfbuzz": {
-        "sha256": "2357ed966c6ced7bfa720b0640c0231065af01158fbea215093ffa15aed44371",
-        "url": "https://github.com/harfbuzz/harfbuzz/releases/download/14.4.0/harfbuzz-14.4.0.tar.xz"
+        "sha256": "d07a007327277708a2a73ae437887cdbaf282937f6d03ca5467723e9099af586",
+        "url": "https://github.com/harfbuzz/harfbuzz/releases/download/14.6.0/harfbuzz-14.6.0.tar.xz"
       },
       "libxml2": {
         "sha256": "a569ee9c59eabb197a0d5047046d757ee14c86fb2d4a734555b633cb5584ad25",
@@ -30,17 +30,17 @@
         "url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2"
       },
       "unibreak": {
-        "sha256": "9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4",
-        "url": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz"
+        "sha256": "ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b",
+        "url": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz"
       }
     },
     "git": {
       "dav1d": {
-        "commit": "9711965b60bb692ae24004659acf61f5c7d9ed61",
+        "commit": "fea5342874fecce9020b0580073962b1e4999b15",
         "url": "https://github.com/videolan/dav1d"
       },
       "freetype2": {
-        "commit": "0a0221a1347e2f1e07c395263540026e9a0aa7c7",
+        "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d",
         "url": "https://gitlab.freedesktop.org/freetype/freetype.git"
       },
       "libass": {
@@ -48,11 +48,11 @@
         "url": "https://github.com/libass/libass"
       },
       "libdovi": {
-        "commit": "4fd2b2235c9f93582dd4a00e65ee34a07800afd7",
+        "commit": "c0de503453dc05ad6de34052c227e9dd5d6391a0",
         "url": "https://github.com/quietvoid/dovi_tool.git"
       },
       "libplacebo": {
-        "commit": "e2972fdd09adacd383656738d7d280f0cd84a761",
+        "commit": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65",
         "patches": [
           {
             "id": "0007-libplacebo-yuv-target",
@@ -746,12 +746,12 @@
           {
             "framework": "Libplacebo",
             "module": "Libplacebo",
-            "sha256": "2fa3d54cb81f302d6f11c7b2f509af30944381c3b11ee9d35096eb4637a6e2dd",
+            "sha256": "91ac15e77a4c26e69234c0f5e6c727a900c157fdcb62504eb8ec2f800dde627f",
             "target": "Libplacebo",
-            "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.360.1/Libplacebo.xcframework.zip"
+            "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.387.0/Libplacebo.xcframework.zip"
           }
         ],
-        "sha256": "cdb8a07563bca119ca909ab4a3503825c27678736cdab294338b0a7dbe2cf35c",
+        "sha256": "e7aab05b1d6d9eb68365151186ba5c37f3a601302148ba476b8a195e73088c06",
         "slices": [
           "ios",
           "isimulator",
@@ -762,8 +762,8 @@
           "xros",
           "xrsimulator"
         ],
-        "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.360.1/libplacebo-all.zip",
-        "version": "7.360.1"
+        "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.387.0/libplacebo-all.zip",
+        "version": "7.387.0"
       },
       {
         "consumers": [
